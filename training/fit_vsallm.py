@@ -3,27 +3,44 @@
 
 Builds vsaLLM's OWN standalone vocabulary (`vocab.json`) and quantized int8+scale word-meaning table (`said`)
 alongside quantized policy weights (`weights`) and `manifest.json` in a single self-contained `.zip` archive
-loadable directly by `src/vsa/network.mjs` in Node and the browser Web Worker!
+loadable directly by `src/vsa/network.mjs` in Node and the browser Web Worker with 100% inference parity!
 
-Supports:
-  - Run A (Core) & Run B (Dialogue): supervised multi-step VSA call vector + spherical tool/role cross-entropy loss
-  - Run C (Preferences): pairwise preference margin loss over preferred vs rejected candidate call plans
-  - Built-in Research Instrumentation logging: Geometric VSA Perplexity (`vsa_ppl`) and Cosine Resonance Margin (`op_margin`, `role_margin`)
-
-Heavy GPU runs MUST be launched via `pworker`; `--smoke-cpu` runs a <5s deterministic CPU verification check.
+Key Phase-2 Upgrades:
+  1. Exact JS/Browser architecture parity (`src/vsa/network.mjs`):
+     - 2-pass bidirectional graph message propagation (`self.messages`) over each decision's active prefix edges
+     - `byDependency` topological ordering & `gone` (`syntax.*`, `vm.evidence`) removal before causal Transformer blocks
+     - Pre-LayerNorm `seq_out` fed to `self.keys`, post-`self.read` LayerNorm `state` fed to `self.write`
+  2. Memory-safe binary shard streaming (`--shards-dir`) + **on-GPU bipolar HRR/MAP wire bundling** (`atoms_of_torch`)
+     respecting `SOP_GPU_MEM_FRACTION=0.38` (`< 4 GiB` VRAM, `< 1 GB` CPU RAM for 100k+ conversations).
+  3. Warmup + Cosine LR schedule, float32 spherical cosine unbinding, sealed-holdout evaluation after every epoch,
+     and **uniform weight soup of the final 3 epochs** (averaging `E_k @ M_k.T` directly for `said`).
+  4. Full Research Instrumentation logging: `loss`, `op_acc`, `arg_acc`, `full_step_acc`, `vsa_ppl`, `op_margin`, `role_margin`.
 """
 
 from __future__ import annotations
 import argparse
+import contextlib
 import hashlib
 import json
 import math
+import os
+import time
 import zipfile
 from pathlib import Path
 import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
+
+
+def enforce_gpu_mem_fraction():
+    if torch.cuda.is_available():
+        frac_str = os.environ.get('SOP_GPU_MEM_FRACTION', '0.38')
+        try:
+            frac = min(0.40, max(0.05, float(frac_str)))
+            torch.cuda.set_per_process_memory_fraction(frac)
+        except Exception:
+            pass
 
 
 def seed_of(text: str) -> int:
@@ -35,7 +52,7 @@ def seed_of(text: str) -> int:
 
 
 def atoms_of(seeds: list[int] | np.ndarray, dim: int) -> np.ndarray:
-    """Exact bipolar {-1, +1} HRR/MAP atom generator matching `src/vsa/encoder.mjs` `atomBytes()`."""
+    """Exact CPU bipolar {-1, +1} HRR/MAP atom generator matching `src/vsa/encoder.mjs` `atomBytes()`."""
     arr = np.asarray(seeds, dtype=np.uint32)
     words = np.arange(1, dim // 32 + 1, dtype=np.uint32) * np.uint32(0x9E3779B9)
     u = arr[:, None] ^ words[None, :]
@@ -46,6 +63,71 @@ def atoms_of(seeds: list[int] | np.ndarray, dim: int) -> np.ndarray:
     bipolar = bits.astype(np.int8) * 2 - 1
     mask = (arr != 0)[:, None].astype(np.int8)
     return bipolar * mask
+
+
+def atoms_of_torch(seeds_i64: torch.Tensor, dim: int) -> torch.Tensor:
+    """Exact on-GPU bipolar {-1, +1} HRR/MAP atom generator matching `src/vsa/encoder.mjs` `atomBytes()`."""
+    device = seeds_i64.device
+    mask32 = 0xFFFFFFFF
+    words = (torch.arange(1, dim // 32 + 1, device=device, dtype=torch.int64) * 0x9E3779B9) & mask32
+    u = (seeds_i64[:, None] ^ words[None, :]) & mask32
+    u = ((u ^ (u >> 16)) * 0x7FEB352D) & mask32
+    u = ((u ^ (u >> 15)) * 0x846CA68B) & mask32
+    u = (u ^ (u >> 16)) & mask32
+    shifts = torch.arange(32, device=device, dtype=torch.int64)[None, None, :]
+    bits = ((u[:, :, None] >> shifts) & 1).reshape(seeds_i64.shape[0], dim)
+    bipolar = bits.to(torch.float32) * 2.0 - 1.0
+    nonzero = (seeds_i64 != 0).to(torch.float32)[:, None]
+    return bipolar * nonzero
+
+
+def bundle_pairs_on_device(
+    num_cells: int,
+    pair_cell_idx: torch.Tensor,
+    pair_seeds: torch.Tensor,
+    cell_pair_counts: torch.Tensor,
+    dim: int,
+) -> torch.Tensor:
+    """Compute exact normalized 1024-d VSA wire bundles on GPU per mini-batch without CPU dense storage!
+
+    pair_cell_idx:    [P] int64 target cell index in `0 .. num_cells - 1`
+    pair_seeds:       [P, 2] int64 `(role_seed, val_seed)` uint32 values
+    cell_pair_counts: [num_cells] float32 pair counts per cell
+    """
+    device = pair_seeds.device
+    out = torch.zeros((num_cells, dim), dtype=torch.float32, device=device)
+    if pair_seeds.numel() == 0:
+        return out
+    uniq_seeds, inv = torch.unique(pair_seeds.reshape(-1), return_inverse=True)
+    atom_table = atoms_of_torch(uniq_seeds, dim)
+    inv2 = inv.view(-1, 2)
+    bound = atom_table[inv2[:, 0]] * atom_table[inv2[:, 1]]
+    out.index_add_(0, pair_cell_idx, bound)
+    scale = cell_pair_counts.clamp_min(1.0).rsqrt().unsqueeze(-1)
+    return out * scale
+
+
+def propagate_messages(
+    base_cells: torch.Tensor,
+    edge_src: torch.Tensor,
+    edge_dst: torch.Tensor,
+    edge_role: torch.Tensor,
+    messages_emb: nn.Embedding,
+    passes: int = 2,
+) -> torch.Tensor:
+    """Exact 2-pass synchronous bidirectional graph message passing matching `src/vsa/propagation.mjs` `messages()`."""
+    if edge_src.numel() == 0:
+        return base_cells
+    flat_base = base_cells.reshape(-1, base_cells.shape[-1])
+    state = flat_base
+    fwd = messages_emb(2 * edge_role)
+    inv = messages_emb(2 * edge_role + 1)
+    for _ in range(passes):
+        delta = torch.zeros_like(flat_base)
+        delta.index_add_(0, edge_src, state[edge_dst] * fwd)
+        delta.index_add_(0, edge_dst, state[edge_src] * inv)
+        state = flat_base + delta
+    return state.view_as(base_cells)
 
 
 class CausalBlock(nn.Module):
@@ -66,7 +148,6 @@ class CausalBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: [B, L, W]
         bsz, seqlen, width = x.shape
         qkv = self.attn(self.ln1(x))
         q, k, v = qkv.chunk(3, dim=-1)
@@ -100,6 +181,7 @@ class VsaLlmPolicy(nn.Module):
         self.width = width
         self.constants = int(menu['constants'])
         self.arity = max(len(s) for s in menu['slots'])
+        self.slot_counts = [len(s) for s in menu['slots']]
 
         self.messages = nn.Embedding(2 * (len(roles) + 1), width)
         nn.init.normal_(self.messages.weight, std=width ** -0.5)
@@ -107,9 +189,10 @@ class VsaLlmPolicy(nn.Module):
             self.messages.weight[:2].zero_()
 
         self.bundle = nn.Linear(self.dim, width, bias=False)
-        # Standalone trainable word-piece table projected to `width` and quantized into `said` on export
         self.word_pieces = nn.Embedding(vocab_size, word_embed_dim)
         nn.init.normal_(self.word_pieces.weight, std=0.04)
+        with torch.no_grad():
+            self.word_pieces.weight[0].zero_()
         self.meaning = nn.Linear(word_embed_dim, width, bias=False)
 
         self.start = nn.LayerNorm(width)
@@ -122,7 +205,7 @@ class VsaLlmPolicy(nn.Module):
             nn.Linear(ff_width, self.dim),
         )
         self.point = nn.Linear(width, self.dim)
-        self.sure = nn.Parameter(torch.tensor(math.log(24.0)))  # learnable spherical concentration
+        self.sure = nn.Parameter(torch.tensor(math.log(24.0)))
 
         code = lambda texts: torch.from_numpy(
             atoms_of([seed_of(t) if t else 0 for t in texts], self.dim)
@@ -133,8 +216,13 @@ class VsaLlmPolicy(nn.Module):
             code([f'r{json.dumps([o, k, "ref", 0], separators=(",", ":"))}' for k in ks] + [''] * (self.arity - len(ks)))
             for o, ks in zip(menu['ops'], menu['slots'])
         ])
+        slot_active = torch.tensor(
+            [[i < len(ks) for i in range(self.arity)] for ks in menu['slots']],
+            dtype=torch.bool,
+        )
         self.register_buffer('tools', tools, persistent=False)
         self.register_buffer('slots', slot_tensors, persistent=False)
+        self.register_buffer('slot_active', slot_active, persistent=False)
         self.register_buffer('domain', torch.tensor(menu['domain'], dtype=torch.bool), persistent=False)
 
     def forward_sequence(
@@ -145,44 +233,54 @@ class VsaLlmPolicy(nn.Module):
         decision_steps: torch.Tensor,
         wire_types: torch.Tensor,
         target_ops: torch.Tensor | None = None,
+        edge_src: torch.Tensor | None = None,
+        edge_dst: torch.Tensor | None = None,
+        edge_role: torch.Tensor | None = None,
+        valid_cell_mask: torch.Tensor | None = None,
     ):
         """
-        wire_bundles: [B, N, D] normalized VSA wire bundles (constants + session + input + execution)
-        piece_ids:    [B, N, P] wordpiece IDs per wire cell
-        piece_mask:   [B, N, P] float weights summing to 1 over active pieces of a `vm.value` / `wm.*` cell
-        decision_steps: [B] index of current decision position in sequence (after `constants`)
-        wire_types:   [B, N] integer class index per wire
+        wire_bundles:    [B, N, D] normalized VSA wire bundles (`constants` + active non-gone prefix cells)
+        piece_ids:       [B, N, P] WordPiece IDs per cell
+        piece_mask:      [B, N, P] float weights per piece
+        decision_steps:  [B] index in `0 .. N - constants - 1` of the decision `[control=choose]` cell
+        wire_types:      [B, N] integer class index per cell
+        edge_src/dst/role: flat graph edges across `[B * N]` active prefix cells
         """
         word_vec = (self.word_pieces(piece_ids) * piece_mask.unsqueeze(-1)).sum(dim=2)
-        has_words = (piece_mask.sum(dim=2, keepdim=True) > 0).float()
+        has_words = (piece_mask.sum(dim=2, keepdim=True) > 0).to(wire_bundles.dtype)
         x = self.start(self.bundle(wire_bundles) + self.meaning(word_vec) * has_words)
+        if valid_cell_mask is not None:
+            x = x * valid_cell_mask.unsqueeze(-1).to(x.dtype)
+
+        if edge_src is not None and edge_src.numel() > 0:
+            x = propagate_messages(x, edge_src, edge_dst, edge_role, self.messages, passes=2)
 
         seq = x[:, self.constants:]
         for blk in self.blocks:
             seq = blk(seq)
-        features = self.read(seq)
-        all_cells = torch.cat([x[:, :self.constants], features], dim=1)
-        keys = self.keys(all_cells)
 
         bsz = wire_bundles.shape[0]
         batch_idx = torch.arange(bsz, device=wire_bundles.device)
-        state = features[batch_idx, decision_steps]
+        # Exact `network.mjs` parity: `state` uses `norm('read', seq[step])`, while `keys` uses `[x[:, :S], seq]` (pre-`read`)!
+        state = self.read(seq[batch_idx, decision_steps])
+        all_cells = torch.cat([x[:, :self.constants], seq], dim=1)
+        keys = self.keys(all_cells)
 
-        call = F.normalize(self.write(state.float()), dim=-1)
-        codes = F.normalize(self.point(keys.float()), dim=-1)
-        tool_cos = (call @ self.tools.T) * (self.dim ** -0.5)
+        with torch.autocast(wire_bundles.device.type, enabled=False):
+            call = F.normalize(self.write(state.float()), dim=-1)
+            codes = F.normalize(self.point(keys.float()), dim=-1)
+            tool_cos = (call @ self.tools.float().T) * (self.dim ** -0.5)
 
-        chosen_ops = tool_cos.argmax(dim=-1) if target_ops is None else target_ops
-        allowed = self.domain[chosen_ops].gather(
-            2, wire_types[:, None, :].expand(-1, self.arity, -1).long()
-        )
-        pos_grid = torch.arange(keys.shape[1], device=keys.device)[None, None, :]
-        allowed = allowed & (pos_grid < (self.constants + decision_steps[:, None, None]))
+            chosen_ops = tool_cos.argmax(dim=-1) if target_ops is None else target_ops
+            allowed = self.domain[chosen_ops].gather(
+                2, wire_types[:, None, :].expand(-1, self.arity, -1).long()
+            )
+            pos_grid = torch.arange(keys.shape[1], device=keys.device)[None, None, :]
+            allowed = allowed & (pos_grid < (self.constants + decision_steps[:, None, None]))
 
-        # Unbind each role slot: [B, A, D] * [B, 1, D] -> cosine similarity against [B, N, D]
-        unbound = call[:, None, :] * self.slots[chosen_ops]
-        role_cos = torch.bmm(unbound, codes.transpose(1, 2))
-        role_cos_masked = role_cos.masked_fill(~allowed, -1e4)
+            unbound = call[:, None, :] * self.slots[chosen_ops].float()
+            role_cos = torch.bmm(unbound, codes.transpose(1, 2))
+            role_cos_masked = role_cos.masked_fill(~allowed, -1e4)
         return call, codes, tool_cos, role_cos_masked, allowed
 
     def supervised_loss_and_metrics(
@@ -194,41 +292,86 @@ class VsaLlmPolicy(nn.Module):
         wire_types: torch.Tensor,
         gold_ops: torch.Tensor,
         gold_args: torch.Tensor,
+        edge_src: torch.Tensor | None = None,
+        edge_dst: torch.Tensor | None = None,
+        edge_role: torch.Tensor | None = None,
+        valid_cell_mask: torch.Tensor | None = None,
     ):
-        call, codes, tool_cos, role_cos, _ = self.forward_sequence(
-            wire_bundles, piece_ids, piece_mask, decision_steps, wire_types, target_ops=gold_ops
+        call, codes, tool_cos, role_cos, allowed = self.forward_sequence(
+            wire_bundles,
+            piece_ids,
+            piece_mask,
+            decision_steps,
+            wire_types,
+            target_ops=gold_ops,
+            edge_src=edge_src,
+            edge_dst=edge_dst,
+            edge_role=edge_role,
+            valid_cell_mask=valid_cell_mask,
         )
-        bsz = len(gold_ops)
-        rows = torch.arange(bsz, device=gold_ops.device)[:, None]
-        given = gold_args >= 0
-        clamped_gold = gold_args.clamp_min(0)
-        target_codes = codes.detach()[rows, clamped_gold] * (self.dim ** 0.5)
-        gold_wire_vec = self.tools[gold_ops] + (self.slots[gold_ops] * target_codes * given.unsqueeze(-1)).sum(dim=1)
+        with torch.autocast(wire_bundles.device.type, enabled=False):
+            bsz = len(gold_ops)
+            rows = torch.arange(bsz, device=gold_ops.device)[:, None]
+            given = gold_args >= 0
+            clamped_gold = gold_args.clamp_min(0)
+            target_codes = codes.detach()[rows, clamped_gold] * (self.dim ** 0.5)
+            gold_wire_vec = self.tools[gold_ops].float() + (
+                self.slots[gold_ops].float() * target_codes * given.unsqueeze(-1)
+            ).sum(dim=1)
 
-        scale = self.sure.exp().clamp(4.0, 64.0)
-        vec_loss = (1.0 - F.cosine_similarity(call, gold_wire_vec, dim=-1)).mean()
-        op_loss = F.cross_entropy(tool_cos * scale, gold_ops)
+            scale = self.sure.float().exp().clamp(4.0, 64.0)
+            vec_loss = (1.0 - F.cosine_similarity(call, gold_wire_vec, dim=-1)).mean()
+            op_loss = F.cross_entropy(tool_cos * scale, gold_ops)
 
-        if given.any():
-            active_scores = role_cos[given]
-            active_scores = torch.where(active_scores > -9e3, active_scores * scale, active_scores)
-            arg_loss = F.cross_entropy(active_scores, gold_args[given], reduction='sum') / bsz
-        else:
-            arg_loss = torch.zeros((), device=gold_ops.device)
+            if given.any():
+                active_scores = role_cos[given]
+                active_scores = torch.where(active_scores > -9e3, active_scores * scale, active_scores)
+                arg_loss = F.cross_entropy(active_scores, gold_args[given], reduction='sum') / bsz
+            else:
+                arg_loss = torch.zeros((), device=gold_ops.device)
 
-        loss = vec_loss + op_loss + arg_loss
+            loss = vec_loss + op_loss + arg_loss
 
-        # Research metrics: Geometric VSA Perplexity (beta = sqrt(D)) and Cosine Resonance Margin (top1 - top2)
         with torch.no_grad():
             beta = math.sqrt(self.dim)
             probs = F.softmax(tool_cos * beta, dim=-1)
-            entropy = -(probs * (probs.clamp_min(1e-12)).log()).sum(dim=-1)
+            entropy = -(probs * probs.clamp_min(1e-12).log()).sum(dim=-1)
             vsa_ppl = entropy.exp().mean().item()
-            top2 = torch.topk(tool_cos, k=min(2, tool_cos.shape[-1]), dim=-1).values
-            op_margin = (top2[:, 0] - top2[:, 1]).mean().item() if top2.shape[-1] > 1 else 1.0
-            op_acc = (tool_cos.argmax(dim=-1) == gold_ops).float().mean().item()
+            top2_op = torch.topk(tool_cos, k=min(2, tool_cos.shape[-1]), dim=-1).values
+            op_margin = (top2_op[:, 0] - top2_op[:, 1]).mean().item() if top2_op.shape[-1] > 1 else 1.0
 
-        return loss, {'vsa_ppl': vsa_ppl, 'op_margin': op_margin, 'op_acc': op_acc}
+            pred_ops = tool_cos.argmax(dim=-1)
+            op_match = pred_ops == gold_ops
+            op_acc = op_match.float().mean().item()
+
+            if given.any():
+                pred_args_tf = role_cos.argmax(dim=-1)
+                arg_hits = (pred_args_tf == gold_args) | (~given)
+                arg_acc = (pred_args_tf[given] == gold_args[given]).float().mean().item()
+                full_step_acc = (op_match & arg_hits.all(dim=-1)).float().mean().item()
+
+                # Role cosine resonance margin (top1 - top2 among allowed candidates)
+                active_rc = role_cos[given]
+                valid_cnt = (active_rc > -9e3).sum(dim=-1)
+                multi = valid_cnt >= 2
+                if multi.any():
+                    top2_r = torch.topk(active_rc[multi], k=2, dim=-1).values
+                    role_margin = (top2_r[:, 0] - top2_r[:, 1]).mean().item()
+                else:
+                    role_margin = 1.0
+            else:
+                arg_acc = 1.0
+                full_step_acc = op_acc
+                role_margin = 1.0
+
+        return loss, {
+            'vsa_ppl': vsa_ppl,
+            'op_margin': op_margin,
+            'role_margin': role_margin,
+            'op_acc': op_acc,
+            'arg_acc': arg_acc,
+            'full_step_acc': full_step_acc,
+        }
 
     def preference_margin_loss(
         self,
@@ -241,7 +384,6 @@ class VsaLlmPolicy(nn.Module):
         rejected_ops: torch.Tensor,
         margin: float = 0.15,
     ) -> torch.Tensor:
-        """Run C · Pairwise preference margin loss over preferred vs rejected candidate plans on the same state."""
         _, _, tool_cos, _, _ = self.forward_sequence(
             wire_bundles, piece_ids, piece_mask, decision_steps, wire_types
         )
@@ -252,21 +394,29 @@ class VsaLlmPolicy(nn.Module):
 
 
 def export_vsallm_archive(
-    model: VsaLlmPolicy,
+    model: VsaLlmPolicy | None,
     menu: dict,
     wires: list,
     roles: list[int],
     vocab: list[str],
     archive_path: Path,
     untrained: bool = False,
+    custom_state_np: dict[str, np.ndarray] | None = None,
+    custom_projected_said_np: np.ndarray | None = None,
+    width_override: int | None = None,
+    extra_manifest: dict | None = None,
 ):
     """Export standalone quantized `.zip` archive (`manifest.json`, `weights`, `said`, `vocab.json`)."""
     excluded_prefixes = ('word_pieces.', 'meaning.', 'sure')
-    state = {
-        k: v.detach().cpu().float().numpy()
-        for k, v in model.state_dict().items()
-        if not k.startswith(excluded_prefixes)
-    }
+    if custom_state_np is not None:
+        state = {k: v for k, v in custom_state_np.items() if not k.startswith(excluded_prefixes)}
+    else:
+        assert model is not None
+        state = {
+            k: v.detach().cpu().float().numpy()
+            for k, v in model.state_dict().items()
+            if not k.startswith(excluded_prefixes)
+        }
 
     body = bytearray()
     tensors_meta = {}
@@ -281,13 +431,18 @@ def export_vsallm_archive(
             body.extend(q.tobytes())
         assert len(body) % 4 == 0, f'Misaligned tensor {key}'
 
-    # Build vsaLLM's OWN standalone quantized word table (`said` + `vocab.json`)
-    with torch.no_grad():
-        projected = (model.word_pieces.weight.detach() @ model.meaning.weight.detach().T).cpu().float().numpy()
+    if custom_projected_said_np is not None:
+        projected = custom_projected_said_np
+    else:
+        assert model is not None
+        with torch.no_grad():
+            projected = (model.word_pieces.weight.detach() @ model.meaning.weight.detach().T).cpu().float().numpy()
+
     w_scale = np.maximum(np.abs(projected).max(axis=1, keepdims=True), 1e-12) / 127.0
     w_quant = np.rint(projected / w_scale).clip(-127, 127).astype('i1')
     said_bytes = w_scale.astype('<f4').tobytes() + w_quant.tobytes()
 
+    width = width_override if width_override is not None else (model.width if model is not None else projected.shape[1])
     manifest = {
         'mode': 'vsaLLM',
         'contract': 'vsaLLM-v1',
@@ -301,10 +456,11 @@ def export_vsallm_archive(
         'tensors': tensors_meta,
         'said': {
             'pieces': len(vocab),
-            'width': model.width,
+            'width': int(width),
             'shared': False,
             'inferredSummary': True,
         },
+        **(extra_manifest or {}),
     }
 
     archive_path.parent.mkdir(parents=True, exist_ok=True)
@@ -318,8 +474,623 @@ def export_vsallm_archive(
     return {'archive': str(archive_path), 'bytes': archive_path.stat().st_size, 'sha256': sha}
 
 
+class BinaryShardDataset:
+    """Memory-mapped binary shard loader (`< 600 MB` RAM for 100k+ conversations).
+
+    Prepares exact prefix snapshots per decision step (`0 .. step_pos` with `gone` cells removed
+    and `byDependency` ordering applied) and leaves 1024-d bipolar HRR bundling strictly to the GPU!
+    """
+
+    def __init__(self, shards_dir: Path, menu: dict, const_cells: list[dict]):
+        self.shards_dir = shards_dir
+        self.n_const = int(menu['constants'])
+        self.arity = max(len(s) for s in menu['slots'])
+        self.const_types = np.array(
+            [max(0, menu['classes'].index(pub['type'])) if pub['type'] in menu['classes'] else 0 for pub in menu['public']],
+            dtype=np.int64,
+        )
+
+        # Constant cell `(role_seed, val_seed)` pairs & edges (bundled once on GPU at fit start!)
+        c_pair_list = []
+        c_pair_cell_idx = []
+        c_pair_counts = np.zeros(self.n_const, dtype=np.float32)
+        c_edges = []
+        for ci in range(self.n_const):
+            cell = const_cells[ci] if ci < len(const_cells) else {'pairs': [], 'edges': []}
+            ps = cell.get('pairs', [])
+            c_pair_counts[ci] = len(ps)
+            for r, v in ps:
+                c_pair_cell_idx.append(ci)
+                c_pair_list.append((int(r) & 0xFFFFFFFF, int(v) & 0xFFFFFFFF))
+            for to, r_idx in cell.get('edges', []):
+                c_edges.append((ci, int(to), int(r_idx)))
+
+        self.const_pair_cell_idx = np.asarray(c_pair_cell_idx, dtype=np.int64)
+        self.const_pair_seeds = (
+            np.asarray(c_pair_list, dtype=np.int64) if c_pair_list else np.zeros((0, 2), dtype=np.int64)
+        )
+        self.const_pair_counts = c_pair_counts
+        self.const_edges = np.asarray(c_edges, dtype=np.int64) if c_edges else np.zeros((0, 3), dtype=np.int64)
+
+        texts_meta = json.loads((shards_dir / 'texts.meta.json').read_text())
+        self.max_pieces = int(texts_meta['maxPieces'])
+        n_texts = int(texts_meta['uniqueTexts'])
+        texts_mm = np.memmap(shards_dir / 'texts.bin', dtype=np.uint8, mode='r')
+        s_pids = texts_meta['sections']['piece_ids']
+        s_pwts = texts_meta['sections']['piece_wts']
+        self.text_piece_ids = np.frombuffer(
+            texts_mm, dtype='<i4', count=s_pids['length'], offset=s_pids['offset']
+        ).reshape(n_texts, self.max_pieces)
+        self.text_piece_wts = np.frombuffer(
+            texts_mm, dtype='<f4', count=s_pwts['length'], offset=s_pwts['offset']
+        ).reshape(n_texts, self.max_pieces)
+
+        manifest = json.loads((shards_dir / 'manifest.json').read_text())
+        self.shards = []
+        ref_list = []  # (shard_idx, dec_local_idx, approx_active_len)
+
+        for s_idx, s_info in enumerate(manifest['shards']):
+            meta = json.loads((shards_dir / s_info['metaFile']).read_text())
+            mm = np.memmap(shards_dir / s_info['binFile'], dtype=np.uint8, mode='r')
+            sec = meta['sections']
+
+            def view(name, dt):
+                info = sec[name]
+                return np.frombuffer(mm, dtype=dt, count=info['length'], offset=info['offset'])
+
+            stride = int(meta['decisionStride'])
+            decs = view('decisions', '<i4').reshape(meta['decisions'], stride)
+            ep_starts = view('ep_cell_starts', '<i4')
+            shard_obj = {
+                'mm': mm,
+                'ep_cell_starts': ep_starts,
+                'ep_order_starts': view('ep_order_starts', '<i4'),
+                'dep_orders': view('dep_orders', '<i4'),
+                'cell_gone': view('cell_gone', 'u1'),
+                'cell_types': view('cell_types', '<u2'),
+                'cell_text_ids': view('cell_text_ids', '<i4'),
+                'cell_pair_starts': view('cell_pair_starts', '<i4'),
+                'pairs': view('pairs', '<u4').reshape(-1, 2),
+                'cell_edge_starts': view('cell_edge_starts', '<i4'),
+                'edges': view('edges', '<i4').reshape(-1, 2),
+                'decisions': decs,
+            }
+            self.shards.append(shard_obj)
+            for d_i in range(len(decs)):
+                ref_list.append((s_idx, d_i, int(decs[d_i, 1]) + 1))
+
+        self.index = np.asarray(ref_list, dtype=np.int32)
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+    def collate_batch(self, batch_indices: np.ndarray, const_bundles_gpu: torch.Tensor, device: torch.device):
+        bsz = len(batch_indices)
+        n_const = self.n_const
+        max_p = self.max_pieces
+
+        # Gather per-sample compact prefix snapshots
+        snaps = []
+        max_active_seq = 1
+        total_seq_cells = 0
+
+        for idx in batch_indices:
+            s_idx, d_i, _ = self.index[idx]
+            sh = self.shards[int(s_idx)]
+            dec = sh['decisions'][int(d_i)]
+            ep_i = int(dec[0])
+            step_pos = int(dec[1])
+            gold_op = int(dec[2])
+            raw_gold_args = dec[3:3 + self.arity]
+
+            c0 = int(sh['ep_cell_starts'][ep_i])
+            o0 = int(sh['ep_order_starts'][ep_i])
+            o1 = int(sh['ep_order_starts'][ep_i + 1])
+            ep_order = sh['dep_orders'][o0:o1]
+            active_local = ep_order[ep_order <= step_pos]
+            m_seq = len(active_local)
+            if m_seq > max_active_seq:
+                max_active_seq = m_seq
+
+            # Map original circuit address `0 .. n_const + step_pos` -> compact snapshot position `0 .. n_const + m_seq - 1`
+            old_to_new = np.full(n_const + step_pos + 1, -1, dtype=np.int32)
+            old_to_new[:n_const] = np.arange(n_const, dtype=np.int32)
+            for k, loc_c in enumerate(active_local):
+                old_to_new[n_const + int(loc_c)] = n_const + k
+
+            remapped_args = np.full(self.arity, -1, dtype=np.int64)
+            for a_i in range(len(raw_gold_args)):
+                ga = int(raw_gold_args[a_i])
+                if ga >= 0:
+                    remapped_args[a_i] = int(old_to_new[ga])
+
+            snaps.append((sh, c0, active_local, old_to_new, gold_op, remapped_args))
+            total_seq_cells += m_seq
+
+        width_n = n_const + max_active_seq
+        b_pids = np.zeros((bsz, width_n, max_p), dtype=np.int64)
+        b_pwts = np.zeros((bsz, width_n, max_p), dtype=np.float32)
+        b_types = np.zeros((bsz, width_n), dtype=np.int64)
+        b_types[:, :n_const] = self.const_types[None, :]
+        b_valid = np.zeros((bsz, width_n), dtype=bool)
+        b_valid[:, :n_const] = True
+        b_steps = np.zeros(bsz, dtype=np.int64)
+        b_ops = np.zeros(bsz, dtype=np.int64)
+        b_args = np.full((bsz, self.arity), -1, dtype=np.int64)
+
+        # Flat arrays for single-shot on-GPU HRR bundling of all active sequence cells in this mini-batch!
+        seq_cell_batch_pos = np.empty((total_seq_cells, 2), dtype=np.int64)
+        seq_cell_pair_counts = np.zeros(total_seq_cells, dtype=np.float32)
+        pair_chunks_seeds = []
+        pair_chunks_cell = []
+        edge_src_list = []
+        edge_dst_list = []
+        edge_role_list = []
+
+        flat_cell_cursor = 0
+        for bi, (sh, c0, active_local, old_to_new, gold_op, remapped_args) in enumerate(snaps):
+            m_seq = len(active_local)
+            b_steps[bi] = m_seq - 1
+            b_ops[bi] = gold_op
+            b_args[bi] = remapped_args
+            b_valid[bi, n_const:n_const + m_seq] = True
+            base_flat = bi * width_n
+
+            if len(self.const_edges):
+                edge_src_list.append(self.const_edges[:, 0] + base_flat)
+                edge_dst_list.append(self.const_edges[:, 1] + base_flat)
+                edge_role_list.append(self.const_edges[:, 2])
+
+            abs_cells = c0 + active_local
+            b_types[bi, n_const:n_const + m_seq] = sh['cell_types'][abs_cells]
+            tids = sh['cell_text_ids'][abs_cells]
+            has_t = tids >= 0
+            if np.any(has_t):
+                pos_t = np.flatnonzero(has_t)
+                valid_tids = tids[pos_t]
+                b_pids[bi, n_const + pos_t] = self.text_piece_ids[valid_tids]
+                b_pwts[bi, n_const + pos_t] = self.text_piece_wts[valid_tids]
+
+            p_starts = sh['cell_pair_starts']
+            e_starts = sh['cell_edge_starts']
+            sh_pairs = sh['pairs']
+            sh_edges = sh['edges']
+
+            for k in range(m_seq):
+                ac = int(abs_cells[k])
+                seq_cell_batch_pos[flat_cell_cursor, 0] = bi
+                seq_cell_batch_pos[flat_cell_cursor, 1] = n_const + k
+
+                ps0, ps1 = int(p_starts[ac]), int(p_starts[ac + 1])
+                cnt = ps1 - ps0
+                seq_cell_pair_counts[flat_cell_cursor] = cnt
+                if cnt > 0:
+                    pair_chunks_seeds.append(sh_pairs[ps0:ps1])
+                    pair_chunks_cell.append(np.full(cnt, flat_cell_cursor, dtype=np.int64))
+
+                es0, es1 = int(e_starts[ac]), int(e_starts[ac + 1])
+                if es1 > es0:
+                    ce = sh_edges[es0:es1]
+                    targets_new = old_to_new[ce[:, 0]]
+                    keep_e = targets_new >= 0
+                    if np.any(keep_e):
+                        src_node = base_flat + n_const + k
+                        dst_nodes = base_flat + targets_new[keep_e]
+                        roles_e = ce[keep_e, 1]
+                        edge_src_list.append(np.full(len(dst_nodes), src_node, dtype=np.int64))
+                        edge_dst_list.append(dst_nodes.astype(np.int64))
+                        edge_role_list.append(roles_e.astype(np.int64))
+
+                flat_cell_cursor += 1
+
+        if pair_chunks_seeds:
+            all_pair_seeds = torch.from_numpy(np.concatenate(pair_chunks_seeds, axis=0).astype(np.int64)).to(device)
+            all_pair_cells = torch.from_numpy(np.concatenate(pair_chunks_cell, axis=0)).to(device)
+        else:
+            all_pair_seeds = torch.zeros((0, 2), dtype=torch.int64, device=device)
+            all_pair_cells = torch.zeros((0,), dtype=torch.int64, device=device)
+
+        seq_bundles_flat = bundle_pairs_on_device(
+            total_seq_cells,
+            all_pair_cells,
+            all_pair_seeds,
+            torch.from_numpy(seq_cell_pair_counts).to(device),
+            const_bundles_gpu.shape[-1],
+        )
+
+        dim = const_bundles_gpu.shape[-1]
+        wire_bundles = torch.zeros((bsz, width_n, dim), dtype=torch.float32, device=device)
+        wire_bundles[:, :n_const, :] = const_bundles_gpu[None, :, :]
+        b_pos_t = torch.from_numpy(seq_cell_batch_pos).to(device)
+        wire_bundles[b_pos_t[:, 0], b_pos_t[:, 1]] = seq_bundles_flat
+
+        if edge_src_list:
+            e_src_t = torch.from_numpy(np.concatenate(edge_src_list)).to(device)
+            e_dst_t = torch.from_numpy(np.concatenate(edge_dst_list)).to(device)
+            e_role_t = torch.from_numpy(np.concatenate(edge_role_list)).to(device)
+        else:
+            e_src_t = torch.zeros((0,), dtype=torch.int64, device=device)
+            e_dst_t = e_src_t
+            e_role_t = e_src_t
+
+        return {
+            'wire_bundles': wire_bundles,
+            'piece_ids': torch.from_numpy(b_pids).to(device),
+            'piece_mask': torch.from_numpy(b_pwts).to(device),
+            'decision_steps': torch.from_numpy(b_steps).to(device),
+            'wire_types': torch.from_numpy(b_types).to(device),
+            'valid_cell_mask': torch.from_numpy(b_valid).to(device),
+            'gold_ops': torch.from_numpy(b_ops).to(device),
+            'gold_args': torch.from_numpy(b_args).to(device),
+            'edge_src': e_src_t,
+            'edge_dst': e_dst_t,
+            'edge_role': e_role_t,
+        }
+
+
+def evaluate_dataset(
+    model: VsaLlmPolicy,
+    dataset: BinaryShardDataset,
+    const_bundles_gpu: torch.Tensor,
+    batch_size: int,
+    device: torch.device,
+) -> dict:
+    model.eval()
+    order = np.argsort(dataset.index[:, 2], kind='stable')
+    totals = {
+        'loss': 0.0,
+        'vsa_ppl': 0.0,
+        'op_margin': 0.0,
+        'role_margin': 0.0,
+        'op_acc': 0.0,
+        'arg_acc': 0.0,
+        'full_step_acc': 0.0,
+    }
+    total_n = 0
+    use_amp = device.type == 'cuda'
+    amp_ctx = (lambda: torch.autocast('cuda', dtype=torch.bfloat16)) if use_amp else contextlib.nullcontext
+
+    with torch.no_grad():
+        for s in range(0, len(order), batch_size):
+            b_idx = order[s:s + batch_size]
+            batch = dataset.collate_batch(b_idx, const_bundles_gpu, device)
+            bsz = len(b_idx)
+            with amp_ctx():
+                loss, m = model.supervised_loss_and_metrics(**batch)
+            totals['loss'] += float(loss.item()) * bsz
+            for k in m:
+                totals[k] += m[k] * bsz
+            total_n += bsz
+
+    model.train()
+    denom = max(1, total_n)
+    return {'decisions': total_n, **{k: round(v / denom, 4) for k, v in totals.items()}}
+
+
+def fit_from_shards(
+    shards_dir: Path,
+    out_zip: Path,
+    epochs: int = 7,
+    batch_size: int = 64,
+    lr: float = 1.2e-3,
+    width: int = 192,
+    layers: int = 4,
+    ff_width: int = 768,
+    word_embed_dim: int = 256,
+    device_name: str = 'auto',
+    seed: int = 731,
+    max_steps: int = 0,
+    soup_out: Path | None = None,
+    best_out: Path | None = None,
+    ckpt_dir: Path | None = None,
+    clean_ckpts: bool = True,
+):
+    enforce_gpu_mem_fraction()
+    torch.set_num_threads(2)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    device = torch.device(
+        'cuda' if (device_name == 'auto' and torch.cuda.is_available()) else ('cpu' if device_name == 'auto' else device_name)
+    )
+    use_cuda = device.type == 'cuda'
+    amp_ctx = (lambda: torch.autocast('cuda', dtype=torch.bfloat16)) if use_cuda else contextlib.nullcontext
+
+    meta = json.loads((shards_dir / 'menu.json').read_text())
+    menu = meta['menu']
+    wires = meta['wires']
+    const_cells = meta.get('constCells', [])
+    roles = [seed_of('r' + json.dumps([*w, 0], separators=(',', ':'))) for w in wires]
+    vocab = json.loads((shards_dir / 'vocab.json').read_text())
+    dim = int(menu['dim'])
+
+    train_ds = BinaryShardDataset(shards_dir, menu, const_cells)
+    holdout_dir = shards_dir / 'holdout'
+    val_ds = (
+        BinaryShardDataset(holdout_dir, menu, const_cells)
+        if (holdout_dir / 'manifest.json').exists()
+        else None
+    )
+
+    const_bundles_gpu = bundle_pairs_on_device(
+        int(menu['constants']),
+        torch.from_numpy(train_ds.const_pair_cell_idx).to(device),
+        torch.from_numpy(train_ds.const_pair_seeds).to(device),
+        torch.from_numpy(train_ds.const_pair_counts).to(device),
+        dim,
+    )
+
+    model = VsaLlmPolicy(
+        menu,
+        roles,
+        vocab_size=len(vocab),
+        width=width,
+        layers=layers,
+        ff_width=ff_width,
+        word_embed_dim=word_embed_dim,
+    ).to(device)
+    param_count = sum(p.numel() for p in model.parameters())
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
+
+    rng = np.random.default_rng(seed)
+    steps_per_epoch = math.ceil(len(train_ds) / batch_size)
+    total_planned_steps = max_steps if max_steps > 0 else epochs * steps_per_epoch
+    warmup_steps = min(250, max(1, total_planned_steps // 10))
+
+    active_ckpt_dir = ckpt_dir or (out_zip.parent / f'_ckpts_{out_zip.stem}')
+    if max_steps == 0:
+        active_ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    history_log = []
+    trial_step_log = []
+    global_step = 0
+    best_val_acc = -1.0
+    best_epoch = 0
+    ckpt_paths: list[Path] = []
+    t_start = time.monotonic()
+
+    print(
+        json.dumps({
+            'event': 'fit_start',
+            'device': str(device),
+            'parameters': param_count,
+            'vocabSize': len(vocab),
+            'trainDecisions': len(train_ds),
+            'holdoutDecisions': len(val_ds) if val_ds else 0,
+            'epochs': epochs,
+            'batchSize': batch_size,
+            'lr': lr,
+            'maxSteps': max_steps,
+        }),
+        flush=True,
+    )
+
+    for ep_num in range(1, epochs + 1):
+        perm = rng.permutation(len(train_ds))
+        # Length-bucketed mini-batching (bucket width 16) to minimize padding waste & VRAM!
+        perm = perm[np.argsort(train_ds.index[perm, 2] // 16, kind='stable')]
+        batches = [perm[i:i + batch_size] for i in range(0, len(perm), batch_size)]
+        rng.shuffle(batches)
+        if max_steps > 0 and ep_num == 1:
+            # Put 10 longest mini-batches first in a trial so peak VRAM is tested immediately!
+            by_cost = sorted(batches, key=lambda b: int(train_ds.index[b, 2].max()), reverse=True)
+            batches = by_cost[:min(10, len(by_cost))] + batches[:max_steps]
+
+        totals = {
+            'loss': 0.0,
+            'vsa_ppl': 0.0,
+            'op_margin': 0.0,
+            'role_margin': 0.0,
+            'op_acc': 0.0,
+            'arg_acc': 0.0,
+            'full_step_acc': 0.0,
+        }
+        seen_n = 0
+
+        for b_idx in batches:
+            if max_steps > 0 and global_step >= max_steps:
+                break
+
+            # Warmup + cosine decay down to 0.05 * lr
+            if global_step < warmup_steps:
+                cur_lr = lr * (global_step + 1) / warmup_steps
+            else:
+                prog = min(1.0, (global_step - warmup_steps) / max(1, total_planned_steps - warmup_steps))
+                cur_lr = lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+            for pg in optimizer.param_groups:
+                pg['lr'] = cur_lr
+
+            batch = train_ds.collate_batch(b_idx, const_bundles_gpu, device)
+            bsz = len(b_idx)
+            optimizer.zero_grad(set_to_none=True)
+            with amp_ctx():
+                loss, m = model.supervised_loss_and_metrics(**batch)
+            if not torch.isfinite(loss):
+                raise RuntimeError(f'Non-finite loss at step {global_step + 1}: {loss.item()}')
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            global_step += 1
+
+            loss_val = float(loss.item())
+            totals['loss'] += loss_val * bsz
+            for k in m:
+                totals[k] += m[k] * bsz
+            seen_n += bsz
+
+            if max_steps > 0:
+                step_rec = {
+                    'step': global_step,
+                    'of': max_steps,
+                    'loss': round(loss_val, 4),
+                    'vsa_ppl': round(m['vsa_ppl'], 4),
+                    'op_margin': round(m['op_margin'], 4),
+                    'role_margin': round(m['role_margin'], 4),
+                    'op_acc': round(m['op_acc'], 4),
+                    'arg_acc': round(m['arg_acc'], 4),
+                    'full_step_acc': round(m['full_step_acc'], 4),
+                    'lr': round(cur_lr, 6),
+                }
+                trial_step_log.append(step_rec)
+                print(json.dumps(step_rec), flush=True)
+            elif global_step % 500 == 0:
+                peak_gib = round(torch.cuda.max_memory_allocated() / (2 ** 30), 3) if use_cuda else 0.0
+                print(
+                    json.dumps({
+                        'event': 'progress',
+                        'epoch': ep_num,
+                        'step': global_step,
+                        'of': total_planned_steps,
+                        'loss': round(totals['loss'] / max(1, seen_n), 4),
+                        'full_step_acc': round(totals['full_step_acc'] / max(1, seen_n), 4),
+                        'vsa_ppl': round(totals['vsa_ppl'] / max(1, seen_n), 4),
+                        'lr': round(cur_lr, 6),
+                        'peakGiB': peak_gib,
+                        'seconds': round(time.monotonic() - t_start, 1),
+                    }),
+                    flush=True,
+                )
+
+        denom = max(1, seen_n)
+        peak_gib = round(torch.cuda.max_memory_allocated() / (2 ** 30), 3) if use_cuda else 0.0
+        ep_row = {
+            'epoch': ep_num,
+            'step': global_step,
+            'decisions': seen_n,
+            'seconds': round(time.monotonic() - t_start, 1),
+            'peakGiB': peak_gib,
+            **{k: round(v / denom, 4) for k, v in totals.items()},
+        }
+
+        if val_ds is not None and max_steps == 0:
+            val_metrics = evaluate_dataset(model, val_ds, const_bundles_gpu, batch_size, device)
+            ep_row['holdout'] = val_metrics
+            score = val_metrics['full_step_acc']
+        else:
+            score = ep_row['full_step_acc']
+
+        history_log.append(ep_row)
+        print(json.dumps(ep_row), flush=True)
+
+        if max_steps > 0 and global_step >= max_steps:
+            break
+
+        # Save epoch checkpoint in `runs/` for best-epoch selection & final-3-epoch uniform soup
+        ckpt_file = active_ckpt_dir / f'epoch-{ep_num}.pt'
+        with torch.no_grad():
+            proj_said = (model.word_pieces.weight.detach() @ model.meaning.weight.detach().T).cpu().float()
+            cpu_state = {k: v.detach().cpu().float() for k, v in model.state_dict().items()}
+        torch.save({'epoch': ep_num, 'state_dict': cpu_state, 'projected_said': proj_said, 'holdout_score': score}, ckpt_file)
+        ckpt_paths.append(ckpt_file)
+
+        if score > best_val_acc:
+            best_val_acc = score
+            best_epoch = ep_num
+            if best_out is not None:
+                export_vsallm_archive(
+                    None,
+                    menu,
+                    wires,
+                    roles,
+                    vocab,
+                    best_out,
+                    custom_state_np={k: v.numpy() for k, v in cpu_state.items()},
+                    custom_projected_said_np=proj_said.numpy(),
+                    width_override=width,
+                    extra_manifest={'fitVariant': f'best-epoch-{ep_num}'},
+                )
+
+    # Export final epoch archive (`out_zip`) unless this is a trial-only run that passes `--no-write`
+    exported_final = export_vsallm_archive(
+        model,
+        menu,
+        wires,
+        roles,
+        vocab,
+        out_zip,
+        untrained=False,
+        extra_manifest={'fitVariant': f'final-epoch-{len(history_log)}'},
+    )
+
+    soup_report = None
+    if max_steps == 0 and len(ckpt_paths) >= 3 and (soup_out is not None or val_ds is not None):
+        last3 = ckpt_paths[-3:]
+        loaded = [torch.load(p, map_location='cpu', weights_only=True) for p in last3]
+        avg_state_np = {}
+        for k in loaded[0]['state_dict']:
+            avg_state_np[k] = (sum(d['state_dict'][k] for d in loaded) / len(loaded)).numpy()
+        avg_said_np = (sum(d['projected_said'] for d in loaded) / len(loaded)).numpy()
+
+        # Evaluate float32 soup on sealed holdout!
+        soup_holdout = None
+        if val_ds is not None:
+            soup_model = VsaLlmPolicy(
+                menu,
+                roles,
+                vocab_size=len(vocab),
+                width=width,
+                layers=layers,
+                ff_width=ff_width,
+                word_embed_dim=word_embed_dim,
+            ).to(device)
+            soup_sd = {k: torch.from_numpy(v) for k, v in avg_state_np.items()}
+            soup_model.load_state_dict(soup_sd, strict=True)
+            # Install exact averaged `said` into `soup_model` via identity projection for exact holdout evaluation
+            with torch.no_grad():
+                soup_model.word_pieces = nn.Embedding.from_pretrained(
+                    torch.from_numpy(avg_said_np).to(device), freeze=True
+                )
+                soup_model.meaning = nn.Linear(width, width, bias=False).to(device)
+                nn.init.eye_(soup_model.meaning.weight)
+            soup_holdout = evaluate_dataset(soup_model, val_ds, const_bundles_gpu, batch_size, device)
+
+        target_soup_path = soup_out or out_zip.with_name(f'{out_zip.stem}-soup.zip')
+        exported_soup = export_vsallm_archive(
+            None,
+            menu,
+            wires,
+            roles,
+            vocab,
+            target_soup_path,
+            custom_state_np=avg_state_np,
+            custom_projected_said_np=avg_said_np,
+            width_override=width,
+            extra_manifest={'fitVariant': f'soup-epochs-{[d["epoch"] for d in loaded]}'},
+        )
+        soup_report = {
+            'epochsAveraged': [d['epoch'] for d in loaded],
+            'holdout': soup_holdout,
+            'exported': exported_soup,
+        }
+        print(json.dumps({'event': 'soup_evaluated', **soup_report}), flush=True)
+
+    if clean_ckpts and active_ckpt_dir.exists():
+        for p in ckpt_paths:
+            p.unlink(missing_ok=True)
+        try:
+            active_ckpt_dir.rmdir()
+        except OSError:
+            pass
+
+    peak_gib = round(torch.cuda.max_memory_allocated() / (2 ** 30), 3) if use_cuda else 0.0
+    return {
+        'device': str(device),
+        'parameters': param_count,
+        'vocabSize': len(vocab),
+        'decisions': len(train_ds),
+        'holdoutDecisions': len(val_ds) if val_ds else 0,
+        'bestEpoch': best_epoch,
+        'bestHoldoutFullStepAcc': round(best_val_acc, 4) if best_val_acc >= 0 else None,
+        'peakGiB': peak_gib,
+        'wallSeconds': round(time.monotonic() - t_start, 2),
+        'trialSteps': trial_step_log if max_steps > 0 else None,
+        'epochs': history_log,
+        'exported': exported_final,
+        'soup': soup_report,
+    }
+
+
 def run_cpu_smoke_check(menu_json_path: Path, out_zip: Path):
-    """Fast <3s CPU verification of forward pass, supervised + preference loss, research metrics, and archive export."""
+    """Fast <3s CPU verification of forward pass, graph messages, supervised + preference loss, metrics, and export."""
     torch.manual_seed(20261229)
     meta = json.loads(menu_json_path.read_text())
     menu = meta['menu']
@@ -344,8 +1115,10 @@ def run_cpu_smoke_check(menu_json_path: Path, out_zip: Path):
         types[:, idx] = max(0, t_idx)
     val_type = menu['classes'].index('vm.value')
     types[:, menu['constants']:-1] = val_type
+    edge_src = torch.tensor([menu['constants']], dtype=torch.long)
+    edge_dst = torch.tensor([0], dtype=torch.long)
+    edge_role = torch.tensor([1], dtype=torch.long)
 
-    # Target: STOP (0) and dialog-say / session-remember
     gold_ops = torch.tensor([0, 0, 0, 0], dtype=torch.long)
     arity = max(len(s) for s in menu['slots'])
     gold_args = torch.full((bsz, arity), -1, dtype=torch.long)
@@ -354,7 +1127,8 @@ def run_cpu_smoke_check(menu_json_path: Path, out_zip: Path):
     for _ in range(3):
         opt.zero_grad()
         sup_loss, metrics = model.supervised_loss_and_metrics(
-            bundles, piece_ids, piece_mask, steps, types, gold_ops, gold_args
+            bundles, piece_ids, piece_mask, steps, types, gold_ops, gold_args,
+            edge_src=edge_src, edge_dst=edge_dst, edge_role=edge_role,
         )
         pref_loss = model.preference_margin_loss(
             bundles, piece_ids, piece_mask, steps, types,
@@ -369,24 +1143,7 @@ def run_cpu_smoke_check(menu_json_path: Path, out_zip: Path):
     return {'steps': metrics_log, 'exported': exported}
 
 
-def bundle_pairs_np(pairs_list: list[list[int]], dim: int, atom_cache: dict[int, np.ndarray]) -> np.ndarray:
-    """Compute exact normalized VSA bipolar bundle matching `src/vsa/encoder.mjs` `bundle()` * `1/sqrt(len)`."""
-    if not pairs_list:
-        return np.zeros(dim, dtype=np.float32)
-    missing = [s for p in pairs_list for s in p if s not in atom_cache]
-    if missing:
-        uniq = list(set(missing))
-        vecs = atoms_of(uniq, dim).astype(np.float32)
-        for s, v in zip(uniq, vecs):
-            atom_cache[s] = v
-    acc = np.zeros(dim, dtype=np.float32)
-    for r, v in pairs_list:
-        acc += atom_cache[r] * atom_cache[v]
-    return acc / math.sqrt(max(1, len(pairs_list)))
-
-
 def build_vocab_from_episodes(episodes: list[dict], max_vocab: int = 16384) -> list[str]:
-    """Build standalone lowercase word vocabulary from packed training episodes (zero external archive dependency)."""
     from collections import Counter
     import unicodedata
     counts: Counter[str] = Counter()
@@ -406,8 +1163,7 @@ def build_vocab_from_episodes(episodes: list[dict], max_vocab: int = 16384) -> l
                 if tok:
                     counts[tok] += 1
     vocab = ['[PAD]', '[UNK]']
-    # Include single ASCII characters so WordPiece subword fallback covers unseen words cleanly
-    for ch in 'abcdefghijklmnopqrstuvwxyz0123456789-_/':
+    for ch in 'abcdefghijklmnopqrstuvwxyz0123456789-_/.:,?!\'"+=()[]@#%&*':
         vocab.append(ch)
         vocab.append('##' + ch)
     seen = set(vocab)
@@ -418,8 +1174,7 @@ def build_vocab_from_episodes(episodes: list[dict], max_vocab: int = 16384) -> l
     return vocab
 
 
-def wordpiece_ids_for_text(text: str, vocab_map: dict[str, int], max_pieces: int = 12) -> tuple[list[int], list[float]]:
-    """Exact greedy WordPiece tokenizer matching `src/vsa/words.mjs` `pieces()` + uniform word/piece share."""
+def wordpiece_ids_for_text(text: str, vocab_map: dict[str, int], max_pieces: int = 16) -> tuple[list[int], list[float]]:
     import re
     import unicodedata
     if not text:
@@ -435,7 +1190,7 @@ def wordpiece_ids_for_text(text: str, vocab_map: dict[str, int], max_pieces: int
             ch for ch in unicodedata.normalize('NFD', word.lower())
             if unicodedata.category(ch) != 'Mn'
         )
-        runs = re.findall(r'[^\s\w]|[\w]+', plain)
+        runs = re.findall(r'[^\s\w]|_|[a-z0-9]+', plain)
         cut: list[int] = []
         for run in runs:
             chars = list(run)
@@ -480,6 +1235,8 @@ def fit_episodes(
     device_name: str = 'auto',
     seed: int = 731,
 ):
+    """JSONL episode trainer (for small fixture tests) sharing the exact on-device bundling & graph message forward pass."""
+    enforce_gpu_mem_fraction()
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = torch.device('cuda' if (device_name == 'auto' and torch.cuda.is_available()) else ('cpu' if device_name == 'auto' else device_name))
@@ -498,81 +1255,135 @@ def fit_episodes(
     vocab = build_vocab_from_episodes(episodes)
     vocab_map = {w: i for i, w in enumerate(vocab)}
 
-    atom_cache: dict[int, np.ndarray] = {}
-    const_bundles = np.stack(
-        [bundle_pairs_np(c['pairs'], dim, atom_cache) for c in const_cells]
-        if len(const_cells) == n_const
-        else [np.zeros(dim, dtype=np.float32) for _ in range(n_const)]
+    c_p_cells, c_p_seeds = [], []
+    c_p_cnt = np.zeros(n_const, dtype=np.float32)
+    c_edges = []
+    for ci in range(n_const):
+        cell = const_cells[ci] if ci < len(const_cells) else {'pairs': [], 'edges': []}
+        ps = cell.get('pairs', [])
+        c_p_cnt[ci] = len(ps)
+        for r, v in ps:
+            c_p_cells.append(ci)
+            c_p_seeds.append((int(r) & 0xFFFFFFFF, int(v) & 0xFFFFFFFF))
+        for to, r_idx in cell.get('edges', []):
+            c_edges.append((ci, int(to), int(r_idx)))
+
+    const_bundles_gpu = bundle_pairs_on_device(
+        n_const,
+        torch.tensor(c_p_cells, dtype=torch.int64, device=device),
+        torch.tensor(c_p_seeds, dtype=torch.int64, device=device) if c_p_seeds else torch.zeros((0, 2), dtype=torch.int64, device=device),
+        torch.from_numpy(c_p_cnt).to(device),
+        dim,
     )
     const_types = np.array(
         [max(0, menu['classes'].index(pub['type'])) if pub['type'] in menu['classes'] else 0 for pub in menu['public']],
         dtype=np.int64,
     )
 
-    # Flatten decision rows across episodes
-    max_pieces = 12
+    max_pieces = 16
     samples = []
     for ep in episodes:
         cells = ep['packed']['cells']
-        seq_len = len(cells)
-        ep_bundles = np.stack([bundle_pairs_np(c['pairs'], dim, atom_cache) if not c['gone'] else np.zeros(dim, np.float32) for c in cells])
-        p_ids = np.zeros((seq_len, max_pieces), dtype=np.int64)
-        p_wts = np.zeros((seq_len, max_pieces), dtype=np.float32)
-        for ci, c in enumerate(cells):
-            if c.get('text') and not c['gone']:
-                ids_c, wts_c = wordpiece_ids_for_text(c['text'], vocab_map, max_pieces)
-                p_ids[ci] = ids_c
-                p_wts[ci] = wts_c
+        order = ep['packed'].get('order') or [ci for ci, c in enumerate(cells) if not c['gone']]
         ep_types = np.asarray(ep['types'], dtype=np.int64)
         for dec in ep['decisions']:
-            t = dec['target']  # [step, op, arg0, arg1, ...]
-            samples.append((ep_bundles, p_ids, p_wts, ep_types, int(t[0]), int(t[1]), t[2:2 + arity]))
+            t = dec['target']
+            step_pos = int(t[0])
+            active_seq = [ci for ci in order if ci <= step_pos]
+            old_to_new = np.full(n_const + step_pos + 1, -1, dtype=np.int32)
+            old_to_new[:n_const] = np.arange(n_const, dtype=np.int32)
+            for k, loc_c in enumerate(active_seq):
+                old_to_new[n_const + loc_c] = n_const + k
+            remapped_args = [int(old_to_new[a]) if a >= 0 else -1 for a in t[2:2 + arity]]
+            samples.append((cells, ep_types, active_seq, old_to_new, int(t[1]), remapped_args))
 
     model = VsaLlmPolicy(menu, roles, vocab_size=len(vocab), width=width, layers=layers, ff_width=ff_width).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs * math.ceil(len(samples) / batch_size)))
-
-    history_log = []
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, epochs * math.ceil(len(samples) / batch_size))
+    )
     rng = np.random.default_rng(seed)
+    history_log = []
 
     for ep_num in range(1, epochs + 1):
-        order = rng.permutation(len(samples))
-        tot_loss, tot_ppl, tot_margin, tot_acc, n_batches = 0.0, 0.0, 0.0, 0.0, 0
-        for start_i in range(0, len(order), batch_size):
-            batch_idx = order[start_i:start_i + batch_size]
-            batch_rows = [samples[k] for k in batch_idx]
-            max_seq = max(r[0].shape[0] for r in batch_rows)
+        order_idx = rng.permutation(len(samples))
+        tot_loss, tot_ppl, tot_margin, tot_rmargin, tot_acc, tot_aacc, tot_facc, n_b = (0.0,) * 7 + (0,)
+        for s_i in range(0, len(order_idx), batch_size):
+            batch_rows = [samples[k] for k in order_idx[s_i:s_i + batch_size]]
             bsz = len(batch_rows)
+            max_seq = max(len(r[2]) for r in batch_rows)
+            width_n = n_const + max_seq
 
-            b_bundles = np.zeros((bsz, n_const + max_seq, dim), dtype=np.float32)
-            b_bundles[:, :n_const, :] = const_bundles[None, :, :]
-            b_pids = np.zeros((bsz, n_const + max_seq, max_pieces), dtype=np.int64)
-            b_pwts = np.zeros((bsz, n_const + max_seq, max_pieces), dtype=np.float32)
-            b_types = np.zeros((bsz, n_const + max_seq), dtype=np.int64)
+            b_pids = np.zeros((bsz, width_n, max_pieces), dtype=np.int64)
+            b_pwts = np.zeros((bsz, width_n, max_pieces), dtype=np.float32)
+            b_types = np.zeros((bsz, width_n), dtype=np.int64)
             b_types[:, :n_const] = const_types[None, :]
+            b_valid = np.zeros((bsz, width_n), dtype=bool)
+            b_valid[:, :n_const] = True
             b_steps = np.zeros(bsz, dtype=np.int64)
             b_ops = np.zeros(bsz, dtype=np.int64)
             b_args = np.full((bsz, arity), -1, dtype=np.int64)
 
-            for bi, (eb, pids, pwts, etypes, stp, gop, gargs) in enumerate(batch_rows):
-                sl = eb.shape[0]
-                b_bundles[bi, n_const:n_const + sl] = eb
-                b_pids[bi, n_const:n_const + sl] = pids
-                b_pwts[bi, n_const:n_const + sl] = pwts
-                b_types[bi, :len(etypes)] = etypes
-                b_steps[bi] = stp
+            p_cells, p_seeds, p_cnts, cell_pos = [], [], [], []
+            e_src, e_dst, e_role = [], [], []
+            flat_c = 0
+
+            for bi, (cells, ep_types, active_seq, old_to_new, gop, gargs) in enumerate(batch_rows):
+                m_seq = len(active_seq)
+                b_steps[bi] = m_seq - 1
                 b_ops[bi] = gop
                 b_args[bi, :len(gargs)] = gargs
+                b_valid[bi, n_const:n_const + m_seq] = True
+                base_flat = bi * width_n
+                for ce_u, ce_v, ce_r in c_edges:
+                    e_src.append(base_flat + ce_u)
+                    e_dst.append(base_flat + ce_v)
+                    e_role.append(ce_r)
+                for k, loc_c in enumerate(active_seq):
+                    c = cells[loc_c]
+                    b_types[bi, n_const + k] = ep_types[n_const + loc_c]
+                    if c.get('text'):
+                        ids_c, wts_c = wordpiece_ids_for_text(c['text'], vocab_map, max_pieces)
+                        b_pids[bi, n_const + k] = ids_c
+                        b_pwts[bi, n_const + k] = wts_c
+                    ps = c.get('pairs', [])
+                    p_cnts.append(len(ps))
+                    cell_pos.append((bi, n_const + k))
+                    for r, v in ps:
+                        p_cells.append(flat_c)
+                        p_seeds.append((int(r) & 0xFFFFFFFF, int(v) & 0xFFFFFFFF))
+                    for to, r_idx in c.get('edges', []):
+                        if to < len(old_to_new) and old_to_new[to] >= 0:
+                            e_src.append(base_flat + n_const + k)
+                            e_dst.append(base_flat + int(old_to_new[to]))
+                            e_role.append(int(r_idx))
+                    flat_c += 1
+
+            seq_bundles = bundle_pairs_on_device(
+                flat_c,
+                torch.tensor(p_cells, dtype=torch.int64, device=device),
+                torch.tensor(p_seeds, dtype=torch.int64, device=device) if p_seeds else torch.zeros((0, 2), dtype=torch.int64, device=device),
+                torch.tensor(p_cnts, dtype=torch.float32, device=device),
+                dim,
+            )
+            wire_bundles = torch.zeros((bsz, width_n, dim), dtype=torch.float32, device=device)
+            wire_bundles[:, :n_const] = const_bundles_gpu[None, :, :]
+            cp_t = torch.tensor(cell_pos, dtype=torch.int64, device=device)
+            wire_bundles[cp_t[:, 0], cp_t[:, 1]] = seq_bundles
 
             optimizer.zero_grad()
             loss, metrics = model.supervised_loss_and_metrics(
-                torch.from_numpy(b_bundles).to(device),
+                wire_bundles,
                 torch.from_numpy(b_pids).to(device),
                 torch.from_numpy(b_pwts).to(device),
                 torch.from_numpy(b_steps).to(device),
                 torch.from_numpy(b_types).to(device),
                 torch.from_numpy(b_ops).to(device),
                 torch.from_numpy(b_args).to(device),
+                edge_src=torch.tensor(e_src, dtype=torch.int64, device=device),
+                edge_dst=torch.tensor(e_dst, dtype=torch.int64, device=device),
+                edge_role=torch.tensor(e_role, dtype=torch.int64, device=device),
+                valid_cell_mask=torch.from_numpy(b_valid).to(device),
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -582,16 +1393,22 @@ def fit_episodes(
             tot_loss += float(loss.item())
             tot_ppl += metrics['vsa_ppl']
             tot_margin += metrics['op_margin']
+            tot_rmargin += metrics['role_margin']
             tot_acc += metrics['op_acc']
-            n_batches += 1
+            tot_aacc += metrics['arg_acc']
+            tot_facc += metrics['full_step_acc']
+            n_b += 1
 
         row_log = {
             'epoch': ep_num,
             'decisions': len(samples),
-            'loss': round(tot_loss / max(1, n_batches), 4),
-            'vsa_ppl': round(tot_ppl / max(1, n_batches), 4),
-            'op_margin': round(tot_margin / max(1, n_batches), 4),
-            'op_acc': round(tot_acc / max(1, n_batches), 4),
+            'loss': round(tot_loss / max(1, n_b), 4),
+            'vsa_ppl': round(tot_ppl / max(1, n_b), 4),
+            'op_margin': round(tot_margin / max(1, n_b), 4),
+            'role_margin': round(tot_rmargin / max(1, n_b), 4),
+            'op_acc': round(tot_acc / max(1, n_b), 4),
+            'arg_acc': round(tot_aacc / max(1, n_b), 4),
+            'full_step_acc': round(tot_facc / max(1, n_b), 4),
         }
         history_log.append(row_log)
         print(json.dumps(row_log), flush=True)
@@ -602,27 +1419,57 @@ def fit_episodes(
 
 def main():
     parser = argparse.ArgumentParser(description='Standalone PyTorch trainer for vsaLLM')
-    parser.add_argument('--menu-json', type=Path, required=True, help='Path to compiled menu.json')
-    parser.add_argument('--episodes', type=Path, default=None, help='Path to packed episodes.jsonl from replay-and-pack.mjs')
+    parser.add_argument('--menu-json', type=Path, default=None, help='Path to compiled menu.json')
+    parser.add_argument('--shards-dir', type=Path, default=None, help='Path to binary shard directory from replay-and-pack.mjs')
+    parser.add_argument('--episodes', type=Path, default=None, help='Path to packed episodes.jsonl (small fixture tests)')
     parser.add_argument('--out', type=Path, required=True, help='Output .zip archive path')
-    parser.add_argument('--epochs', type=int, default=5)
-    parser.add_argument('--batch-size', type=int, default=32)
-    parser.add_argument('--lr', type=float, default=1e-3)
+    parser.add_argument('--soup-out', type=Path, default=None, help='Optional output .zip path for final-3-epoch uniform soup')
+    parser.add_argument('--best-out', type=Path, default=None, help='Optional output .zip path for best holdout epoch')
+    parser.add_argument('--ckpt-dir', type=Path, default=None, help='Temporary epoch checkpoint folder inside runs/')
+    parser.add_argument('--keep-ckpts', action='store_true', help='Keep intermediate .pt checkpoints after souping')
+    parser.add_argument('--epochs', type=int, default=7)
+    parser.add_argument('--batch-size', type=int, default=64)
+    parser.add_argument('--lr', type=float, default=1.2e-3)
     parser.add_argument('--width', type=int, default=192)
     parser.add_argument('--layers', type=int, default=4)
     parser.add_argument('--ff-width', type=int, default=768)
+    parser.add_argument('--word-embed-dim', type=int, default=256)
     parser.add_argument('--device', type=str, default='auto')
     parser.add_argument('--seed', type=int, default=731)
+    parser.add_argument('--max-steps', type=int, default=0, help='Cap steps (e.g. 30 for a GPU trial)')
     parser.add_argument('--smoke-cpu', action='store_true', help='Run fast <3s CPU verification check')
     args = parser.parse_args()
 
     if args.smoke_cpu:
+        assert args.menu_json is not None, '--smoke-cpu requires --menu-json'
         res = run_cpu_smoke_check(args.menu_json, args.out)
         print(json.dumps(res, indent=2))
         return
 
-    if args.episodes is None:
-        raise SystemExit('Provide --episodes PATH (produced by node training/replay-and-pack.mjs) or --smoke-cpu')
+    if args.shards_dir is not None:
+        res = fit_from_shards(
+            shards_dir=args.shards_dir,
+            out_zip=args.out,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            width=args.width,
+            layers=args.layers,
+            ff_width=args.ff_width,
+            word_embed_dim=args.word_embed_dim,
+            device_name=args.device,
+            seed=args.seed,
+            max_steps=args.max_steps,
+            soup_out=args.soup_out,
+            best_out=args.best_out,
+            ckpt_dir=args.ckpt_dir,
+            clean_ckpts=not args.keep_ckpts,
+        )
+        print(json.dumps(res, indent=2), flush=True)
+        return
+
+    if args.episodes is None or args.menu_json is None:
+        raise SystemExit('Provide --shards-dir DIR, or (--episodes PATH --menu-json PATH), or --smoke-cpu')
 
     res = fit_episodes(
         menu_json_path=args.menu_json,

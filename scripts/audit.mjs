@@ -45,6 +45,12 @@ const FORBIDDEN_RUNTIME_TOKENS = [
 
 const FORBIDDEN_BINARY_EXTS = new Set(['.pt', '.pth', '.onnx', '.npz', '.npy', '.zip', '.sqlite', '.gz', '.wasm'])
 const MAX_SOURCE_FILE_BYTES = 250 * 1024
+const ALLOWED_SINGLE_POLICY_ARCHIVES = new Set([
+  'weights/vsallm-runA.zip',
+  'weights/vsallm-runB.zip',
+  'weights/vsallm-runC.zip'
+])
+const MAX_POLICY_ARCHIVE_BYTES = 16 * 1024 * 1024
 
 function walkFiles(dir, ignoreDirs = new Set(['.git', 'node_modules', 'runs', 'dist', 'stage', '__pycache__'])) {
   const out = []
@@ -78,6 +84,15 @@ export function runAudit() {
     const ext = extname(file).toLowerCase()
     const size = statSync(file).size
     if (size > maxBytesSeen) maxBytesSeen = size
+
+    const isAllowedPolicyArchive = ALLOWED_SINGLE_POLICY_ARCHIVES.has(rel)
+    if (isAllowedPolicyArchive) {
+      assert(
+        size <= MAX_POLICY_ARCHIVE_BYTES,
+        `Active standalone policy archive exceeds ${MAX_POLICY_ARCHIVE_BYTES} bytes (${size} bytes): ${rel}`
+      )
+      continue
+    }
 
     assert(!FORBIDDEN_BINARY_EXTS.has(ext), `Forbidden binary artifact in repository tree: ${rel}`)
     assert(

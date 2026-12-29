@@ -126,8 +126,9 @@ export function createWordReader({files, math, manifest}) {
       }
       if (type === 'vm.value') {
         const text = String(slots.find(([key]) => key === 'text')?.[2] ?? '')
+        const isRegister = slots.some(([key]) => key === 'register')
         const places = []
-        const found = spans(said, text)
+        const found = isRegister ? [] : spans(said, text)
         for (const [from, to] of found) {
           for (let k = from; k <= to; k++) places.push([position, seed('vPLACE ' + Math.min(k, MOST - 1))])
           if (pauses[from]) places.push(before)

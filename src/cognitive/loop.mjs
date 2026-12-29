@@ -27,7 +27,7 @@ export function encodePartForDecision(config, sessionState, history, partReading
   const encodedInputs = [...summaryWires, ...selectableWmWires, ...partInput.wires]
   const enc = encodeCircuit(config, stateWires, encodedInputs)
   enc.message = {
-    wires: encodedInputs,
+    wires: [...registerWires, ...encodedInputs],
     words: partInput.words,
     pauses: partInput.pauses,
     summary: summaryWires

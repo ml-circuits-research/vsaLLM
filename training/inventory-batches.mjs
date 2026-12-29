@@ -12,6 +12,12 @@ const DEFAULT_BENCHMARKS_ROOT = resolve(import.meta.dirname, '../../nlu-demo/ben
 
 export const TARGET_BATCHES = Object.freeze([
   {
+    name: 'vsallm-core-v1',
+    tier: 'core',
+    trainFiles: ['authored/train.jsonl'],
+    holdoutFiles: []
+  },
+  {
     name: 'reasoning185',
     tier: 'core',
     trainFiles: [
@@ -146,7 +152,7 @@ export function classifyConversation(conv, {batchName, relFile}) {
       if (c.type === 'tool.reason-render' && String(c.args?.format ?? '').endsWith('proof_graph')) {
         return {usable: false, reason: 'proof-graph-output', turns: turns.length}
       }
-      if (c.type.startsWith('tool.reason-') || c.type.startsWith('tool.knowledge-') || c.type.startsWith('tool.frame-')) {
+      if (c.type.startsWith('tool.reason-') || c.type.startsWith('tool.knowledge-') || c.type.startsWith('tool.frame-') || c.type.startsWith('tool.session-')) {
         hasCoreCapability = true
       }
     }
@@ -169,6 +175,7 @@ export function classifyConversation(conv, {batchName, relFile}) {
   // Run A gets all core reasoning/knowledge/memory batches + visitor-facts + minimal dialogue acts.
   // Run B gets everything in Run A PLUS reviewed social & multi-turn smallTalk conversations.
   const inRunA =
+    batchName === 'vsallm-core-v1' ||
     batchName === 'reasoning185' ||
     batchName === 'reasoning-v9-188' ||
     batchName === 'moved-objects-v53' ||

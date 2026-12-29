@@ -4,6 +4,30 @@
 
 import {VSA_LLM_OPS} from '../src/tools/menu.mjs'
 
+const SLOT_PREFIX_DEFAULTS = Object.freeze({
+  'tool.reason-calc': {op: 'calcop.'},
+  'tool.reason-scope': {mode: 'scope.'},
+  'tool.reason-assert': {rel: 'rel.', polarity: 'mod.', weight: 'wt.'},
+  'tool.reason-kb': {domain: 'kbdom.', rel: 'rel.'},
+  'tool.reason-query': {op: 'rop.', rel: 'rel.'},
+  'tool.reason-render': {format: 'rout.'},
+  'tool.knowledge-find': {source: 'knowledge.'},
+  'tool.knowledge-get': {field: 'kb.', direction: 'direction.'}
+})
+
+function ensurePrefixedArgs(type, rawArgs) {
+  const out = {...rawArgs}
+  const map = SLOT_PREFIX_DEFAULTS[type]
+  if (!map) return out
+  for (const [slot, pref] of Object.entries(map)) {
+    const v = out[slot]
+    if (typeof v === 'string' && v.trim() && v !== 'arg.none' && !v.startsWith(pref)) {
+      out[slot] = pref + v.trim()
+    }
+  }
+  return out
+}
+
 export function mapLegacyBatchCall(rawCall) {
   if (!rawCall || typeof rawCall.type !== 'string') {
     return {supported: false, reason: 'malformed-call'}
@@ -50,7 +74,7 @@ export function mapLegacyBatchCall(rawCall) {
     }
   }
   if (VSA_LLM_OPS.includes(type)) {
-    return {supported: true, call: {type, args: {...args}}}
+    return {supported: true, call: {type, args: ensurePrefixedArgs(type, args)}}
   }
   return {supported: false, reason: 'unsupported-op:' + type}
 }

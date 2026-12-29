@@ -165,14 +165,14 @@ function renderWorkingMemoryConclusion(conc, format, focus) {
     }
   }
 
-  // Comparative quantity / stay duration conclusions (e.g. Oslo vs Riga)
+  // Comparative quantity / stay duration conclusions (e.g. Oslo vs Riga, or mixed-unit 2 weeks vs 5 days)
   if (conc.winner && conc.runnerUp && conc.unit && Number.isFinite(conc.diff)) {
     const diffText = humanizeQuantity(conc.diff, conc.unit, {prose: true})
-    const winQty = humanizeQuantity(conc.winnerValue, conc.unit, {prose: true})
-    const runQty = humanizeQuantity(conc.runnerUpValue, conc.unit, {prose: true})
+    const winQty = conc.surfaceWinnerQty || humanizeQuantity(conc.winnerValue, conc.unit, {prose: true})
+    const runQty = conc.surfaceRunnerUpQty || humanizeQuantity(conc.runnerUpValue, conc.runnerUpUnit || conc.unit, {prose: true})
     const reply =
       format === 'explain'
-        ? `${conc.winner}. ${capFirst(winQty)} there, compared with ${humanizeQuantity(conc.runnerUpValue, conc.runnerUpUnit || conc.unit, {prose: true}).split(' ')[0]} in ${conc.runnerUp}.`
+        ? conc.explanation || `${conc.winner}. ${capFirst(winQty)} there, compared with ${runQty} in ${conc.runnerUp}.`
         : `${conc.winner}, by ${diffText}.`
     return {
       status: 'found',

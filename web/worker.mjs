@@ -8,7 +8,12 @@ import {compileVsaLlmMenu} from './src/tools/menu.mjs'
 import {createVsaModel, buildBootstrapArchive} from './src/vsa/index.mjs'
 import {openSyntaxReader} from './src/cognitive/reading.mjs'
 import {createCognitiveSession} from './src/cognitive/loop.mjs'
-import {createKnowledgeBase, loadCommonsense, emptyCommonsense} from './src/kb/index.mjs'
+import {
+  createKnowledgeBase,
+  createBrowserCatalog,
+  loadCommonsense,
+  emptyCommonsense
+} from './src/kb/index.mjs'
 
 let session = null
 
@@ -37,9 +42,13 @@ async function initializeWorker() {
     wasmBytes,
     config
   })
-  const reader = await openSyntaxReader(chunkerBytes)
+  const reader = await openSyntaxReader(chunkerBytes, {wasm: wasmBytes})
   const cs = commonsenseBytes ? await loadCommonsense(new Uint8Array(commonsenseBytes)) : emptyCommonsense()
-  const kb = createKnowledgeBase({commonsense: cs})
+  const catalog = createBrowserCatalog({
+    commonsense: cs,
+    shardBaseUrl: new URL('./assets/knowledge/', import.meta.url).href
+  })
+  const kb = createKnowledgeBase({commonsense: cs, catalog})
 
   session = createCognitiveSession({
     policy,

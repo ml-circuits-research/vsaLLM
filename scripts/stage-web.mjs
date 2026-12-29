@@ -17,6 +17,7 @@ import {cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSy
 import {resolve, join, relative} from 'node:path'
 import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
 import {buildBootstrapArchive} from '../src/vsa/index.mjs'
+import {exportKbShards, resolveDefaultCatalogDir} from './export-kb-shards.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const SOPWORLDS = resolve(ROOT, '..')
@@ -45,7 +46,9 @@ export async function stageWebBundle({
   policyArchivePath = null,
   chunkerPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz'),
   commonsensePath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz'),
-  wasmPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
+  wasmPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm'),
+  catalogDir = resolveDefaultCatalogDir(),
+  includeKnowledgeShards = null
 } = {}) {
   rmSync(targetDir, {recursive: true, force: true})
   mkdirSync(join(targetDir, 'assets'), {recursive: true})
@@ -82,6 +85,17 @@ export async function stageWebBundle({
     cpSync(wasmPath, join(targetDir, 'assets/kernels.wasm'))
   }
 
+  const shouldExportKb =
+    includeKnowledgeShards ??
+    Boolean(existsSync(chunkerPath) && catalogDir && existsSync(join(catalogDir, 'catalog.json')))
+  let knowledgeShards = null
+  if (shouldExportKb) {
+    knowledgeShards = exportKbShards({
+      catalogDir,
+      outDir: join(targetDir, 'assets/knowledge')
+    })
+  }
+
   const files = inventoryDir(targetDir)
 
   // Verify ZERO forbidden WebMeet archives exist in the staged directory!
@@ -99,6 +113,12 @@ export async function stageWebBundle({
     policyUntrained,
     totalFiles: Object.keys(files).length,
     totalBytes: Object.values(files).reduce((s, f) => s + f.bytes, 0),
+    ...(knowledgeShards
+      ? {
+          knowledgeShardsBytes: knowledgeShards.totalCompressedBytes,
+          knowledgeDomains: Object.keys(knowledgeShards.domains)
+        }
+      : {}),
     files
   }
   writeFileSync(join(targetDir, 'stage-manifest.json'), JSON.stringify(manifest, null, 2) + '\n')

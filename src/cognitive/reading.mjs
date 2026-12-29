@@ -30,6 +30,8 @@ import {
   EXCLUSIVE_WORDS,
   NEG_WORDS,
   COURTESY_PARTICLES,
+  AFFIRMATIVE_PARTICLES,
+  NEGATIVE_PARTICLES,
   REPORT_VERBS,
   WH_WORDS,
   CLOSED_CLASS_WORDS,
@@ -46,11 +48,11 @@ const UPPER_LETTER = /^\p{Lu}$/u
 const JOINING = new Set(['marker', 'conjunction', 'auxiliary', 'negation'])
 const INTRODUCES = new Set(['with', 'as'])
 
-export async function openSyntaxReader(chunkerBytes = null) {
+export async function openSyntaxReader(chunkerBytes = null, {wasm = null} = {}) {
   if (chunkerBytes) {
     const byteLength =
       chunkerBytes instanceof ArrayBuffer ? chunkerBytes.byteLength : chunkerBytes.byteLength ?? 0
-    const chunker = await loadChunker(chunkerBytes)
+    const chunker = await loadChunker(chunkerBytes, wasm ? {wasm} : {})
     return {
       readerName: 'syntacticChunker',
       readerByteLength: byteLength,
@@ -84,7 +86,7 @@ function createClosedClassFallbackChunker() {
       !cls.includes('quantifier') &&
       !Object.hasOwn(NUMBER_WORDS, low) &&
       (REPORT_VERBS.has(low) ||
-        ['spent', 'stayed', 'stay', 'got', 'leaves', 'leave', 'works', 'work', 'lives', 'live', 'put', 'moved', 'is', 'was', 'are', 'were', 'did', 'do', 'does', 'can', 'mean', 'enjoyed'].includes(low))
+        ['spent', 'stayed', 'stay', 'got', 'leaves', 'leave', 'works', 'work', 'lives', 'live', 'put', 'puts', 'moved', 'moves', 'brings', 'brought', 'takes', 'took', 'carries', 'carried', 'am', 'is', 'was', 'are', 'were', 'did', 'do', 'does', 'can', 'mean', 'enjoyed'].includes(low))
     ) {
       return {kind: 'verb', form: 'declarative'}
     }
@@ -498,8 +500,18 @@ const hasStrongBoundary = gap => /[!?;\n]/u.test(gap)
 const wordsOfSlice = (slice, words) =>
   slice.length ? words.slice(slice[0].first, slice.at(-1).last + 1).map(w => w.toLowerCase()) : []
 
-function isPureDiscourseOpener(left, rightIds) {
-  return !hasVerb(left) && left.some(x => x.kind === 'discourse') && !left.some(x => x.verb && rightIds.has(x.verb))
+function isStandaloneParticleSlice(slice, words) {
+  const lWords = wordsOfSlice(slice, words)
+  return (
+    lWords.length >= 1 &&
+    lWords.length <= 2 &&
+    lWords.every(w => COURTESY_PARTICLES.has(w) || AFFIRMATIVE_PARTICLES.has(w) || NEGATIVE_PARTICLES.has(w))
+  )
+}
+
+function isPureDiscourseOpener(left, rightIds, words) {
+  if (hasVerb(left) || left.some(x => x.verb && rightIds.has(x.verb))) return false
+  return left.some(x => x.kind === 'discourse') || isStandaloneParticleSlice(left, words)
 }
 
 function isDanglingCommand(right, words) {
@@ -530,22 +542,57 @@ function hasLexicalOverlap(left, right, words) {
   return lSet.size > 0 && toks(right).some(w => lSet.has(w))
 }
 
-function isAnaphoricContinuation(left, right, words, gap, rightIsQuestion) {
+function countNumbersInWords(wordList) {
+  let n = 0
+  for (const w of wordList) {
+    if (/^\d+(?:\.\d+)?$/u.test(w) || (Object.hasOwn(NUMBER_WORDS, w) && w !== 'a' && w !== 'an')) n++
+  }
+  return n
+}
+
+function hasOpenContentToken(slice, words) {
+  for (const ch of slice) {
+    if (ch.kind !== 'nominal' && ch.kind !== 'modifier') continue
+    for (let k = ch.first; k <= ch.last; k++) {
+      const w = String(words[k] ?? '').toLowerCase()
+      if (w.length >= 2 && /^[a-z]/u.test(w) && !isStopToken(w)) return true
+    }
+  }
+  return false
+}
+
+function isAnaphoricContinuation(left, right, words, gap, rightIsQuestion, rightIsImperative) {
   const rWords = wordsOfSlice(right, words)
   if (!rWords.length) return false
+  // Consecutive declarative clauses stay together unless opened by a pure courtesy/confirmation particle
+  if (!rightIsQuestion && !rightIsImperative) return true
   if (!rightIsQuestion && CONTINUATION_ADVERBS.has(rWords[0])) return true
-  const leftAll = new Set(wordsOfSlice(left, words))
-  const leadNom = right.find(x => x.kind === 'nominal')
-  if (leadNom) {
-    const lw = words.slice(leadNom.first, leadNom.last + 1).map(w => w.toLowerCase())
-    if (ANAPHOR_FORMS.has(lw[0]) && !(lw.length === 1 && lw[0] === 'other')) return true
+
+  const lWords = wordsOfSlice(left, words)
+  const leftAll = new Set(lWords)
+  const rightOpensCourtesy = COURTESY_PARTICLES.has(rWords[0])
+
+  // Check nominal chunks in `right` for 3rd-person anaphors, demonstratives, or shell nouns referring to `left`
+  for (const [nIdx, nom] of right.filter(x => x.kind === 'nominal').entries()) {
+    const lw = words.slice(nom.first, nom.last + 1).map(w => w.toLowerCase())
+    if (nIdx === 0 && ANAPHOR_FORMS.has(lw[0]) && !(lw.length === 1 && lw[0] === 'other')) return true
     if (lw.some(w => THIRD_PERSON_ANAPHORS.has(w) || DEMONSTRATIVES.has(w))) return true
     if (lw[0] === 'the' && lw.length >= 2 && (isShellWord(lw.at(-1)) || leftAll.has(lw.at(-1)))) return true
+    if (lw.some(w => SHELL_HEADS.has(w))) return true
   }
-  const rightOpensDiscourse = right[0]?.kind === 'discourse'
-  const firstPersonStmtToQ =
-    rightIsQuestion && rWords.some(w => FIRST_PERSON.has(w)) && wordsOfSlice(left, words).some(w => FIRST_PERSON.has(w))
-  if (!hasStrongBoundary(gap) && !rightOpensDiscourse && !firstPersonStmtToQ && hasLexicalOverlap(left, right, words)) {
+
+  // Quantitative / comparative question over >= 2 quantities stated in `left`
+  if (rightIsQuestion && countNumbersInWords(lWords) >= 2 && !rWords.some(w => SECOND_PERSON.has(w))) {
+    if (rWords.some(w => WH_WORDS.has(w) || SHELL_HEADS.has(w))) return true
+  }
+
+  // Elliptical prompt tail with zero open-class content nouns and no WH-interrogative (e.g. "...Bolivia. Can you explain me?", "...Genoa. Fill me in?")
+  if (!rWords.some(w => WH_WORDS.has(w)) && !hasOpenContentToken(right, words)) {
+    return true
+  }
+
+  // Shared content-noun / modifier stem across premise and question (e.g. coat -> Where is the coat now?, Greta -> What is Greta's job?)
+  if (!hasStrongBoundary(gap) && !rightOpensCourtesy && hasLexicalOverlap(left, right, words)) {
     return true
   }
   return false
@@ -583,9 +630,12 @@ export function messageReading(text, chunked) {
     const prev = ordered[i - 1]
     const gap = gapBefore(i)
     const left = ordered.slice(start, i)
-    if (!hasPredicate(left)) continue
+    if (!hasPredicate(left) && !isStandaloneParticleSlice(left, words)) continue
     const right = rightSlice(i)
-    if (prev.kind === 'conjunction' || prev.kind === 'marker' || prev.kind === 'auxiliary' || prev.kind === 'negation') {
+    if (
+      !hasBoundary(gap) &&
+      (prev.kind === 'conjunction' || prev.kind === 'marker' || prev.kind === 'auxiliary' || prev.kind === 'negation')
+    ) {
       continue
     }
     if (!hasVerb(right)) continue
@@ -595,20 +645,21 @@ export function messageReading(text, chunked) {
     const reqChanged = (c.request ?? 1) !== (prev.request ?? 1)
     if (hasBoundary(gap)) {
       let cut = false
-      if (isPureDiscourseOpener(left, rightIds)) {
+      if (isPureDiscourseOpener(left, rightIds, words)) {
         cut = !isDanglingCommand(right, words)
       } else if (hasFiniteVerb(left) && !isDanglingCommand(right, words)) {
         const rootVerb = right.find(x => x.kind === 'verb' && (!x.verb || !leftIds.has(x.verb)))
         const rightIsQuestion = rootVerb?.form === 'interrogative' || wordsOfSlice(right, words).some(w => WH_WORDS.has(w))
+        const rightIsImperative = rootVerb?.form === 'imperative'
         const isIndependentForm = Boolean(
           rootVerb &&
-            (rootVerb.form === 'imperative' ||
+            (rightIsImperative ||
               rightIsQuestion ||
               right.some(x => x.kind === 'nominal' && x.role === 'subject' && x.verb === rootVerb.id))
         )
         if (
           (reqChanged || hasStrongBoundary(gap) || c.kind === 'discourse' || isIndependentForm) &&
-          !isAnaphoricContinuation(left, right, words, gap, rightIsQuestion)
+          !isAnaphoricContinuation(left, right, words, gap, rightIsQuestion, rightIsImperative)
         ) {
           cut = true
         }
@@ -709,6 +760,19 @@ export function chunkCandidates(sentences) {
     const content = p =>
       p && !p.literal && ADJ_WORD.test(p.value) && !classesOf(p.value).length && !numberOf(p.value) && !JOINING.has(p.kind)
     const closing = p => p && !p.literal && (numberOf(p.value) !== null || UPPER_LETTER.test(p.value))
+    const numericTok = p =>
+      p && !p.literal && (numberOf(p.value) !== null || /^\d+(?:\.\d+)?(?::\d+)?$/u.test(p.value))
+    for (let first = 0; first < source.length - 1; first++) {
+      if (numericTok(source[first]) && !source[first + 1].boundary && ADJ_WORD.test(source[first + 1].value) && !JOINING.has(source[first + 1].kind)) {
+        const cleanUnit = source[first + 1].value.replace(/[.,;:!?]+$/gu, '')
+        if (cleanUnit) {
+          offer(
+            `${source[first].value} ${cleanUnit}`,
+            new Set([`u${s}.${source[first].cid}`, `u${s}.${source[first + 1].cid}`])
+          )
+        }
+      }
+    }
     for (let first = 0; first < source.length; first++) {
       if (!content(source[first])) continue
       for (let last = first + 1; last < source.length && last - first <= 2; last++) {

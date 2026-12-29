@@ -7,7 +7,7 @@
 import {wire, str, atom} from '../vsa/wires.mjs'
 import {activeSessionFacts} from '../tools/session-facts.mjs'
 import {solveReasonQuery, emptyReasonState} from '../tools/reasoning.mjs'
-import {comparativeOf, convertQuantity, humanizeQuantity} from '../kb/units.mjs'
+import {comparativeOf, convertQuantity, humanizeQuantity, lookupUnit} from '../kb/units.mjs'
 import {
   CLOSED_CLASS_WORDS,
   WH_WORDS,
@@ -237,8 +237,28 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
   const lowWords = words.map(normKey).filter(Boolean)
   const isQuestion = isQuestionReading(partReading)
 
-  // 1. Quantitative & stay-duration comparisons with unit conversion & exact difference ("by three nights")
-  const compWord = lowWords.map(w => comparativeOf(w)).find(Boolean)
+  // 1. Quantitative & stay-duration comparisons with unit conversion & exact difference ("by three nights").
+  // Guard against analytic degree modifiers before an ungrounded open-class adjective (e.g. "more exciting", "more relaxing")!
+  let compWord = null
+  for (let wi = 0; wi < lowWords.length; wi++) {
+    const w = lowWords[wi]
+    const cand = comparativeOf(w)
+    if (!cand) continue
+    if (['more', 'most', 'less', 'least'].includes(w) && wi + 1 < lowWords.length) {
+      const next = lowWords[wi + 1]
+      if (
+        next &&
+        !CLOSED_CLASS_WORDS.has(next) &&
+        !lookupUnit(next) &&
+        !comparativeOf(next) &&
+        !['time', 'duration', 'distance', 'length', 'weight', 'mass', 'volume', 'space'].includes(next)
+      ) {
+        continue
+      }
+    }
+    compWord = cand
+    break
+  }
   const quantities = retrieved.quantities ?? []
   if (compWord && quantities.length >= 2) {
     // Group compatible quantities by physical scale (e.g. 'duration': nights, days, weeks)
@@ -251,7 +271,13 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
       const second = sorted[1]
       const tied = Math.abs(top.canonicalValue - second.canonicalValue) < 1e-9
       const sameUnit = top.unit && top.unit === second.unit
-      const reportUnit = sameUnit ? top.unit : top.unit && second.unit ? 'day' : top.unit || second.unit || ''
+      const finerUnit =
+        top.unit && second.unit
+          ? top.canonicalValue / Math.max(1e-9, top.value) > second.canonicalValue / Math.max(1e-9, second.value)
+            ? second.unit
+            : top.unit
+          : top.unit || second.unit || ''
+      const reportUnit = sameUnit ? top.unit : finerUnit
       const topInReport =
         sameUnit || !reportUnit ? top.value : convertQuantity(top.value, top.unit, reportUnit) ?? top.canonicalValue
       const secInReport =
@@ -276,7 +302,8 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
       } else {
         const diffText = humanizeQuantity(diff, reportUnit, {prose: true})
         const winQty = humanizeQuantity(top.value, top.unit, {prose: true})
-        const secNumOnly = humanizeQuantity(second.value, second.unit, {prose: true}).split(' ')[0]
+        const secQtyFull = humanizeQuantity(second.value, second.unit, {prose: true})
+        const secDisplay = sameUnit ? secQtyFull.split(' ')[0] : secQtyFull
         conclusions.push({
           id: `wm.c${++cIdx}`,
           verdict: 'value',
@@ -285,41 +312,65 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
           answer: top.subject,
           winner: top.subject,
           runnerUp: second.subject,
-          winnerValue: top.value,
-          runnerUpValue: second.value,
+          winnerValue: topInReport,
+          runnerUpValue: secInReport,
+          surfaceWinnerQty: winQty,
+          surfaceRunnerUpQty: secDisplay,
           runnerUpUnit: second.unit,
           unit: reportUnit,
           diff,
           scope: 'told',
           shortAnswer: `${top.subject}, by ${diffText}.`,
-          explanation: `${top.subject}. ${winQty[0].toUpperCase() + winQty.slice(1)} there, compared with ${secNumOnly} in ${second.subject}.`,
+          explanation: `${top.subject}. ${winQty[0].toUpperCase() + winQty.slice(1)} there, compared with ${secDisplay} in ${second.subject}.`,
           sources: ['told'],
           premises
+        })
+      }
+    } else if (isQuestion) {
+      const distinctScales = [...new Set(quantities.map(q => q.scale).filter(Boolean))]
+      if (distinctScales.length >= 2) {
+        nothings.push({
+          id: `wm.n${++nIdx}`,
+          spanLabel: compWord.label,
+          normSpan: compWord.label,
+          reason: 'incompatible-units',
+          knownKind: distinctScales.join('-vs-'),
+          detail: `Those measurements use incompatible units (${quantities.map(q => q.unit || q.scale).join(' vs ')}) and cannot be compared directly.`,
+          source: 'session.facts'
         })
       }
     }
   }
 
-  // 2. Unestablished personal assessment / unstated relation detection (e.g. "And where was I happier?" when only stay durations exist)
-  if (isQuestion && conclusions.length === 0) {
-    const stayFacts = (retrieved.facts ?? []).filter(f => f.origin === 'told' && (f.relation === 'stay' || f.relation === 'duration'))
+  // 2. Unestablished personal assessment / unstated relation detection (e.g. "And where was I happier?" when only stay/quantity measurements exist)
+  if (isQuestion && conclusions.length === 0 && nothings.length === 0) {
+    const qtyFacts = (retrieved.facts ?? []).filter(
+      f =>
+        f.origin === 'told' &&
+        (['stay', 'duration', 'quantity'].includes(f.relation) || f.numValue !== undefined)
+    )
+    const stayFacts = qtyFacts.filter(f => f.relation === 'stay')
     const happinessFacts = (retrieved.facts ?? []).filter(
       f => f.origin === 'told' && ['happiness', 'feeling', 'preference', 'likes'].includes(f.relation)
     )
-    // Check if the question contains a content predicate/comparative not matched by any known session relation or comparative scale
     const contentTokens = lowWords.filter(w => !CLOSED_CLASS_WORDS.has(w) && !comparativeOf(w))
     const knownSubjects = new Set((retrieved.facts ?? []).map(f => normKey(f.subject)))
-    const ungroundedPredicates = contentTokens.filter(w => !knownSubjects.has(w) && !['stay', 'stayed', 'spend', 'spent', 'trip', 'trips'].includes(w))
+    const ungroundedPredicates = contentTokens.filter(
+      w => !knownSubjects.has(w) && !['stay', 'stayed', 'spend', 'spent', 'trip', 'trips', 'visit', 'visits'].includes(w)
+    )
 
-    if (stayFacts.length >= 2 && happinessFacts.length === 0 && ungroundedPredicates.length > 0) {
+    if (qtyFacts.length >= 2 && happinessFacts.length === 0 && ungroundedPredicates.length > 0) {
       const span = ungroundedPredicates.join(' ')
+      const isStay = stayFacts.length >= 2
       nothings.push({
         id: `wm.n${++nIdx}`,
         spanLabel: span,
         normSpan: span,
-        reason: 'unestablished-by-duration',
-        knownKind: 'stay-duration',
-        detail: 'You told me how long you stayed, but not which trip you enjoyed more.',
+        reason: isStay ? 'unestablished-by-duration' : 'unestablished-by-quantity',
+        knownKind: isStay ? 'stay-duration' : 'quantity',
+        detail: isStay
+          ? 'You told me how long you stayed, but not which trip you enjoyed more.'
+          : 'You told me the measurements, but not that personal assessment.',
         source: 'session.facts'
       })
     }

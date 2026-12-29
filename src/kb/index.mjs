@@ -58,7 +58,27 @@ const KB_FIELD_MAP = Object.freeze({
   'kb.sound': ['sound', 'call', 'voice'],
   'kb.baby': ['baby', 'offspring', 'young'],
   'kb.next': ['next', 'after', 'follows'],
-  'kb.other': ['used_for', 'made_of', 'capable_of', 'has_prop', 'is_a', 'description', 'role', 'occupation', 'birth_year']
+  'kb.other': [
+    'used_for',
+    'made_of',
+    'capable_of',
+    'has_prop',
+    'is_a',
+    'kind_of',
+    'part_of',
+    'gloss',
+    'synonym',
+    'about',
+    'description',
+    'role',
+    'occupation',
+    'industry',
+    'birthplace',
+    'birth_year',
+    'class',
+    'covering',
+    'group'
+  ]
 })
 
 export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
