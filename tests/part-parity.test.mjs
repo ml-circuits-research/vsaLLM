@@ -415,17 +415,33 @@ test('exported gzipped browser knowledgeBase shards match openNodeCatalog via De
       domains: ['basics', 'general', 'biography']
     })
     assert.equal(manifest.totalDomains, 3)
-    assert(manifest.totalCompressedBytes < 20 * 1024 * 1024, 'Expected basics+general+biography gzipped < 20 MB')
+    assert(manifest.totalCompressedBytes < 60 * 1024 * 1024, 'Expected basics+general+biography total archive < 60 MB')
+    for (const [dom, info] of Object.entries(manifest.domains)) {
+      if (info.version === 2) {
+        assert(
+          info.indexBytes + info.maxBucketBytes < 2 * 1024 * 1024,
+          `Expected v2 lazy ${dom} (index + single bucket) < 2 MB, got ${info.indexBytes + info.maxBucketBytes}`
+        )
+      }
+    }
 
+    const readGzJson = async filePath => {
+      if (!existsSync(filePath)) return null
+      const gzBytes = readFileSync(filePath)
+      const stream = new Blob([gzBytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+      return {payload: JSON.parse(await new Response(stream).text()), bytes: gzBytes.length}
+    }
     const browserCat = createBrowserCatalog({
       supportedDomains: ['basics', 'general', 'biography'],
-      loadDomainShard: async domain => {
-        const gzBytes = readFileSync(join(tmpKbDir, `${domain}.json.gz`))
-        const stream = new Blob([gzBytes]).stream().pipeThrough(new DecompressionStream('gzip'))
-        return JSON.parse(await new Response(stream).text())
-      }
+      manifest,
+      loadDomainIndex: async domain => readGzJson(join(tmpKbDir, `${domain}.index.json.gz`)),
+      loadDomainBucket: async (domain, bucket) =>
+        readGzJson(join(tmpKbDir, `${domain}-b${String(bucket).padStart(2, '0')}.json.gz`)),
+      loadDomainShard: async domain => readGzJson(join(tmpKbDir, `${domain}.json.gz`))
     })
     assert.equal(browserCat.loadedShards().length, 0, 'Shards must lazy-load strictly on demand')
+    const coldStats = browserCat.stats()
+    assert.equal(coldStats.indexBytesFetched + coldStats.bucketBytesFetched + coldStats.v1ShardBytesFetched, 0)
 
     for (const [query, source] of [
       ['chickens', 'knowledge.general'],
@@ -439,6 +455,11 @@ test('exported gzipped browser knowledgeBase shards match openNodeCatalog via De
       assert.equal(browRes.total, nodeRes.total)
       assert.equal(browRes.records[0]?.id, nodeRes.records[0]?.id)
     }
+    const warmStats = browserCat.stats()
+    assert(
+      warmStats.indexBytesFetched + warmStats.bucketBytesFetched + warmStats.v1ShardBytesFetched < 3 * 1024 * 1024,
+      'Expected total bytes fetched for 3 queries across v1+v2 domains < 3 MB'
+    )
     assert.deepEqual(browserCat.loadedShards().sort(), ['basics', 'biography', 'general'])
   } finally {
     nodeCat.close()

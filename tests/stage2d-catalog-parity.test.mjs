@@ -56,14 +56,19 @@ async function getEnv() {
   const nodeCatalog = openNodeCatalog(CATALOG_DIR)
 
   const tmpShardDir = mkdtempSync(join(tmpdir(), 'vsallm-2d-shards-'))
-  exportKbShards({catalogDir: CATALOG_DIR, outDir: tmpShardDir})
+  const shardManifest = exportKbShards({catalogDir: CATALOG_DIR, outDir: tmpShardDir})
+  const readGzJson = p => {
+    if (!existsSync(p)) return null
+    const gz = readFileSync(p)
+    return {payload: JSON.parse(gunzipSync(gz).toString('utf8')), bytes: gz.length}
+  }
   const browserCatalog = createBrowserCatalog({
     commonsense: cs,
-    loadDomainShard: async domain => {
-      const p = join(tmpShardDir, `${domain}.json.gz`)
-      if (!existsSync(p)) return null
-      return JSON.parse(gunzipSync(readFileSync(p)).toString('utf8'))
-    }
+    manifest: shardManifest,
+    loadDomainIndex: async domain => readGzJson(join(tmpShardDir, `${domain}.index.json.gz`)),
+    loadDomainBucket: async (domain, bucket) =>
+      readGzJson(join(tmpShardDir, `${domain}-b${String(bucket).padStart(2, '0')}.json.gz`)),
+    loadDomainShard: async domain => readGzJson(join(tmpShardDir, `${domain}.json.gz`))
   })
 
   const kb = createKnowledgeBase({commonsense: cs, catalog: nodeCatalog})
@@ -262,6 +267,16 @@ test('Commit 2D-1 (3): Sense-ID hypernym disambiguation, transient `unavailable`
   let shouldFail = true
   const flakyBrowserCatalog = createBrowserCatalog({
     commonsense: cs,
+    loadDomainIndex: async domain => {
+      if (shouldFail) throw new Error('Simulated transient network failure')
+      const p = join(sharedEnv.tmpShardDir, `${domain}.index.json.gz`)
+      return existsSync(p) ? JSON.parse(gunzipSync(readFileSync(p)).toString('utf8')) : null
+    },
+    loadDomainBucket: async (domain, bucket) => {
+      if (shouldFail) throw new Error('Simulated transient network failure')
+      const p = join(sharedEnv.tmpShardDir, `${domain}-b${String(bucket).padStart(2, '0')}.json.gz`)
+      return existsSync(p) ? JSON.parse(gunzipSync(readFileSync(p)).toString('utf8')) : null
+    },
     loadDomainShard: async domain => {
       if (shouldFail) throw new Error('Simulated transient network failure')
       const p = join(sharedEnv.tmpShardDir, `${domain}.json.gz`)
