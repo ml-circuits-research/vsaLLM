@@ -355,7 +355,7 @@ test('parallel binary shard packing -> fit_vsallm.py --shards-dir on-device HRR 
         '--out',
         outZip,
         '--epochs',
-        '25',
+        '40',
         '--batch-size',
         '4',
         '--lr',
@@ -383,15 +383,20 @@ test('parallel binary shard packing -> fit_vsallm.py --shards-dir on-device HRR 
     })
     const {loadCommonsense: loadCs} = await import('../src/kb/index.mjs')
     const cs = existsSync(csPath) ? await loadCs(readFileSync(csPath)) : null
-    const kb = createKnowledgeBase({commonsense: cs})
+    const evalCat = existsSync(join(catalogDir, 'catalog.json')) ? openNodeCatalog(catalogDir) : null
+    const kb = createKnowledgeBase({commonsense: cs, catalog: evalCat})
 
-    let st = createEmptySessionState()
-    let hist = createEmptyHistory()
-    const r1 = await runCognitiveTurn({message: 'My aunt Greta is a nurse.', policy: jsModel, reader, kb, config, sessionState: st, history: hist})
-    assert.equal(r1.exchange.calls[0]?.type, 'tool.session-remember')
-    const r2 = await runCognitiveTurn({message: "What is Greta's job?", policy: jsModel, reader, kb, config, sessionState: r1.sessionState, history: r1.history})
-    assert.equal(r2.exchange.calls[0]?.type, 'tool.session-recall')
-    assert(r2.replyText.toLowerCase().includes('nurse'), `Expected JS model to recall nurse, got: ${r2.replyText}`)
+    try {
+      let st = createEmptySessionState()
+      let hist = createEmptyHistory()
+      const r1 = await runCognitiveTurn({message: 'My aunt Greta is a nurse.', policy: jsModel, reader, kb, config, sessionState: st, history: hist})
+      assert.equal(r1.exchange.calls[0]?.type, 'tool.session-remember')
+      const r2 = await runCognitiveTurn({message: "What is Greta's job?", policy: jsModel, reader, kb, config, sessionState: r1.sessionState, history: r1.history})
+      assert.equal(r2.exchange.calls[0]?.type, 'tool.session-recall')
+      assert(r2.replyText.toLowerCase().includes('nurse'), `Expected JS model to recall nurse, got: ${r2.replyText}`)
+    } finally {
+      evalCat?.close?.()
+    }
   } finally {
     rmSync(tmpDir, {recursive: true, force: true})
   }

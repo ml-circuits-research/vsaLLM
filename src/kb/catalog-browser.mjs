@@ -7,16 +7,11 @@
 
 import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
 import {normalizeTerm, termForms} from './commonsense.mjs'
+import {KNOWLEDGE_SOURCES} from '../tools/menu.mjs'
 
-const LAZY_SHARD_DOMAINS = Object.freeze([
-  'places',
-  'biography',
-  'general',
-  'basics',
-  'language',
-  'taxonomy',
-  'procedures'
-])
+const LAZY_SHARD_DOMAINS = Object.freeze(
+  KNOWLEDGE_SOURCES.filter(s => s.startsWith('knowledge.')).map(s => s.slice('knowledge.'.length))
+)
 
 async function fetchAndDecompressGzipJson(url) {
   const res = await fetch(url)
@@ -227,7 +222,7 @@ export function createBrowserCatalog({
           })
         }
       }
-      if (!records.length && ['taxonomy', 'general', 'basics', 'places'].includes(domain)) {
+      if (!records.length && ['knowledge.taxonomy', 'knowledge.general', 'knowledge.basics', 'knowledge.places'].includes(`knowledge.${domain}`)) {
         const triples = commonsense.lookup(term)
         if (triples.length) {
           matched = triples[0].subject

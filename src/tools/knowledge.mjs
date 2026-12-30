@@ -2,8 +2,8 @@
 // Executes `tool.knowledge-find` and `tool.knowledge-get` against `knowledgeBase` with
 // genuine `found` / `miss` / `ambiguous` / `pending` outcomes and Explanatory Coverage guard.
 
-import {CLOSED_CLASS_WORDS, WH_WORDS} from '../kb/grammar.mjs'
-import {extractReadingClauses} from '../cognitive/reading.mjs'
+import {CLOSED_CLASS_WORDS} from '../kb/grammar.mjs'
+import {projectPartReading} from '../cognitive/reading.mjs'
 
 const NO_RELATION_ABSTENTION = "I don't know — I don't have information about that."
 
@@ -18,34 +18,11 @@ function isFunctionWordOnly(term) {
 }
 
 function readingQuestionContext(reading) {
-  const words = []
-  let isQuestion = false
-  for (const rows of Array.isArray(reading) ? reading : []) {
-    for (const o of rows?.sourceOrder ?? []) {
-      if (o?.value) {
-        words.push(String(o.value))
-        if (o.ask || o.value === '?' || WH_WORDS.has(String(o.value).toLowerCase())) isQuestion = true
-      }
-    }
-    if ((rows?.chunks ?? []).some(c => c?.kind === 'verb' && c.form === 'interrogative')) isQuestion = true
+  const proj = projectPartReading(reading)
+  return {
+    isQuestion: Boolean(proj.isQuestion),
+    isFirstPersonEpisodic: Boolean(proj.isFirstPersonEpisodicQuestion)
   }
-  const clauses = extractReadingClauses(reading)
-  const hasPersonalPossessiveTarget =
-    isQuestion &&
-    clauses.length > 0 &&
-    clauses.every(cl =>
-      Boolean(
-        cl.subjectNP?.isFirstPerson ||
-          cl.subjectNP?.hasFirstPersonPossessive ||
-          cl.complements?.some(
-            c =>
-              (c.words?.[0] && ['my', 'our'].includes(c.words[0].toLowerCase())) ||
-              (c.possessorTokens?.[0] && ['my', 'our'].includes(c.possessorTokens[0].toLowerCase()))
-          )
-      )
-    )
-  const isFirstPersonEpisodic = hasPersonalPossessiveTarget
-  return {words, isQuestion, isFirstPersonEpisodic}
 }
 
 export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumber, batchStore, reading = []}) {
@@ -150,15 +127,9 @@ export function executeKnowledgeGet(call, {kb, batchStore, reading = [], session
   }
 
   // Relation Guard (Opus §3.7): never answer or report a specific unrelated relation (such as `currency`)
-  // when the question is a 1st-person episodic question ("What did I cook last night?") or no KB relation fits!
+  // when the question is a 1st-person episodic question ("What did I cook last night?")!
   const qCtx = readingQuestionContext(reading)
-  const focusMatchesField = sessionState?.knowledgeFocus?.field === field
-  const relationMatchesQuestion =
-    !qCtx.words.length ||
-    focusMatchesField ||
-    (kb.questionMatchesKbField ? kb.questionMatchesKbField(field, qCtx.words) : true)
-
-  if (batch.episodicBlocked || qCtx.isFirstPersonEpisodic || (qCtx.isQuestion && !relationMatchesQuestion)) {
+  if (batch.episodicBlocked || qCtx.isFirstPersonEpisodic) {
     return {
       status: 'miss',
       count: 0,
@@ -186,7 +157,7 @@ export function executeKnowledgeGet(call, {kb, batchStore, reading = [], session
   }
   if (out.status !== 'found' || !out.values?.length) {
     const cleanReply =
-      field === 'kb.other' || !relationMatchesQuestion
+      field === 'kb.other'
         ? NO_RELATION_ABSTENTION
         : `I couldn't find ${field.replace(/^kb\./, '')} for “${batch.query}” in my records.`
     return {

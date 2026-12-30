@@ -77,23 +77,50 @@ function classifyExchangeStopSymptom(ex) {
 
 function diagnoseVsallmDevChain(conv, exchanges) {
   const n = exchanges.length
+  const policyChosenActions = exchanges.map(ex => {
+    const calls = ex?.calls ?? []
+    return calls.length ? calls.map(c => c?.type || 'unknown') : ['STOP']
+  })
+  let firstUnstoredSetupTurn = -1
+  let firstStopSymptom = null
+  let firstStopTurn = -1
+
   for (let ti = 0; ti < n - 1; ti++) {
     const ex = exchanges[ti]
     const sym = classifyExchangeStopSymptom(ex)
-    if (sym) {
-      return {
-        firstErrorStage: `setup_${sym}`,
-        firstObservedSymptom: sym,
-        firstErrorTurn: ti
-      }
+    if (sym && firstStopTurn < 0) {
+      firstStopSymptom = sym
+      firstStopTurn = ti
     }
-    const onlySocialOnStatement = (ex.calls ?? []).every(c => c?.type === 'tool.dialog-say')
-    if (onlySocialOnStatement && !/^(?:hi|hello|hey|thanks|thank you)\b/i.test(String(conv.turns?.[ti] ?? '').trim())) {
-      return {
-        firstErrorStage: 'setup_not_stored_social_only',
-        firstObservedSymptom: 'setup_not_stored_social_only',
-        firstErrorTurn: ti
-      }
+    const calls = ex?.calls ?? []
+    const outcomes = ex?.outcomes ?? []
+    const committedAnyState = outcomes.some(
+      (o, oi) =>
+        o?.status === 'found' &&
+        ['tool.session-remember', 'tool.reason-assert', 'tool.session-apply-correction'].includes(calls[oi]?.type)
+    )
+    const isPureGreeting = /^(?:hi|hello|hey|thanks|thank you)\b/i.test(String(conv.turns?.[ti] ?? '').trim())
+    if (!committedAnyState && !isPureGreeting && firstUnstoredSetupTurn < 0) {
+      firstUnstoredSetupTurn = ti
+    }
+  }
+
+  if (firstStopTurn >= 0) {
+    return {
+      firstErrorStage: `setup_${firstStopSymptom}`,
+      firstObservedSymptom: firstStopSymptom,
+      firstErrorTurn: firstStopTurn,
+      firstUnstoredSetupTurn,
+      policyChosenActions
+    }
+  }
+  if (firstUnstoredSetupTurn >= 0) {
+    return {
+      firstErrorStage: 'setup_not_stored_social_only',
+      firstObservedSymptom: 'setup_not_stored_social_only',
+      firstErrorTurn: firstUnstoredSetupTurn,
+      firstUnstoredSetupTurn,
+      policyChosenActions
     }
   }
 
@@ -104,7 +131,9 @@ function diagnoseVsallmDevChain(conv, exchanges) {
     return {
       firstErrorStage: `query_${lastSym}`,
       firstObservedSymptom: lastSym,
-      firstErrorTurn: lastIdx
+      firstErrorTurn: lastIdx,
+      firstUnstoredSetupTurn,
+      policyChosenActions
     }
   }
   const lastCalls = lastEx?.calls ?? []
@@ -120,14 +149,18 @@ function diagnoseVsallmDevChain(conv, exchanges) {
     return {
       firstErrorStage: 'query_social_courtesy_only',
       firstObservedSymptom: 'query_social_courtesy_only',
-      firstErrorTurn: lastIdx
+      firstErrorTurn: lastIdx,
+      firstUnstoredSetupTurn,
+      policyChosenActions
     }
   }
   if (lastCalls.every(c => c?.type === 'tool.session-remember' || c?.type === 'tool.reason-assert')) {
     return {
       firstErrorStage: 'query_treated_as_statement',
       firstObservedSymptom: 'query_treated_as_statement',
-      firstErrorTurn: lastIdx
+      firstErrorTurn: lastIdx,
+      firstUnstoredSetupTurn,
+      policyChosenActions
     }
   }
   if (
@@ -138,13 +171,17 @@ function diagnoseVsallmDevChain(conv, exchanges) {
     return {
       firstErrorStage: 'query_lookup_or_deduction_miss',
       firstObservedSymptom: 'query_lookup_or_deduction_miss',
-      firstErrorTurn: lastIdx
+      firstErrorTurn: lastIdx,
+      firstUnstoredSetupTurn,
+      policyChosenActions
     }
   }
   return {
     firstErrorStage: 'query_wrong_value_or_verdict',
     firstObservedSymptom: 'query_wrong_value_or_verdict',
-    firstErrorTurn: lastIdx
+    firstErrorTurn: lastIdx,
+    firstUnstoredSetupTurn,
+    policyChosenActions
   }
 }
 
@@ -157,10 +194,20 @@ async function loadEnv() {
   const reader = await openSyntaxReader(chunkerBuf, {wasm: wasmBuf, allowTestChunker: false})
   const cs = csBuf ? await loadCommonsense(csBuf) : null
 
+  const catalogDir = resolveDefaultCatalogDir()
+  const catalogJsonSha = sha256File(join(catalogDir, 'catalog.json'))
   const kbShardsDir = resolve(ROOT, 'runs/eval-kb-shards')
-  if (!existsSync(join(kbShardsDir, 'manifest.json')) || !existsSync(join(kbShardsDir, 'procedures.json.gz'))) {
+  const manifestPath = join(kbShardsDir, 'manifest.json')
+  const stampPath = join(kbShardsDir, '.catalog-sha256')
+  const currentStamp = existsSync(stampPath) ? readFileSync(stampPath, 'utf8').trim() : ''
+  if (
+    !existsSync(manifestPath) ||
+    !existsSync(join(kbShardsDir, 'procedures.json.gz')) ||
+    currentStamp !== catalogJsonSha
+  ) {
     mkdirSync(kbShardsDir, {recursive: true})
-    exportKbShards({catalogDir: resolveDefaultCatalogDir(), outDir: kbShardsDir})
+    exportKbShards({catalogDir, outDir: kbShardsDir})
+    writeFileSync(stampPath, catalogJsonSha + '\n')
   }
   const makeKb = () => {
     const browserCat = createBrowserCatalog({
@@ -242,7 +289,9 @@ async function rolloutCases(cases, model, env, enableDeduction) {
       policyEmptyStop: Boolean(lastRes?.exchange?.policyEmptyStop),
       firstErrorStage: diag.firstErrorStage,
       firstObservedSymptom: diag.firstObservedSymptom,
-      firstErrorTurn: diag.firstErrorTurn
+      firstErrorTurn: diag.firstErrorTurn,
+      firstUnstoredSetupTurn: diag.firstUnstoredSetupTurn,
+      policyChosenActions: diag.policyChosenActions
     })
   }
   return {

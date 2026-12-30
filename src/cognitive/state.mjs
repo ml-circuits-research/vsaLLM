@@ -6,7 +6,7 @@ import {emptyReasonState, ensureReasonState} from '../tools/reasoning.mjs'
 import {activeSessionFacts, factSlotKey} from '../tools/session-facts.mjs'
 import {KNOWLEDGE_FIELDS, KNOWLEDGE_SOURCES} from '../tools/menu.mjs'
 import {FIRST_PERSON} from '../kb/grammar.mjs'
-import {PERSONAL_ATTRIBUTE_NOUNS, canonicalizeSpatialEntity, lookupSpatialRelation, parseSpatialComplement} from '../kb/lexicon.mjs'
+import {PERSONAL_ATTRIBUTE_NOUNS, canonicalizeSpatialEntity, lookupSpatialRelation} from '../kb/lexicon.mjs'
 
 export function createEmptySessionState() {
   return {
@@ -123,13 +123,6 @@ export function extractPremiseDirectionAndArgs(p) {
     return {
       args: [canonicalizeSpatialEntity(rawSubj) || rawSubj, canonicalizeSpatialEntity(rawObj) || rawObj],
       direction: spFromProp.canonical
-    }
-  }
-  const spFromObj = rawObj ? parseSpatialComplement(rawObj) : null
-  if (spFromObj?.spatial) {
-    return {
-      args: [canonicalizeSpatialEntity(rawSubj) || rawSubj, canonicalizeSpatialEntity(spFromObj.object) || spFromObj.object],
-      direction: spFromObj.spatial.canonical
     }
   }
   return {

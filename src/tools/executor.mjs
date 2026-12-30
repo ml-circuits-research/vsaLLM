@@ -565,7 +565,7 @@ export async function executeSelectedTool(
       const obj = resolvedQuery.object
       const prop = resolvedQuery.prop
       const proj = projectPartReading(reading)
-      const isWhQuestion = proj.sentences.some(s => WH_WORDS.has(s.lowWords?.[0] ?? ''))
+      const isWhQuestion = proj.sentences.some(s => Boolean(s.isWhQuestion))
       const kFacts = typeof workingMemory?.knowledgeFacts === 'function' ? workingMemory.knowledgeFacts() : []
       const cleanRelQ = String(resolvedQuery.rel ?? '').replace(/^rel\./, '')
       const declNodes =
@@ -581,14 +581,8 @@ export async function executeSelectedTool(
           sessionState,
           ...(cleanRelQ === 'connected_to'
             ? {
-                graphObjective:
-                  resolvedQuery.graphObjective ||
-                  workingMemory?.queryCandidate?.graphObjective ||
-                  '',
-                explicitStepsUnit: Boolean(
-                  resolvedQuery.explicitStepsUnit ||
-                    workingMemory?.queryCandidate?.explicitStepsUnit
-                ),
+                graphObjective: resolvedQuery.graphObjective || '',
+                explicitStepsUnit: Boolean(resolvedQuery.explicitStepsUnit),
                 declaredNodes: declNodes
               }
             : {}),

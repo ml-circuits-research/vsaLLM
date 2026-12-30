@@ -40,10 +40,7 @@ import {
   parseClockTime,
   parseQuantityPhrase
 } from '../src/kb/index.mjs'
-import {
-  PERSONAL_ATTRIBUTE_NOUNS,
-  KB_FIELD_LEXICAL_CUES
-} from '../src/kb/lexicon.mjs'
+import {PERSONAL_ATTRIBUTE_NOUNS} from '../src/kb/lexicon.mjs'
 import {
   WH_WORDS,
   FIRST_PERSON,
@@ -242,15 +239,9 @@ function inferKbSourceAndField(lowWords) {
   if (lowWords.some(w => ['antonym', 'antonyms', 'opposite', 'opposites', 'synonym', 'word', 'words', 'hypernym', 'category', 'kind', 'type', 'meaning'].includes(w))) {
     return {source: 'knowledge.language', field: 'kb.other', direction: 'direction.out'}
   }
-  for (const [kbField, cues] of Object.entries(KB_FIELD_LEXICAL_CUES)) {
-    if (lowWords.some(w => cues.has(w))) {
-      const source = ['kb.capital', 'kb.country', 'kb.population', 'kb.currency'].includes(kbField)
-        ? 'knowledge.places'
-        : ['kb.legs', 'kb.eats', 'kb.habitat', 'kb.sound', 'kb.baby'].includes(kbField)
-          ? 'knowledge.basics'
-          : 'knowledge.general'
-      return {source, field: kbField, direction: 'direction.out'}
-    }
+  if (lowWords.some(w => ['capital', 'country', 'population', 'currency'].includes(w))) {
+    const f = lowWords.includes('capital') ? 'kb.capital' : lowWords.includes('country') ? 'kb.country' : lowWords.includes('population') ? 'kb.population' : 'kb.currency'
+    return {source: 'knowledge.places', field: f, direction: 'direction.out'}
   }
   return {source: 'knowledge.general', field: 'kb.other', direction: 'direction.out'}
 }
@@ -672,7 +663,8 @@ function isPersonalOrBookingRecallQuery(partReading, lowWords, sessionState) {
       cl.subjectNP?.hasFirstPersonPossessive ||
       cl.complements?.some(
         c =>
-          (c.words?.[0] && FIRST_PERSON.has(c.words[0].toLowerCase())) ||
+          c.hasFirstPersonPossessive ||
+          (c.firstTokenLow && FIRST_PERSON.has(c.firstTokenLow)) ||
           (c.possessorTokens?.[0] && FIRST_PERSON.has(c.possessorTokens[0].toLowerCase()))
       )
   )
