@@ -52,18 +52,20 @@ export function appendCleanParenthetical(leadSentence, noteText) {
 }
 
 function formatUnknownRelationSentence(v, subj, obj) {
-  if (!subj || !obj) {
-    return `I don't have enough evidence to determine that${subj ? ` about ${subj}` : ''}.`
+  const isVisitor = ['visitor', 'user', 'i'].includes(String(subj ?? '').trim().toLowerCase())
+  const dispSubj = isVisitor ? 'you' : subj
+  if (!dispSubj || !obj) {
+    return `I don't have enough evidence to determine that${dispSubj ? ` about ${dispSubj}` : ''}.`
   }
   switch (v.rel) {
     case 'is_a':
-      return `I don't have enough evidence to tell whether ${subj} is ${withIndefiniteArticle(obj)}.`
+      return `I don't have enough evidence to tell whether ${dispSubj} ${isVisitor ? 'are' : 'is'} ${withIndefiniteArticle(obj)}.`
     case 'has_prop':
-      return `I don't have enough evidence to tell whether ${subj} is ${obj}.`
+      return `I don't have enough evidence to tell whether ${dispSubj} ${isVisitor ? 'are' : 'is'} ${obj}.`
     case 'capable_of':
-      return `I don't have enough evidence to tell whether ${subj} can ${obj}.`
+      return `I don't have enough evidence to tell whether ${dispSubj} can ${obj}.`
     case 'has_part':
-      return `I don't have enough evidence to tell whether ${subj} has ${obj}.`
+      return `I don't have enough evidence to tell whether ${dispSubj} ${isVisitor ? 'have' : 'has'} ${withIndefiniteArticle(obj)}.`
     case 'at_loc':
     case 'holds_at':
       return `I don't have enough evidence to tell whether ${subj} is in ${obj}.`

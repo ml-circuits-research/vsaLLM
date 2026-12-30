@@ -35,7 +35,6 @@ import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
 import {
   encodePartForDecision,
   applyPartUpdatesToSessionState,
-  commitPartReadingEntitiesAndStory,
   appendStepResultWires
 } from '../src/cognitive/loop.mjs'
 import {executeSelectedTool} from '../src/tools/executor.mjs'
@@ -751,7 +750,6 @@ export async function replayConversation(
         target: stopTarget
       })
 
-      currentState = commitPartReadingEntitiesAndStory({...currentState, reasonState}, partReading, {turnIndex})
       turnAllCalls.push(...executedCalls)
       turnAllOutcomes.push(...executedOutcomes)
 

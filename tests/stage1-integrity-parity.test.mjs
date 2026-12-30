@@ -369,7 +369,12 @@ test('Stage 1 Mandatory Blanked Raw-History Parity Test across all 6 multi-turn 
         const sId = vals[0]?.id ?? 'arg.none'
         const oId = vals.at(-1)?.id ?? sId
         if (ti === 0) {
-          return [{type: 'tool.dialog-say', args: {act: 'act.plain', about: 'arg.none'}}]
+          return [
+            {
+              type: 'tool.reason-assert',
+              args: {rel: 'rel.is_a', polarity: 'mod.pos', weight: 'wt.all', subject: sId, object: oId, prop: 'arg.none'}
+            }
+          ]
         }
         if (ti === 1 || ti === 2) {
           return [
@@ -442,8 +447,17 @@ test('Stage 1 Mandatory Blanked Raw-History Parity Test across all 6 multi-turn 
       'How much did Clara earn?'
     ],
     ti =>
-      scriptedPolicy(({workingMemory: wm}) => {
-        if (ti <= 1) return [{type: 'tool.dialog-say', args: {act: 'act.plain', about: 'arg.none'}}]
+      scriptedPolicy(({workingMemory: wm, inputWires}) => {
+        if (ti <= 1) {
+          const pf = wm.preparedFacts?.[0]
+          const firstVal = inputWires.find(w => w.type === 'vm.value')?.id ?? 'arg.none'
+          return [
+            {
+              type: 'tool.session-remember',
+              args: {subject: 'party.user', field: 'field.quantity', value: pf?.id ?? firstVal, role: 'arg.none', unit: 'arg.none'}
+            }
+          ]
+        }
         const concId = wm.conclusions?.[0]?.id ?? 'arg.none'
         return [{type: 'tool.reason-render', args: {source: concId, format: 'rout.plain'}}]
       })

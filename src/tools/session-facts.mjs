@@ -722,8 +722,34 @@ async function resolveSyntacticToldFact({
   // --- Step B: Resolve `owner` (`role`) & `aliases` from syntactic subject NP or unified-store correction target ---
   let resolvedRole = String(rawRole ?? '').trim()
   let resolvedAliases = []
-  let resolvedSubject = subjectHint
+  let resolvedSubject = subjInfo.isAssistant ? 'assistant' : subjectHint
   let matchedExisting = null
+  const hasExplicitCorrectionAct = Boolean(clause.isFragment || clause.isExplicitMeanCorrection || clause.hasCorrectionCue)
+  const hasVisitorOrAssistantOwner = Boolean(
+    subjInfo.isUser ||
+      subjInfo.isAssistant ||
+      clause.subjectNP?.hasFirstPersonPossessive
+  )
+
+  // Reject ownerless presentational/existential remarks ("There is a smell of glue in the hallway.") when no explicit correction or open question is active!
+  if (subjInfo.isExpletive && !hasExplicitCorrectionAct && !sessionState?.openQuestion) {
+    return {
+      subject: resolvedSubject,
+      field: '',
+      semanticCategory: '',
+      role: '',
+      aliases: [],
+      value: '',
+      explicitUnit,
+      quantityFromKb: null,
+      deltaInfo: null,
+      matchedExisting: null,
+      isOwnerlessRemark: true,
+      hasVisitorOrAssistantOwner: false,
+      hasExplicitCorrectionAct: false,
+      resolutions
+    }
+  }
 
   // 1. Discard invalid leftover verb/number/unit-preposition role spans ("The bus leaves at", "12", "km after")
   if (resolvedRole && isInvalidRoleSpan(resolvedRole, clause)) {
@@ -837,7 +863,13 @@ async function resolveSyntacticToldFact({
   }
 
   // --- Step C: Validate / Infer `field` from `knowledgeBase` semantic description ---
-  let resolvedField = fieldHint
+  let resolvedField = subjInfo.attributeField || fieldHint
+  if (subjInfo.attributeField && resolvedField !== fieldHint) {
+    resolutions.push({slot: 'field', from: fieldHint, to: resolvedField, evidence: 'strong:syntactic-attribute-head'})
+  }
+  if (subjInfo.isAssistant && resolvedSubject !== subjectHint) {
+    resolutions.push({slot: 'subject', from: subjectHint, to: 'assistant', evidence: 'strong:second-person-possessive-or-pronoun'})
+  }
   if (matchedExisting?.field) {
     // Preserve the exact field name of the slot being corrected so recall on that field sees the update!
     if (resolvedField !== matchedExisting.field) {
@@ -864,6 +896,11 @@ async function resolveSyntacticToldFact({
     ? {deltaSign: deltaVerb.sign, deltaRole: deltaVerb.role, verb: clause.verbLemma}
     : null
 
+  const hasMatchedVisitorEntity = Boolean(
+    matchedExisting &&
+      (matchedExisting.subject === 'user' || matchedExisting.aliases?.some(a => /^my\s+/i.test(a)))
+  )
+
   return {
     subject: resolvedSubject,
     field: resolvedField,
@@ -875,6 +912,9 @@ async function resolveSyntacticToldFact({
     quantityFromKb: sem.quantity ?? null,
     deltaInfo,
     matchedExisting,
+    isOwnerlessRemark: false,
+    hasVisitorOrAssistantOwner: hasVisitorOrAssistantOwner || hasMatchedVisitorEntity,
+    hasExplicitCorrectionAct,
     resolutions
   }
 }
@@ -1409,6 +1449,10 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
     }
 
     const subjInfo = parseSubjectOwnerAndAliases(cl.subjectNP)
+    // Skip ownerless existential / expletive remarks ("There is a smell of glue in the hallway.") unless answering an open question or correcting!
+    if (subjInfo.isExpletive && !cl.hasCorrectionCue && !cl.isExplicitMeanCorrection && !sessionState?.openQuestion) {
+      continue
+    }
     // Skip 3rd-person binary kinship edges ("Alice is Bob's mother", "Dario is Elena's brother") — handled by kinship solver
     if (
       !subjInfo.isUser &&
@@ -1690,6 +1734,14 @@ export async function executeSessionRemember(
         ? resolveWireText(call.args.unit)
         : ''
 
+  if (resolved.isOwnerlessRemark) {
+    return {
+      status: 'rejected',
+      reason: 'ownerless-remark-not-personal-fact',
+      origin: 'tool.session-remember'
+    }
+  }
+
   const {subject, field, semanticCategory, role, aliases, value, deltaInfo, matchedExisting, resolutions} = resolved
 
   if (!field || !value) {
@@ -1729,6 +1781,25 @@ export async function executeSessionRemember(
         (semanticSlotGroup(f.field, f.semanticCategory) === targetGroup || lower(f.field) === lower(field))
     ) ??
     null
+
+  // Opus §3.1: `session-remember` may replace an earlier personal fact ONLY when the chunk's owner is the visitor/assistant
+  // (`I`/`my`/visitor's kin/`your`/booking) OR an explicit correction act / openQuestion answer is present!
+  if (
+    previous &&
+    !selectedWmFact &&
+    !resolved.hasVisitorOrAssistantOwner &&
+    !resolved.hasExplicitCorrectionAct &&
+    !sessionState?.openQuestion &&
+    role !== 'booking' &&
+    previous.subject === 'user' &&
+    (!previous.role || previous.aliases?.some(a => /^my\s+/i.test(a)))
+  ) {
+    return {
+      status: 'rejected',
+      reason: 'ownerless-remark-cannot-overwrite-personal-fact',
+      origin: 'tool.session-remember'
+    }
+  }
 
   const mergedAliases = [
     ...new Set(
@@ -1790,6 +1861,11 @@ export async function executeSessionRemember(
     previousValue: previous ? previous.value : null
   }
 
+  const proj = Array.isArray(reading) && reading.length ? projectPartReading(reading) : null
+  const committedStorySentences = proj
+    ? proj.sentences.filter(s => !s.isQuestion && !s.isEntityDeclaration && !(s.negatedSpatialEdges?.length > 0))
+    : []
+
   const updated = Boolean(previous && lower(previous.value) !== lower(value))
   return {
     status: 'found',
@@ -1798,6 +1874,7 @@ export async function executeSessionRemember(
     updated,
     previousValue: previous ? previous.value : null,
     committedFact: factRecord,
+    ...(committedStorySentences.length ? {committedStorySentences} : {}),
     ...(selectedWmFact?.id ? {selectedRef: selectedWmFact.id} : {}),
     ...(retractedPremiseIds.length ? {retractedPremiseIds} : {}),
     originalHints: {subject: subjectHint, field: fieldHint, role: rawRole, value: rawValue, unit: explicitUnit},

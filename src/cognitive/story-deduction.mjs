@@ -59,12 +59,13 @@ function formatNumericAnswer(val, unit = '') {
 
 // Collect active typed sentence projections strictly from `sessionState.toldFacts` (`active !== false`)
 // plus the current part's `projectPartReading(partReading)` wires.
-// Only falls back to `projectPartReading(h.reading)` (typed syntactic-chunk wires, never `visitorText`!)
-// when `sessionState` is a fresh empty fixture in isolated stateless unit tests.
+// Only falls back to `projectPartReading(h.reading)` when `sessionState === null` in stateless unit-test fixtures
+// (never resurrecting turns skipped by `STOP` or `tool.dialog-say` when `sessionState` is live!).
 function collectActiveProjectedSentences(sessionState = null, history = [], partReading = []) {
   const out = []
   const unified = readUnifiedToldFacts(sessionState)
-  if (unified.length > 0) {
+  const historyFromLiveLoop = Array.isArray(history) && history.some(h => Array.isArray(h?.calls))
+  if (unified.length > 0 || historyFromLiveLoop) {
     for (const tf of unified) {
       if (tf.active === false) continue
       if (tf.kind === 'story' && tf.sentenceProjection) {
@@ -246,7 +247,24 @@ export async function deduceStoryArithmetic({
     const otRecord = storyRecords.find(r => r.lowWords.includes('overtime'))
     if (threshold !== null && otRecord) {
       const otFrac = otRecord.nums.find(n => n.isFraction)?.value ?? otRecord.fractions[0] ?? null
-      const otMult = otFrac !== null ? 1 + otFrac : otRecord.multipliers[0]?.factor ?? 1.5
+      const otMult = otFrac !== null ? 1 + otFrac : otRecord.multipliers[0]?.factor ?? null
+      if (otMult === null) {
+        return {
+          kind: 'missing-rate',
+          verdict: 'unknown',
+          subjects: ['overtime'],
+          subject: 'overtime',
+          rel: 'story_calc',
+          answer: 'unknown',
+          unit: 'dollar',
+          scope: 'told',
+          summary: 'overtime rate multiplier missing',
+          shortAnswer: "I don't know — the overtime pay multiplier is not stated.",
+          explanation: "I don't know — the overtime pay rate or multiplier is not stated in the premises.",
+          sources: ['told'],
+          premises: []
+        }
+      }
       const workHours = [...allStoryNums].reverse().find(n => n.unit === 'hour' && !n.isRate && n.value !== threshold)
       const workDays = [...allStoryNums, ...qCoreNums].reverse().find(n => n.unit === 'day' && !n.isRate)
       if (workHours) {

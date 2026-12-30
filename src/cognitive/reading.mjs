@@ -11,9 +11,14 @@ import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
 const pickOrthoLemma = forms => {
   if (!Array.isArray(forms) || !forms.length) return ''
   if (forms.length > 1) {
+    const f0 = forms[0] ?? ''
     const f1 = forms[1]
     if ((/([bgmnprt])\1$/u.test(f1) || /[aeiou][a-z]+ll$/u.test(f1)) && forms.includes(f1.slice(0, -1))) {
       return f1.slice(0, -1)
+    }
+    if (forms.includes(f1 + 'e')) {
+      if (/[b-df-hj-np-tv-z]l$/u.test(f1) || /[cgvz]$/u.test(f1)) return f1 + 'e'
+      if (f0.endsWith('es') && !lemmatiseWord(f0).includes(f1)) return f1 + 'e'
     }
     return f1
   }
@@ -360,7 +365,7 @@ function mergeEntityDesignatorChunks(chunks, parts) {
     const cur = chunks[i]
     const next = chunks[i + 1]
     if (cur.kind !== 'nominal' || next.kind !== 'nominal') continue
-    if ((next.marker && next.marker !== cur.marker) || next.role === 'subject') continue
+    if (next.marker && next.marker !== cur.marker) continue
     if (!cur.parts?.length || !next.parts?.length) continue
     const lastCurPart = cur.parts.at(-1)
     const firstNextPart = next.parts[0]
@@ -369,6 +374,9 @@ function mergeEntityDesignatorChunks(chunks, parts) {
     if (parts[firstNextPart]?.listSep) continue
     const combinedText = [...cur.parts, ...next.parts].map(idx => String(parts[idx]?.value ?? '')).join(' ').trim()
     if (!isEntityDesignator(combinedText)) continue
+    if (next.role === 'subject' && cur.role && cur.role !== 'subject') continue
+    if (!cur.role && next.role) cur.role = next.role
+    if (!cur.verb && next.verb) cur.verb = next.verb
     cur.parts = [...cur.parts, ...next.parts]
     if (typeof next.last === 'number') cur.last = Math.max(cur.last ?? 0, next.last)
     cur.text = combinedText
@@ -619,11 +627,100 @@ export function chunkReading(text, chunked) {
       if (p.thousandJoin) Object.defineProperty(next, 'thousandJoin', {value: true, enumerable: false, configurable: true, writable: true})
       return next
     })
-    const localChunks = reqChunks.map(c => {
+    const rawLocalChunks = reqChunks.map(c => {
       const out = {...c, kind: c.kind === 'symbol' ? 'marker' : c.kind, parts: c.parts.map(i => oldToNew.get(i))}
       if (out.verb && !localIds.has(out.verb)) delete out.verb
       return out
     })
+    // Never let a chunk straddle a sentence boundary (`"weight 1. C is connected"` -> split `"1"` and `"C"` into separate chunks!),
+    // and mark appositive Proper Name boundary after plural classifier in framing lists (`"the towns"` + `"Kessel"`).
+    const rawById = new Map(rawLocalChunks.map(c => [c.id, c]))
+    const chunkSentOf = ch => (ch?.parts?.length ? localParts[ch.parts[0]]?.sent ?? 0 : -1)
+    const localChunks = []
+    let splitSeq = 1
+    for (const c of rawLocalChunks) {
+      if (c.parts.length > 1) {
+        const groups = []
+        for (const pi of c.parts) {
+          const sId = localParts[pi]?.sent ?? 0
+          if (!groups.length || groups.at(-1).sId !== sId) groups.push({sId, parts: [pi]})
+          else groups.at(-1).parts.push(pi)
+        }
+        if (groups.length > 1) {
+          const verbTarget = c.verb ? rawById.get(c.verb) : null
+          const verbSent = verbTarget ? chunkSentOf(verbTarget) : -1
+          for (let gi = 0; gi < groups.length; gi++) {
+            const sub = {
+              ...c,
+              id: gi === 0 ? c.id : `${c.id}_s${splitSeq++}`,
+              parts: groups[gi].parts
+            }
+            if (sub.verb && verbSent !== -1 && verbSent !== groups[gi].sId) {
+              delete sub.verb
+            }
+            if (gi > 0 && sub.kind === 'nominal' && !sub.marker) {
+              const firstVerbInSent = rawLocalChunks.find(
+                vc => vc.kind === 'verb' && chunkSentOf(vc) === groups[gi].sId && (vc.parts?.[0] ?? -1) > groups[gi].parts.at(-1)
+              )
+              if (firstVerbInSent) {
+                sub.verb = firstVerbInSent.id
+                sub.role = 'subject'
+              }
+            }
+            localChunks.push(sub)
+          }
+          continue
+        }
+      }
+      if (c.kind === 'nominal' && c.parts.length === 1 && c.verb) {
+        const p0 = c.parts[0]
+        const parent = rawById.get(c.verb)
+        const prevPi = p0 - 1
+        if (parent?.kind === 'nominal' && parent.parts?.at(-1) === prevPi) {
+          const curVal = String(localParts[p0]?.value ?? '').trim()
+          const prevVal = String(localParts[prevPi]?.value ?? '').trim()
+          const nextAfterVal = String(localParts[p0 + 1]?.value ?? '').trim().toLowerCase()
+          const hasListFollow = Boolean(localParts[p0]?.listSep === ',' || localParts[p0 + 1]?.boundary || nextAfterVal === 'and' || nextAfterVal === 'or')
+          if (
+            hasListFollow &&
+            /^[a-z]{3,}$/.test(prevVal) &&
+            looksPlural(prevVal) &&
+            /^[A-Z][\p{L}'-]*$/u.test(curVal) &&
+            (curVal.length === 1 || !CLOSED_CLASS_WORDS.has(curVal.toLowerCase()))
+          ) {
+            localParts[p0].boundary = true
+          }
+        }
+      }
+      if (c.kind === 'nominal' && c.parts.length >= 2) {
+        const lastPi = c.parts.at(-1)
+        const prevPi = c.parts.at(-2)
+        const lastVal = String(localParts[lastPi]?.value ?? '').trim()
+        const prevVal = String(localParts[prevPi]?.value ?? '').trim()
+        const nextAfterVal = String(localParts[lastPi + 1]?.value ?? '').trim().toLowerCase()
+        const hasCommaOrCoordAfter = Boolean(localParts[lastPi]?.listSep === ',' || localParts[lastPi + 1]?.boundary || localParts[lastPi + 1]?.listSep === ',') || nextAfterVal === 'and' || nextAfterVal === 'or'
+        if (
+          hasCommaOrCoordAfter &&
+          /^[a-z]{3,}$/.test(prevVal) &&
+          looksPlural(prevVal) &&
+          /^[A-Z][\p{L}'-]*$/u.test(lastVal) &&
+          (lastVal.length === 1 || !CLOSED_CLASS_WORDS.has(lastVal.toLowerCase()))
+        ) {
+          localParts[lastPi].boundary = true
+          const headChunk = {...c, parts: c.parts.slice(0, -1)}
+          const memberChunk = {
+            id: `${c.id}_m${splitSeq++}`,
+            kind: 'nominal',
+            role: 'complement',
+            verb: c.id,
+            parts: [lastPi]
+          }
+          localChunks.push(headChunk, memberChunk)
+          continue
+        }
+      }
+      localChunks.push(c)
+    }
     for (const c of localChunks) {
       if (c.kind === 'verb' && c.form === 'interrogative' && c.parts.length) {
         const ls = localParts[c.parts[0]]?.sent ?? 0
@@ -1265,13 +1362,16 @@ export function extractReadingClauses(partReading) {
         const possessorTokens = possessorChildren.flatMap(wordsOf)
         const ofModifierTokens = ofChildren.flatMap(wordsOf)
         const lowToks = rawTokens.map(w => w.toLowerCase())
+        const isExpletive = lowToks.length === 1 && lowToks[0] === 'there' && vLemma === 'be'
         const isFirstPerson = lowToks.length === 1 && FIRST_PERSON.has(lowToks[0])
         const isSecondPerson = lowToks.length === 1 && SECOND_PERSON.has(lowToks[0])
         const isAnaphor =
+          !isExpletive &&
           lowToks.length === 1 &&
           (ANAPHOR_WORDS.has(lowToks[0]) || THIRD_PERSON_ANAPHORS.has(lowToks[0]) || DEMONSTRATIVES.has(lowToks[0]))
+        const possLeadIdx = lowToks.findIndex(w => w === 'my' || w === 'our')
         const hasFirstPersonPossessive = Boolean(
-          (lowToks[0] && (lowToks[0] === 'my' || lowToks[0] === 'our')) ||
+          (possLeadIdx >= 0 && lowToks.slice(0, possLeadIdx).every(w => CLOSED_CLASS_WORDS.has(w))) ||
             (possessorTokens[0] && ['my', 'our'].includes(possessorTokens[0].toLowerCase()))
         )
 
@@ -1317,6 +1417,7 @@ export function extractReadingClauses(partReading) {
           hasFirstPersonPossessive,
           isFirstPerson,
           isSecondPerson,
+          isExpletive,
           isAnaphor
         }
         lastSubjectNP = subjectNP
@@ -1512,7 +1613,7 @@ export function extractReadingClauses(partReading) {
           const rcWords = wordsOf(rc)
           const rcTail = (rcWords.at(-1) ?? '').toLowerCase()
           const rcForms = rcTail ? baseForms(rcTail) : []
-          const rcLemma = rcForms.find(f => f !== rcTail) || rcTail
+          const rcLemma = pickOrthoLemma(rcForms) || stemMorphWord(rcTail) || rcTail
           const rcObjChunk = chunks.find(c => (c.kind === 'nominal' || c.kind === 'modifier') && c.verb === rc.id && c.role !== 'subject')
           const rcObjText = rcObjChunk ? textOf(rcObjChunk).replace(/^(?:the|a|an)\s+/i, '').trim() : ''
           const rcNeg = Boolean(rc.negated) || chunks.some(c => c.kind === 'negation' && c.verb === rc.id)
@@ -1645,6 +1746,9 @@ export function parseSubjectOwnerAndAliases(subjectNP) {
   if (!subjectNP || !subjectNP.rawTokens?.length) {
     return {owner: '', aliases: [], isUser: false, isAnaphor: false}
   }
+  if (subjectNP.isExpletive) {
+    return {owner: '', aliases: [], isUser: false, isAssistant: false, isAnaphor: false, isExpletive: true}
+  }
   if (subjectNP.isFirstPerson) {
     return {owner: '', aliases: [], isUser: true, isAnaphor: false}
   }
@@ -1655,10 +1759,17 @@ export function parseSubjectOwnerAndAliases(subjectNP) {
     return {owner: '', aliases: [], isUser: false, isAnaphor: true, anaphor: subjectNP.rawText.toLowerCase()}
   }
 
-  // Strip leading possessive / determiner ("my", "our", "the", "a", "an", "his", "her", "their", "this", "that", "each")
-  const rawFirstLow = subjectNP.rawTokens[0]?.toLowerCase() ?? ''
-  const hadFirstPersonPoss = rawFirstLow === 'my' || rawFirstLow === 'our'
+  // Trim leading closed-class discourse/temporal tokens ("From now on your name", "Starting today my shift") before a possessive
   const tokens = [...subjectNP.rawTokens]
+  const possIdx = tokens.findIndex(w => ALL_POSSESSIVES.has(w.toLowerCase()))
+  if (possIdx > 0 && tokens.slice(0, possIdx).every(w => CLOSED_CLASS_WORDS.has(w.toLowerCase()) || ['starting', 'today', 'now'].includes(w.toLowerCase()))) {
+    tokens.splice(0, possIdx)
+  }
+
+  // Strip leading possessive / determiner ("my", "our", "your", "the", "a", "an", "his", "her", "their", "this", "that", "each")
+  const rawFirstLow = tokens[0]?.toLowerCase() ?? ''
+  const hadFirstPersonPoss = rawFirstLow === 'my' || rawFirstLow === 'our'
+  const hadSecondPersonPoss = rawFirstLow === 'your'
   const hadPossessive = tokens.length > 1 && ALL_POSSESSIVES.has(tokens[0].toLowerCase())
   while (
     tokens.length > 1 &&
@@ -1732,6 +1843,17 @@ export function parseSubjectOwnerAndAliases(subjectNP) {
       owner: '',
       aliases: [],
       isUser: true,
+      isAnaphor: false,
+      attributeField: attrField,
+      ...(hasFavoriteModifier ? {attributeQualifier: tokens.slice(1).join(' ')} : {})
+    }
+  }
+  if (attrField && hadSecondPersonPoss) {
+    return {
+      owner: '',
+      aliases: [],
+      isAssistant: true,
+      isUser: false,
       isAnaphor: false,
       attributeField: attrField,
       ...(hasFavoriteModifier ? {attributeQualifier: tokens.slice(1).join(' ')} : {})
@@ -2818,7 +2940,7 @@ export function extractDeclaredEntitiesFromReading(partReading) {
       .replace(/^(?:the|a|an)\s+/i, '')
       .replace(/^[.,;:!?()]+|[.,;:!?()]+$/g, '')
       .trim()
-    if (!clean || CLOSED_CLASS_WORDS.has(clean.toLowerCase())) return
+    if (!clean || (!/^[A-Z]$/.test(clean) && CLOSED_CLASS_WORDS.has(clean.toLowerCase()))) return
     if (!declared.some(x => x.toLowerCase() === clean.toLowerCase())) declared.push(clean)
   }
 

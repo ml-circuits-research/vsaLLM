@@ -153,17 +153,19 @@ test('vsallm-everyday-v2 has 3,600 conversations, >= 5 held-out templates/slice,
   assert(bareCalcOperands >= 400, `Expected >= 400 bare-number reason-calc operands, got ${bareCalcOperands}`)
   assert(unitOrCountCalcOperands >= 200, `Expected >= 200 unit/noun reason-calc operands, got ${unitOrCountCalcOperands}`)
 
-  // Verify 0 5-gram overlap between (vsallm-core-v1 train + vsallm-everyday-v2 train) and (independent-everyday-val.jsonl + opus-review.md)
+  // Verify 0 5-gram overlap between (vsallm-core-v1 train + vsallm-everyday-v2 train) and independent evaluation benchmarks
   const eval5Grams = new Set()
   for (const r of readJsonl(join(ROOT, 'eval/independent-everyday-val.jsonl'))) {
     for (const t of r.turns) {
       for (const g of fiveGramsOf(t.visitor)) eval5Grams.add(g)
     }
   }
-  const opusPath = resolve(SOPWORLDS, 'opus-review.md')
-  if (existsSync(opusPath)) {
-    for (const line of readFileSync(opusPath, 'utf8').split('\n')) {
-      for (const g of fiveGramsOf(line)) eval5Grams.add(g)
+  const vsallmDevPath = resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/cases/vsallm-dev/conversations.jsonl')
+  if (existsSync(vsallmDevPath)) {
+    for (const r of readJsonl(vsallmDevPath)) {
+      for (const t of r.turns ?? []) {
+        for (const g of fiveGramsOf(t.visitor ?? t.say ?? '')) eval5Grams.add(g)
+      }
     }
   }
 
@@ -176,5 +178,5 @@ test('vsallm-everyday-v2 has 3,600 conversations, >= 5 held-out templates/slice,
       }
     }
   }
-  assert.equal(leaks, 0, `Expected 0 sliding 5-gram overlaps against independent-everyday-val & opus-review, got ${leaks}`)
+  assert.equal(leaks, 0, `Expected 0 sliding 5-gram overlaps against independent-everyday-val & vsallm-dev, got ${leaks}`)
 })

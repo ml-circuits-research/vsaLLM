@@ -43,7 +43,11 @@ import {
   extractChoiceListFrame,
   projectPartReading
 } from './reading.mjs'
-import {activeDeclaredEntities} from './state.mjs'
+import {
+  activeDeclaredEntities,
+  readUnifiedToldFacts,
+  projectPremisesFromToldFacts
+} from './state.mjs'
 import {
   deduceStoryArithmetic,
   deduceNarrativeEventOrder,
@@ -75,9 +79,13 @@ function lemmaOf(word) {
   if (!clean) return ''
   const forms = lemmatiseWord(clean)
   if (forms.length > 1) {
+    const f0 = forms[0] ?? ''
     const f1 = forms[1]
     if ((/([bgmnprt])\1$/u.test(f1) || /[aeiou][a-z]+ll$/u.test(f1)) && forms.includes(f1.slice(0, -1))) {
       return f1.slice(0, -1)
+    }
+    if (forms.includes(f1 + 'e') && (/[b-df-hj-np-tv-z]l$/u.test(f1) || /[cgvz]$/u.test(f1) || f0.endsWith('es'))) {
+      return f1 + 'e'
     }
     return f1
   }
@@ -190,7 +198,13 @@ function deterministicSortAndAssignIds(items, prefix, keyFn, partSalt, {preserve
 export async function retrieveFromSession(sessionState, history, partReading, kb = null) {
   const unifiedFacts = unifiedActiveFacts(sessionState, kb)
   const currentFactsMap = activeSessionFacts(sessionState)
-  const rs = ensureReasonState(sessionState?.reasonState)
+  const baseRs = ensureReasonState(sessionState?.reasonState)
+  const projectedPremises = sessionState ? projectPremisesFromToldFacts(readUnifiedToldFacts(sessionState)) : baseRs.premises
+  const rs = {
+    ...baseRs,
+    premises: projectedPremises,
+    premiseKeys: projectedPremises.map(p => p.key).filter(Boolean)
+  }
   const facts = []
   const quantities = []
   const clockTimes = []
@@ -1642,6 +1656,7 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
       }
 
       // Inline 2D spatial relation ("The cup is to the left of the plate", "A is north of B", "The coin is inside the box")
+      // or simple containment/room `at_loc` ("The key is in the hall", "Sally is in the kitchen")
       if (vLem === 'be') {
         const fullPred = cl.complements.map(c => (c.marker ? `${c.marker} ${c.expandedText || c.text}` : c.expandedText || c.text)).join(' ')
         const parsedSp = parseSpatialComplement(fullPred)
@@ -1653,35 +1668,77 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
           ).reason
           continue
         }
+        const locComp = cl.complements.find(c => ['in', 'at', 'on'].includes(c.marker) && !parseClockTime(c.text) && !parseQuantityPhrase(c.text))
+        if (locComp) {
+          rs = applyReasonAssert(
+            rs,
+            {rel: 'rel.at_loc', polarity: pol, weight: 'wt.all', subject: sRaw, object: locComp.text},
+            {cs: kb?.commonsense}
+          ).reason
+          continue
+        }
       }
 
       // Inline movement / pick-up / drop / room departure (`bAbI 1-3` & `ToMi`: "John went to the kitchen", "Mary picked up the football", "Mary dropped the football", "Sally left the kitchen")
+      // Astra §2: Negated action events ("Ana did not pick up the key", "Ana did not go to the garden") MUST NOT update object/agent location state!
       if (['go', 'move', 'walk', 'travel', 'journey', 'enter', 'return'].includes(vLem)) {
         const dest = cl.complements.find(c => ['to', 'into', 'in'].includes(c.marker)) || cl.complements[0]
         if (dest) {
-          rs = applyReasonAssert(rs, {rel: 'rel.moves_to', polarity: pol, weight: 'wt.all', subject: sRaw, object: dest.text}, {cs: kb?.commonsense}).reason
+          if (cl.negated) {
+            rs = applyReasonAssert(
+              rs,
+              {rel: 'rel.has_prop', polarity: 'mod.neg', weight: 'wt.all', subject: sRaw, object: `${vLem} ${dest.text}`, binaryRel: vLem, binarySubj: sRaw, binaryObj: dest.text},
+              {cs: kb?.commonsense}
+            ).reason
+          } else {
+            rs = applyReasonAssert(rs, {rel: 'rel.moves_to', polarity: 'mod.pos', weight: 'wt.all', subject: sRaw, object: dest.text}, {cs: kb?.commonsense}).reason
+          }
           continue
         }
       }
       if (vLem === 'leave' || vLem === 'exit') {
         const fromPlace = cl.complements[0]
         if (fromPlace && !parseClockTime(fromPlace.text)) {
-          rs = applyReasonAssert(rs, {rel: 'rel.at_loc', polarity: 'mod.neg', weight: 'wt.all', subject: sRaw, object: fromPlace.text}, {cs: kb?.commonsense}).reason
+          if (cl.negated) {
+            rs = applyReasonAssert(
+              rs,
+              {rel: 'rel.has_prop', polarity: 'mod.neg', weight: 'wt.all', subject: sRaw, object: `${vLem} ${fromPlace.text}`, binaryRel: vLem, binarySubj: sRaw, binaryObj: fromPlace.text},
+              {cs: kb?.commonsense}
+            ).reason
+          } else {
+            rs = applyReasonAssert(rs, {rel: 'rel.at_loc', polarity: 'mod.neg', weight: 'wt.all', subject: sRaw, object: fromPlace.text}, {cs: kb?.commonsense}).reason
+          }
           continue
         }
       }
       if (['pick', 'grab', 'take', 'get'].includes(vLem) && cl.complements.length >= 1) {
-        const item = cl.complements.find(c => !c.marker) || cl.complements[0]
-        if (item && !parseQuantityPhrase(item.text)) {
-          rs = applyReasonAssert(rs, {rel: 'rel.holds_at', polarity: 'mod.pos', weight: 'wt.all', subject: item.text, object: sRaw}, {cs: kb?.commonsense}).reason
+        const item = cl.complements.find(c => c.kind === 'nominal' && !c.marker) || cl.complements.find(c => c.kind === 'nominal') || cl.complements[0]
+        if (item && item.kind === 'nominal' && !parseQuantityPhrase(item.text)) {
+          if (cl.negated) {
+            const cleanItem = stripLeadingArticles(item.text)
+            rs = applyReasonAssert(
+              rs,
+              {rel: 'rel.has_prop', polarity: 'mod.neg', weight: 'wt.all', subject: sRaw, object: `${vLem} ${cleanItem}`, binaryRel: vLem, binarySubj: sRaw, binaryObj: cleanItem},
+              {cs: kb?.commonsense}
+            ).reason
+          } else {
+            rs = applyReasonAssert(rs, {rel: 'rel.holds_at', polarity: 'mod.pos', weight: 'wt.all', subject: item.text, object: sRaw}, {cs: kb?.commonsense}).reason
+          }
           continue
         }
       }
       if (['drop', 'put', 'discard', 'leave'].includes(vLem) && cl.complements.length >= 1) {
-        const item = cl.complements.find(c => !c.marker)
+        const item = cl.complements.find(c => c.kind === 'nominal' && !c.marker)
         const intoLoc = cl.complements.find(c => ['in', 'into', 'on', 'inside'].includes(c.marker))
         if (item) {
-          if (intoLoc) {
+          if (cl.negated) {
+            const cleanItem = stripLeadingArticles(item.text)
+            rs = applyReasonAssert(
+              rs,
+              {rel: 'rel.has_prop', polarity: 'mod.neg', weight: 'wt.all', subject: sRaw, object: `${vLem} ${cleanItem}`, binaryRel: vLem, binarySubj: sRaw, binaryObj: cleanItem},
+              {cs: kb?.commonsense}
+            ).reason
+          } else if (intoLoc) {
             rs = applyReasonAssert(rs, {rel: 'rel.moves_to', polarity: 'mod.pos', weight: 'wt.all', subject: item.text, object: intoLoc.text}, {cs: kb?.commonsense}).reason
           } else {
             rs = applyReasonAssert(rs, {rel: 'rel.holds_at', polarity: 'mod.neg', weight: 'wt.all', subject: item.text, object: sRaw}, {cs: kb?.commonsense}).reason
@@ -1698,10 +1755,11 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
           const isNegQ = /^no\s+/i.test(sRaw)
           const effS = isNegQ ? sRaw.replace(/^no\s+/i, '').trim() : cleanS
           const effPol = isNegQ ? 'mod.neg' : pol
+          const effWt = isNegQ ? 'wt.never' : 'wt.all'
           const effRel = c0.kind === 'modifier' ? 'rel.has_prop' : /^(?:a|an)\s+/i.test(c0.text) ? 'rel.is_a' : 'rel.has_prop'
           rs = applyReasonAssert(
             rs,
-            {rel: effRel, polarity: effPol, weight: 'wt.all', subject: effS, object: c0.text},
+            {rel: effRel, polarity: effPol, weight: effWt, subject: effS, object: c0.text},
             {cs: kb?.commonsense}
           ).reason
         }
@@ -1715,7 +1773,17 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
           const cleanS = sRaw.replace(/^(?:all|every|each|the|a|an)\s+/i, '').trim()
           rs = applyReasonAssert(
             rs,
-            {rel: 'rel.has_prop', polarity: pol, weight: 'wt.all', subject: cleanS, object: `${vLem} ${c0Clean}`},
+            {
+              rel: 'rel.has_prop',
+              polarity: pol,
+              weight: 'wt.all',
+              subject: cleanS,
+              object: `${vLem} ${c0Clean}`,
+              binaryRel: vLem,
+              binarySubj: cleanS,
+              binaryObj: c0Clean,
+              ...(cl.relativeClauses?.length ? {relativeClauses: cl.relativeClauses} : {})
+            },
             {cs: kb?.commonsense}
           ).reason
         }
@@ -2304,34 +2372,40 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
             {op: 'rop.belief', rel: 'rel.at_loc', subject: objName},
             {cs: kb?.commonsense, sessionState: rawSessionState}
           )
-          emitFromSolved(solvedBel, {kind: 'belief', fallbackRel: 'at_loc', sHint: agent, oHint: objName})
+        if (emitFromSolved(solvedBel, {kind: 'belief', fallbackRel: 'at_loc', sHint: agent, oHint: objName})) {}
         }
-      } else if (lowWords[0] === 'where') {
-        const beforeIdx = lowWords.indexOf('before')
-        const beforeLoc = beforeIdx > 0 ? stripLeadingArticles(words.slice(beforeIdx + 1).filter(w => w !== '?').join(' ')) : ''
-        const asksInitLoc =
-          lowWords.includes('beginning') ||
-          lowWords.includes('initially') ||
-          lowWords.includes('originally') ||
-          lowWords.includes('first')
-        for (const cl of partClausesAll.filter(c => c.form === 'interrogative' || lowWords[0] === 'where')) {
-          const targetNominal =
-            (cl.subjectNP && !WH_WORDS.has(normKey(cl.subjectNP.rawText)) ? cl.subjectNP.rawText : '') ||
-            cl.complements.find(c => !WH_WORDS.has(normKey(c.text)) && c.marker !== 'before')?.text ||
-            ''
-          const cleanT = stripLeadingArticles(targetNominal)
-          if (cleanT) {
-            const solvedLoc = solveReasonQuery(
-              rs,
-              {
-                op: 'rop.temporal',
-                rel: 'rel.at_loc',
-                subject: cleanT,
-                ...(beforeLoc ? {object: beforeLoc, prop: 'before'} : asksInitLoc ? {prop: 'beginning'} : {})
-              },
-              {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState}
-            )
-            if (emitFromSolved(solvedLoc, {kind: 'location', fallbackRel: 'at_loc', sHint: cleanT})) break
+      } else {
+        const qProj = projectPartReading(partReading)
+        const whereSent = [...(qProj.sentences ?? [])].reverse().find(s => s.isQuestion && s.lowWords?.[0] === 'where')
+        if (lowWords[0] === 'where' || Boolean(whereSent)) {
+          const qWords = whereSent ? whereSent.tokens.map(t => t.text) : words
+          const qLowWords = whereSent ? whereSent.lowWords : lowWords
+          const beforeIdx = qLowWords.indexOf('before')
+          const beforeLoc = beforeIdx > 0 ? stripLeadingArticles(qWords.slice(beforeIdx + 1).filter(w => w !== '?').join(' ')) : ''
+          const asksInitLoc =
+            qLowWords.includes('beginning') ||
+            qLowWords.includes('initially') ||
+            qLowWords.includes('originally') ||
+            qLowWords.includes('first')
+          for (const cl of partClausesAll.filter(c => c.form === 'interrogative' || c.isQuestion || lowWords[0] === 'where')) {
+            const targetNominal =
+              (cl.subjectNP && !WH_WORDS.has(normKey(cl.subjectNP.rawText)) ? cl.subjectNP.rawText : '') ||
+              cl.complements.find(c => !WH_WORDS.has(normKey(c.text)) && c.marker !== 'before')?.text ||
+              ''
+            const cleanT = stripLeadingArticles(targetNominal)
+            if (cleanT) {
+              const solvedLoc = solveReasonQuery(
+                rs,
+                {
+                  op: 'rop.temporal',
+                  rel: 'rel.at_loc',
+                  subject: cleanT,
+                  ...(beforeLoc ? {object: beforeLoc, prop: 'before'} : asksInitLoc ? {prop: 'beginning'} : {})
+                },
+                {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState}
+              )
+              if (emitFromSolved(solvedLoc, {kind: 'location', fallbackRel: 'at_loc', sHint: cleanT})) break
+            }
           }
         }
       }

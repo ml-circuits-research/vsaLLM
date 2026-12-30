@@ -138,9 +138,9 @@ export function createBrowserCatalog({
   }
 
   async function ensureShardLoaded(domain) {
-    if (compiledShards.has(domain)) return compiledShards.get(domain)
-    if (!allowedLazyDomains.has(domain)) return null
-    if (!loadDomainShard && !shardBaseUrl) return null
+    if (compiledShards.has(domain)) return {compiled: compiledShards.get(domain), failed: false}
+    if (!allowedLazyDomains.has(domain)) return {compiled: null, failed: false}
+    if (!loadDomainShard && !shardBaseUrl) return {compiled: null, failed: false}
 
     if (inflightShards.has(domain)) return inflightShards.get(domain)
 
@@ -150,11 +150,12 @@ export function createBrowserCatalog({
           ? await loadDomainShard(domain)
           : await fetchAndDecompressGzipJson(new URL(`${domain}.json.gz`, shardBaseUrl))
         const compiled = compileShardPayload(rawPayload)
+        if (!compiled) throw Error(`Invalid shard payload for ${domain}`)
         compiledShards.set(domain, compiled)
-        return compiled
+        return {compiled, failed: false}
       } catch {
-        compiledShards.set(domain, null)
-        return null
+        // Never cache `null` permanently on a transient fetch/load failure (Astra §2): allow retry on next lookup!
+        return {compiled: null, failed: true}
       } finally {
         inflightShards.delete(domain)
       }
@@ -179,7 +180,7 @@ export function createBrowserCatalog({
     if (memo.has(cacheKey)) return memo.get(cacheKey)
 
     // 1. Check lazy-loaded gzipped domain shard (`assets/knowledge/<domain>.json.gz`)
-    const shard = await ensureShardLoaded(domain)
+    const {compiled: shard, failed: shardFailed} = await ensureShardLoaded(domain)
     if (shard) {
       const shardRes = queryCompiledShard(shard, term)
       if (shardRes.status === 'found') {
@@ -249,6 +250,9 @@ export function createBrowserCatalog({
       }
     }
 
+    if (!records.length && shardFailed) {
+      return {status: 'unavailable', total: 0, matched: '', domain, records: []}
+    }
     const out = !records.length
       ? {status: 'miss', total: 0, matched: '', domain, records: []}
       : {status: 'found', total: records.length, matched: matched || term, domain, records}

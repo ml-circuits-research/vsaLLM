@@ -19,7 +19,6 @@ import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
 import {
   encodePartForDecision,
   applyPartUpdatesToSessionState,
-  commitPartReadingEntitiesAndStory,
   appendStepResultWires
 } from '../src/cognitive/loop.mjs'
 import {executeSelectedTool} from '../src/tools/executor.mjs'
@@ -195,7 +194,6 @@ async function evaluateSliceInProcess({
           epCounter++
           episodesDone++
         }
-        currentState = commitPartReadingEntitiesAndStory({...currentState, reasonState}, partReading, {turnIndex})
         turnAllCalls.push(...partCalls)
         turnAllOutcomes.push(...partOutcomes)
       }
