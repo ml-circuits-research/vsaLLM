@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import {cpSync, existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
 import {execFileSync} from 'node:child_process'
-import {dirname, join, resolve} from 'node:path'
+import {dirname, join, resolve, basename} from 'node:path'
 import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
 import {createVsaModel} from '../src/vsa/network.mjs'
 import {openSyntaxReader} from '../src/cognitive/reading.mjs'
@@ -35,33 +35,80 @@ const readJsonl = p =>
 
 const sha256File = p => createHash('sha256').update(readFileSync(p)).digest('hex')
 
+function medianOf(nums) {
+  if (!nums.length) return 0
+  const s = [...nums].sort((a, b) => a - b)
+  const mid = Math.floor(s.length / 2)
+  return s.length % 2 === 1 ? Number(s[mid].toFixed(2)) : Number(((s[mid - 1] + s[mid]) / 2).toFixed(2))
+}
+
+// Classify an empty/rejected turn's exact policy/execution stop symptom into 4 mutually exclusive buckets:
+//   - `explicit_stop_before_call`
+//   - `all_calls_rejected`
+//   - `missing_arg_ref`
+//   - `step_limit_reached`
+function classifyExchangeStopSymptom(ex) {
+  if (!ex) return 'explicit_stop_before_call'
+  const parts = ex.partTraces ?? []
+  const calls = ex.calls ?? []
+  const outcomes = ex.outcomes ?? []
+
+  const hasMissingArgRef =
+    parts.some(pt => pt?.stopReason === 'missing-slot') ||
+    outcomes.some(o => /^missing-slot:|^missing-|^unresolved-ref/i.test(String(o?.reason ?? '')))
+  if (hasMissingArgRef) return 'missing_arg_ref'
+
+  if (calls.length === 0) return 'explicit_stop_before_call'
+
+  const hitStepLimit = parts.some(pt => pt?.stopReason === 'max-calls-reached')
+  if (hitStepLimit && (ex.policyEmptyStop || ex.replyStatus === 'unanswered')) {
+    return 'step_limit_reached'
+  }
+
+  if (outcomes.length > 0 && outcomes.every(o => o?.status === 'rejected')) {
+    return 'all_calls_rejected'
+  }
+
+  if (ex.policyEmptyStop) {
+    return hitStepLimit ? 'step_limit_reached' : 'explicit_stop_before_call'
+  }
+  return null
+}
+
 function diagnoseVsallmDevChain(conv, exchanges) {
   const n = exchanges.length
   for (let ti = 0; ti < n - 1; ti++) {
     const ex = exchanges[ti]
-    if (ex?.policyEmptyStop || !(ex?.calls?.length > 0)) {
-      return {firstErrorStage: 'setup_policy_empty_stop', firstErrorTurn: ti}
-    }
-    const allRejected = (ex.outcomes ?? []).length > 0 && (ex.outcomes ?? []).every(o => o?.status === 'rejected')
-    if (allRejected) {
-      return {firstErrorStage: 'setup_tool_rejected', firstErrorTurn: ti}
+    const sym = classifyExchangeStopSymptom(ex)
+    if (sym) {
+      return {
+        firstErrorStage: `setup_${sym}`,
+        firstObservedSymptom: sym,
+        firstErrorTurn: ti
+      }
     }
     const onlySocialOnStatement = (ex.calls ?? []).every(c => c?.type === 'tool.dialog-say')
     if (onlySocialOnStatement && !/^(?:hi|hello|hey|thanks|thank you)\b/i.test(String(conv.turns?.[ti] ?? '').trim())) {
-      return {firstErrorStage: 'setup_not_stored_social_only', firstErrorTurn: ti}
+      return {
+        firstErrorStage: 'setup_not_stored_social_only',
+        firstObservedSymptom: 'setup_not_stored_social_only',
+        firstErrorTurn: ti
+      }
     }
   }
 
   const lastIdx = Math.max(0, n - 1)
   const lastEx = exchanges[lastIdx]
-  if (!lastEx || lastEx.policyEmptyStop || !(lastEx.calls?.length > 0)) {
-    return {firstErrorStage: 'query_policy_empty_stop', firstErrorTurn: lastIdx}
+  const lastSym = classifyExchangeStopSymptom(lastEx)
+  if (lastSym) {
+    return {
+      firstErrorStage: `query_${lastSym}`,
+      firstObservedSymptom: lastSym,
+      firstErrorTurn: lastIdx
+    }
   }
-  const lastCalls = lastEx.calls ?? []
-  const lastOutcomes = lastEx.outcomes ?? []
-  if (lastOutcomes.length > 0 && lastOutcomes.every(o => o?.status === 'rejected')) {
-    return {firstErrorStage: 'query_tool_rejected', firstErrorTurn: lastIdx}
-  }
+  const lastCalls = lastEx?.calls ?? []
+  const lastOutcomes = lastEx?.outcomes ?? []
   if (
     lastCalls.every(
       c =>
@@ -70,19 +117,35 @@ function diagnoseVsallmDevChain(conv, exchanges) {
         !String(c?.args?.about ?? '').startsWith('wm.n')
     )
   ) {
-    return {firstErrorStage: 'query_social_courtesy_only', firstErrorTurn: lastIdx}
+    return {
+      firstErrorStage: 'query_social_courtesy_only',
+      firstObservedSymptom: 'query_social_courtesy_only',
+      firstErrorTurn: lastIdx
+    }
   }
   if (lastCalls.every(c => c?.type === 'tool.session-remember' || c?.type === 'tool.reason-assert')) {
-    return {firstErrorStage: 'query_treated_as_statement', firstErrorTurn: lastIdx}
+    return {
+      firstErrorStage: 'query_treated_as_statement',
+      firstObservedSymptom: 'query_treated_as_statement',
+      firstErrorTurn: lastIdx
+    }
   }
   if (
     conv.goldKind === 'answer' &&
     lastOutcomes.some(o => o?.status === 'miss') &&
     !lastOutcomes.some(o => o?.status === 'found')
   ) {
-    return {firstErrorStage: 'query_lookup_or_deduction_miss', firstErrorTurn: lastIdx}
+    return {
+      firstErrorStage: 'query_lookup_or_deduction_miss',
+      firstObservedSymptom: 'query_lookup_or_deduction_miss',
+      firstErrorTurn: lastIdx
+    }
   }
-  return {firstErrorStage: 'query_wrong_value_or_verdict', firstErrorTurn: lastIdx}
+  return {
+    firstErrorStage: 'query_wrong_value_or_verdict',
+    firstObservedSymptom: 'query_wrong_value_or_verdict',
+    firstErrorTurn: lastIdx
+  }
 }
 
 async function loadEnv() {
@@ -120,6 +183,22 @@ async function rolloutCases(cases, model, env, enableDeduction) {
   const preds = []
   let emptyTurns = 0
   let totalTurns = 0
+  const turnStopReasons = {
+    explicit_stop_before_call: 0,
+    all_calls_rejected: 0,
+    missing_arg_ref: 0,
+    step_limit_reached: 0
+  }
+  const firstObservedSymptomCounts = {
+    explicit_stop_before_call: 0,
+    all_calls_rejected: 0,
+    missing_arg_ref: 0,
+    step_limit_reached: 0
+  }
+  const finalTurnLatencies = []
+  const convTotalLatencies = []
+  const warmTurnLatencies = []
+
   for (const c of cases) {
     const session = createCognitiveSession({
       policy: model,
@@ -134,27 +213,51 @@ async function rolloutCases(cases, model, env, enableDeduction) {
     for (const msg of c.turns ?? []) {
       totalTurns++
       lastRes = await session.send(msg)
-      exchanges.push(lastRes.exchange)
-      if (lastRes.exchange?.policyEmptyStop) emptyTurns++
-      convMs += lastRes.exchange?.timings?.totalMs ?? 0
+      const ex = lastRes.exchange
+      exchanges.push(ex)
+      const tMs = ex?.timings?.totalMs ?? 0
+      convMs += tMs
+      if (totalTurns > 25) warmTurnLatencies.push(tMs)
+      if (ex?.policyEmptyStop) emptyTurns++
+      const sym = classifyExchangeStopSymptom(ex)
+      if (sym && Object.hasOwn(turnStopReasons, sym)) {
+        turnStopReasons[sym]++
+      }
     }
+    const finalTurnMs = Number((lastRes?.exchange?.timings?.totalMs ?? convMs).toFixed(2))
+    const convTotalMs = Number(convMs.toFixed(2))
+    finalTurnLatencies.push(finalTurnMs)
+    convTotalLatencies.push(convTotalMs)
+
     const diag = diagnoseVsallmDevChain(c, exchanges)
+    if (Object.hasOwn(firstObservedSymptomCounts, diag.firstObservedSymptom)) {
+      firstObservedSymptomCounts[diag.firstObservedSymptom]++
+    }
     preds.push({
       id: c.id,
       reply: String(lastRes?.replyText ?? ''),
-      ms: Number((lastRes?.exchange?.timings?.totalMs ?? convMs).toFixed(2)),
-      convTotalMs: Number(convMs.toFixed(2)),
+      ms: finalTurnMs,
+      finalTurnMs,
+      convTotalMs,
       policyEmptyStop: Boolean(lastRes?.exchange?.policyEmptyStop),
       firstErrorStage: diag.firstErrorStage,
+      firstObservedSymptom: diag.firstObservedSymptom,
       firstErrorTurn: diag.firstErrorTurn
     })
   }
   return {
     preds,
+    timingSummary: {
+      finalTurnMedianMs: medianOf(finalTurnLatencies),
+      convTotalMedianMs: medianOf(convTotalLatencies),
+      warmTurnMedianMs: medianOf(warmTurnLatencies)
+    },
     turnStats: {
       totalTurns,
       emptyTurns,
-      emptyTurnPct: Number(((100 * emptyTurns) / Math.max(1, totalTurns)).toFixed(1))
+      emptyTurnPct: Number(((100 * emptyTurns) / Math.max(1, totalTurns)).toFixed(1)),
+      stopReasons: turnStopReasons,
+      firstObservedSymptomCounts
     }
   }
 }
@@ -174,7 +277,7 @@ async function main() {
   )
   const scorerPath = join(dirname(casesPath), 'score-vsallm-dev.mjs')
 
-  assert(candSpec, 'Requires --candidates label1=path1,label2=path2')
+  assert(candSpec, 'Requires --candidates label1=path1,label2=path2 (or path)')
   assert(existsSync(casesPath), `Missing vsallm-dev conversations at ${casesPath}`)
   assert(existsSync(scorerPath), `Missing official scorer at ${scorerPath}`)
   mkdirSync(outDir, {recursive: true})
@@ -184,7 +287,9 @@ async function main() {
   const results = []
 
   for (const pair of candSpec.split(',').filter(Boolean)) {
-    const [label, relP] = pair.split('=')
+    const eqIdx = pair.indexOf('=')
+    const relP = eqIdx >= 0 ? pair.slice(eqIdx + 1) : pair
+    const label = eqIdx >= 0 ? pair.slice(0, eqIdx) : basename(relP, '.zip')
     const fullP = resolve(relP)
     if (!existsSync(fullP)) continue
     const buf = readFileSync(fullP)
@@ -206,6 +311,18 @@ async function main() {
       {encoding: 'utf8'}
     )
     const scored = JSON.parse(readFileSync(repPath, 'utf8'))
+    const onOverall = {
+      ...scored.deductionOn.overall,
+      finalTurnMedianMs: devOn.timingSummary.finalTurnMedianMs,
+      convTotalMedianMs: devOn.timingSummary.convTotalMedianMs,
+      warmTurnMedianMs: devOn.timingSummary.warmTurnMedianMs
+    }
+    const offOverall = {
+      ...scored.deductionOff.overall,
+      finalTurnMedianMs: devOff.timingSummary.finalTurnMedianMs,
+      convTotalMedianMs: devOff.timingSummary.convTotalMedianMs,
+      warmTurnMedianMs: devOff.timingSummary.warmTurnMedianMs
+    }
     results.push({
       label,
       archivePath: fullP,
@@ -213,8 +330,11 @@ async function main() {
       bytes: buf.length,
       argConditioning: model.manifest?.argConditioning ?? 'none',
       parameters: model.parameterCount,
-      deductionOnOverall: scored.deductionOn.overall,
-      deductionOffOverall: scored.deductionOff.overall,
+      deductionOnOverall: onOverall,
+      deductionOffOverall: offOverall,
+      finalTurnMedianMs: {deductionOn: devOn.timingSummary.finalTurnMedianMs, deductionOff: devOff.timingSummary.finalTurnMedianMs},
+      convTotalMedianMs: {deductionOn: devOn.timingSummary.convTotalMedianMs, deductionOff: devOff.timingSummary.convTotalMedianMs},
+      warmTurnMedianMs: {deductionOn: devOn.timingSummary.warmTurnMedianMs, deductionOff: devOff.timingSummary.warmTurnMedianMs},
       deltaRightPct: scored.deltaOnMinusOff?.overallDeltaRightPct ?? 0,
       turnEmptyStopStats: {deductionOn: devOn.turnStats, deductionOff: devOff.turnStats},
       byKindOn: scored.deductionOn.byKind,
@@ -223,16 +343,17 @@ async function main() {
       firstErrorInChainOff: scored.deductionOff.firstErrorInChain ?? null
     })
     console.error(
-      `[select-vsallm-dev] ${label}: ON=${scored.deductionOn.overall.rightPct}% (${scored.deductionOn.overall.right}/${scored.deductionOn.overall.total}, wrong=${scored.deductionOn.overall.wrongPct}%), OFF=${scored.deductionOff.overall.rightPct}%, emptyTurns=${devOn.turnStats.emptyTurnPct}%`
+      `[select-vsallm-dev] ${label}: ON=${onOverall.rightPct}% (${onOverall.right}/${onOverall.total}, wrong=${onOverall.wrongPct}%), OFF=${offOverall.rightPct}%, finalTurnMedianMs=${onOverall.finalTurnMedianMs}, convTotalMedianMs=${onOverall.convTotalMedianMs}, emptyTurns=${devOn.turnStats.emptyTurnPct}%`
     )
   }
 
   assert(results.length > 0, 'No candidate archives found to evaluate')
+  // Stage 1 hygiene: break ties on `Deduction ON` `right` by FEWER `wrong` ON before `Deduction OFF`!
   results.sort(
     (a, b) =>
       b.deductionOnOverall.right - a.deductionOnOverall.right ||
-      b.deductionOffOverall.right - a.deductionOffOverall.right ||
       a.deductionOnOverall.wrong - b.deductionOnOverall.wrong ||
+      b.deductionOffOverall.right - a.deductionOffOverall.right ||
       a.turnEmptyStopStats.deductionOn.emptyTurns - b.turnEmptyStopStats.deductionOn.emptyTurns
   )
   const winner = results[0]

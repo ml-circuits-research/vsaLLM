@@ -32,7 +32,12 @@ import {mapLegacyBatchCall} from './batch-contract.mjs'
 import {openSyntaxReader, readVisitorMessage} from '../src/cognitive/reading.mjs'
 import {createEmptySessionState, createEmptyHistory} from '../src/cognitive/state.mjs'
 import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
-import {encodePartForDecision, applyPartUpdatesToSessionState, appendStepResultWires} from '../src/cognitive/loop.mjs'
+import {
+  encodePartForDecision,
+  applyPartUpdatesToSessionState,
+  commitPartReadingEntitiesAndStory,
+  appendStepResultWires
+} from '../src/cognitive/loop.mjs'
 import {executeSelectedTool} from '../src/tools/executor.mjs'
 import {vsaTarget, allowedPointer} from '../src/vsa/contract.mjs'
 import {get} from '../src/vsa/wires.mjs'
@@ -746,7 +751,7 @@ export async function replayConversation(
         target: stopTarget
       })
 
-      currentState = {...currentState, reasonState}
+      currentState = commitPartReadingEntitiesAndStory({...currentState, reasonState}, partReading, {turnIndex})
       turnAllCalls.push(...executedCalls)
       turnAllOutcomes.push(...executedOutcomes)
 

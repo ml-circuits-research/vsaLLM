@@ -40,8 +40,10 @@ import {
   extractEmbeddedKinshipRelations,
   extractConjunctiveRulesFromReading,
   extractFramingAndRelationalTarget,
-  extractChoiceListFrame
+  extractChoiceListFrame,
+  projectPartReading
 } from './reading.mjs'
+import {activeDeclaredEntities} from './state.mjs'
 import {
   deduceStoryArithmetic,
   deduceNarrativeEventOrder,
@@ -227,7 +229,12 @@ export async function retrieveFromSession(sessionState, history, partReading, kb
       summary: [subjLabel, ...(entry.aliases ?? []), entry.field, entry.value, entry.unit || ''].filter(Boolean).join(' '),
       polarity: 'pos',
       quantifier: 'all',
-      turn: entry.turn ?? 0,
+      turn: entry.turnIndex ?? entry.turn ?? 0,
+      turnIndex: entry.turnIndex ?? entry.turn ?? 0,
+      factSeq: entry.factSeq ?? 0,
+      toldFactId: entry.toldFactId || entry.id,
+      factKind: entry.kind || 'personal',
+      isVisitorSelf: Boolean(entry.isVisitorSelf ?? (!entry.role && (entry.subject || 'user') === 'user')),
       origin: 'told',
       source: entry.fromPremiseId ? 'session.premise' : 'session.facts'
     }
@@ -330,7 +337,12 @@ export async function retrieveFromSession(sessionState, history, partReading, kb
       quantifier: p.weightLabel || 'all',
       scopeMode: p.scope?.mode || 'world',
       scopeAgent: p.scope?.agent || null,
-      turn: p.turn ?? 0,
+      turn: p.turnIndex ?? p.turn ?? 0,
+      turnIndex: p.turnIndex ?? p.turn ?? 0,
+      factSeq: p.factSeq ?? 0,
+      toldFactId: p.toldFactId || p.id,
+      factKind: 'story',
+      isVisitorSelf: false,
       origin: 'told',
       source: 'session.premise'
     })
@@ -411,6 +423,8 @@ export async function retrieveFromSession(sessionState, history, partReading, kb
     referents,
     offers,
     doubts,
+    declaredNodes: activeDeclaredEntities(sessionState, projectPartReading(partReading).declaredEntities),
+    queryCandidate: projectPartReading(partReading).graphQuery || null,
     reasonState: rs,
     rawSessionState: sessionState ?? null,
     openQuestion: sessionState?.openQuestion ?? null,
@@ -1313,7 +1327,9 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
 
   // 1d. Multi-Turn Story Arithmetic Deduction (unit-rate scaling, fractions, percentages, capacity ledgers & state equations)
   if (conclusions.length === 0) {
-    const storyCalc = isQuestion ? await deduceStoryArithmetic({history, partReading, quantities, kb}) : null
+    const storyCalc = isQuestion
+      ? await deduceStoryArithmetic({sessionState: retrieved.rawSessionState, history, partReading, quantities, kb})
+      : null
     if (storyCalc) {
       addConc({
         id: `wm.c${conclusions.length + 1}`,
@@ -1517,7 +1533,7 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
       extractConjunctiveRulesFromReading(partReading, {isGenericHeadFn: kb?.peekIsGenericTopNoun}).length > 0
 
     for (const cl of partClausesAll) {
-      if (cl.form === 'interrogative' || cl.form === 'imperative' || cl.isFragment || !cl.subjectNP) continue
+      if (cl.form === 'interrogative' || cl.form === 'imperative' || cl.isQuestion || cl.isEntityDeclaration || cl.isFragment || !cl.subjectNP) continue
       const sFullOrRaw = cl.subjectNP.fullText || cl.subjectNP.rawText
       // Do not project an embedded target claim inside a truth-evaluation question ("...is it true, false, or unknown that: Gary is red.") as a premise!
       if (
@@ -1924,7 +1940,7 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
 
     // 3.0b Narrative Event Sequence Temporal Ordering (`time_and_comparisons`)
     if (conclusions.length === 0) {
-      const narrOrder = deduceNarrativeEventOrder({history, partReading})
+      const narrOrder = deduceNarrativeEventOrder({sessionState: retrieved.rawSessionState, history, partReading})
       if (narrOrder) {
         addConc({
           id: `wm.c${conclusions.length + 1}`,
@@ -1939,11 +1955,11 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
       const partClauses = extractReadingClauses(partReading)
       let src = partRelationalPair?.endpointA ?? ''
       let dst = partRelationalPair?.endpointB ?? ''
-      if (partGraphQuery?.mode === 'degree' && partGraphQuery.nodeTarget) {
+      if (partGraphQuery?.objective === 'neighbor_degree' && partGraphQuery.nodeTarget) {
         src = partGraphQuery.nodeTarget
         dst = ''
       }
-      if (!src || (!dst && partGraphQuery?.mode !== 'degree')) {
+      if (!src || (!dst && partGraphQuery?.objective !== 'neighbor_degree')) {
         for (const cl of partClauses) {
           const fromPP = cl.complements.find(c => c.marker === 'from')
           const toPP = cl.complements.find(c => c.marker === 'to' || c.marker === 'with')
@@ -1965,11 +1981,18 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
           }
         }
       }
-      if (src && (dst || partGraphQuery?.mode === 'degree')) {
+      if (src && (dst || partGraphQuery?.objective === 'neighbor_degree')) {
         const solvedConn = solveReasonQuery(
           rs,
-          {op: 'rop.check', rel: 'rel.connected_to', subject: src, object: dst, prop: partGraphQuery?.mode || ''},
-          {cs: kb?.commonsense, knowledgeFacts: solverFacts, sessionState: rawSessionState, readingWords: words}
+          {op: 'rop.check', rel: 'rel.connected_to', subject: src, object: dst, prop: partGraphQuery?.objective || ''},
+          {
+            cs: kb?.commonsense,
+            knowledgeFacts: solverFacts,
+            sessionState: rawSessionState,
+            graphObjective: partGraphQuery?.objective || 'reachable_path',
+            explicitStepsUnit: Boolean(partGraphQuery?.explicitStepsUnit),
+            declaredNodes: retrieved.declaredNodes ?? activeDeclaredEntities(rawSessionState, projectPartReading(partReading).declaredEntities)
+          }
         )
         if (solvedConn.verdict === 'unknown' && !solvedConn.partial) {
           addConc({
@@ -2023,7 +2046,7 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
           const solvedWhComp = solveReasonQuery(
             rs,
             {op: 'rop.check', rel: 'rel.more_than', subject: '', object: '', prop: askedComp},
-            {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState, readingWords: words}
+            {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState}
           )
           emitFromSolved(solvedWhComp, {kind: 'qualitative-comparative', fallbackRel: 'more_than'})
         } else if (!hasWhWord && thanIdx > 0) {
@@ -2133,7 +2156,7 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
 
     // 3b-spat. 2D 8-Direction + Clock-Face Spatial Algebra & Quantified Spatial Deduction
     if (conclusions.length === 0) {
-      const multiTurnSpat = deduceMultiTurnSpatial({history, partReading, rs})
+      const multiTurnSpat = deduceMultiTurnSpatial({sessionState: retrieved.rawSessionState, history, partReading, rs})
       if (multiTurnSpat) {
         addConc({
           id: `wm.c${conclusions.length + 1}`,
@@ -2249,10 +2272,11 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
       const asksBelief = lowWords.some(w => ['think', 'thinks', 'believe', 'believes', 'look'].includes(w)) || rs.scope?.mode === 'believe'
       if (asksBelief && lowWords.includes('where')) {
         // Prefer the syntactic subject of the belief verb ("Where does Anne think the apple is?" -> "Anne")!
-        const beliefClause = partClausesAll.find(
-          c => ['think', 'believe', 'look'].includes(c.verbLemma) && c.subjectNP && !WH_WORDS.has(normKey(c.subjectNP.rawText))
+        const beliefClauses = partClausesAll.filter(
+          c => ['think', 'believe', 'look', 'search'].includes(c.verbLemma) && c.subjectNP && !WH_WORDS.has(normKey(c.subjectNP.rawText))
         )
-        const syntacticBeliefAgent = beliefClause?.subjectNP?.rawText ? stripLeadingArticles(beliefClause.subjectNP.rawText) : ''
+        const syntacticBeliefAgent = beliefClauses[0]?.subjectNP?.rawText ? stripLeadingArticles(beliefClauses[0].subjectNP.rawText) : ''
+        const syntacticInnerAgent = beliefClauses[1]?.subjectNP?.rawText ? stripLeadingArticles(beliefClauses[1].subjectNP.rawText) : null
         const candidateAgents = [
           ...new Set(
             allChronPremises.flatMap(p => [
@@ -2274,17 +2298,22 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
           movedCandidates.at(-1)
         if (agent && namedObjPrem) {
           const objName = namedObjPrem.rawSubject || namedObjPrem.subject
-          const belRs = {...rs, scope: {mode: 'believe', agent, anchor: null}}
+          const belRs = {...rs, scope: {mode: 'believe', agent, anchor: syntacticInnerAgent}}
           const solvedBel = solveReasonQuery(
             belRs,
             {op: 'rop.belief', rel: 'rel.at_loc', subject: objName},
-            {cs: kb?.commonsense, sessionState: rawSessionState, readingWords: words}
+            {cs: kb?.commonsense, sessionState: rawSessionState}
           )
           emitFromSolved(solvedBel, {kind: 'belief', fallbackRel: 'at_loc', sHint: agent, oHint: objName})
         }
       } else if (lowWords[0] === 'where') {
         const beforeIdx = lowWords.indexOf('before')
         const beforeLoc = beforeIdx > 0 ? stripLeadingArticles(words.slice(beforeIdx + 1).filter(w => w !== '?').join(' ')) : ''
+        const asksInitLoc =
+          lowWords.includes('beginning') ||
+          lowWords.includes('initially') ||
+          lowWords.includes('originally') ||
+          lowWords.includes('first')
         for (const cl of partClausesAll.filter(c => c.form === 'interrogative' || lowWords[0] === 'where')) {
           const targetNominal =
             (cl.subjectNP && !WH_WORDS.has(normKey(cl.subjectNP.rawText)) ? cl.subjectNP.rawText : '') ||
@@ -2298,9 +2327,9 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
                 op: 'rop.temporal',
                 rel: 'rel.at_loc',
                 subject: cleanT,
-                ...(beforeLoc ? {object: beforeLoc, prop: 'before'} : {})
+                ...(beforeLoc ? {object: beforeLoc, prop: 'before'} : asksInitLoc ? {prop: 'beginning'} : {})
               },
-              {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState, readingWords: words}
+              {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState}
             )
             if (emitFromSolved(solvedLoc, {kind: 'location', fallbackRel: 'at_loc', sHint: cleanT})) break
           }
@@ -2330,7 +2359,13 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
           const solved = solveReasonQuery(
             rs,
             {op: relTry === 'rel.at_loc' ? 'rop.temporal' : 'rop.check', rel: relTry, subject: sText, object: oText},
-            {cs: kb?.commonsense, knowledgeFacts: solverFacts, sessionState: rawSessionState, queryNegated: qNeg, readingWords: words}
+            {
+              cs: kb?.commonsense,
+              knowledgeFacts: solverFacts,
+              sessionState: rawSessionState,
+              strictRuleWorld: Boolean(partEmbeddedClaim.isTruthFrame),
+              queryNegated: qNeg
+            }
           )
           if (
             emitFromSolved(solved, {
@@ -2826,13 +2861,17 @@ export function buildSelectableWorkingMemoryWires(wm, {partReading = [], partInp
     }
   }
 
-  // Group max-turn by `(ownerKey, semCat, isCandidate)` for turn-index-invariant `rank` (`latest` vs `prior` vs `alt`)
-  const slotMaxTurn = new Map()
+  // Group max `(turnIndex, factSeq)` by `(ownerKey, semCat, isCandidate)` for recency `rank` (`latest` vs `prior` vs `alt`)
+  const slotMaxRecency = new Map()
   const slotSeenCount = new Map()
   for (const m of preMatchedFacts) {
     const gk = `${normKey(m.owner)}|${m.semCat}|${Boolean(m.f.candidate)}`
-    const t = Number(m.f.turn ?? 0)
-    if (!slotMaxTurn.has(gk) || t > slotMaxTurn.get(gk)) slotMaxTurn.set(gk, t)
+    const t = Number(m.f.turnIndex ?? m.f.turn ?? 0)
+    const seq = Number(m.f.factSeq ?? 0)
+    const prev = slotMaxRecency.get(gk)
+    if (!prev || t > prev.turn || (t === prev.turn && seq > prev.seq)) {
+      slotMaxRecency.set(gk, {turn: t, seq})
+    }
   }
 
   const partLowWords = (litIndex.words ?? []).map(normKey)
@@ -2858,15 +2897,18 @@ export function buildSelectableWorkingMemoryWires(wm, {partReading = [], partInp
     }
 
     const gk = `${normKey(owner)}|${semCat}|${Boolean(f.candidate)}`
-    const maxT = slotMaxTurn.get(gk) ?? 0
+    const maxRec = slotMaxRecency.get(gk) ?? {turn: 0, seq: 0}
     const curCount = (slotSeenCount.get(gk) ?? 0) + 1
     slotSeenCount.set(gk, curCount)
+    const fTurn = Number(f.turnIndex ?? f.turn ?? 0)
+    const fSeq = Number(f.factSeq ?? 0)
     const rank =
-      Number(f.turn ?? 0) < maxT
+      f.preHashRank ??
+      (fTurn < maxRec.turn || (fTurn === maxRec.turn && fSeq < maxRec.seq)
         ? 'prior'
         : f.origin !== 'told' && curCount > 1
           ? 'alt'
-          : 'latest'
+          : 'latest')
 
     const ownerLow = normKey(owner)
     const ownerKind = f.isBookingSlot || ownerLow === 'booking'
@@ -2999,11 +3041,63 @@ export async function buildWorkingMemory({
     }
   }
 
-  // Keep all prepared/told facts plus up to 6 external KB/commonsense facts so every `wm.f*` in `wm.facts` has a selectable wire!
+  // Prioritize active `owner === 'user'` (`personal`) facts on visitor-self queries ("my ..."),
+  // and compute `preHashRank` (`latest` vs `prior` vs `alt`) from `(turnIndex, factSeq)` BEFORE hash sorting!
   const allRawFacts = wm.facts ?? []
-  const priorityFacts = allRawFacts.filter(f => f.candidate || f.origin === 'told')
-  const externalFacts = allRawFacts.filter(f => !f.candidate && f.origin !== 'told').slice(0, Math.max(2, 8 - priorityFacts.length))
-  const cappedFacts = [...priorityFacts, ...externalFacts].slice(0, Math.max(8, priorityFacts.length))
+  const partWordsLow = readingWords(partReading).map(normKey).filter(Boolean)
+  const isSelfQuery = isQuestionReading(partReading) && partWordsLow.some(w => FIRST_PERSON.has(w))
+  const priorityFacts = allRawFacts
+    .filter(f => f.candidate || f.origin === 'told')
+    .sort((a, b) => {
+      if (isSelfQuery) {
+        const aSelf = a.isVisitorSelf && a.factKind !== 'story' ? 0 : 1
+        const bSelf = b.isVisitorSelf && b.factKind !== 'story' ? 0 : 1
+        if (aSelf !== bSelf) return aSelf - bSelf
+      }
+      return 0
+    })
+  const externalFacts = allRawFacts
+    .filter(f => !f.candidate && f.origin !== 'told')
+    .slice(0, Math.max(2, 8 - priorityFacts.length))
+  const rawCappedFacts = [...priorityFacts, ...externalFacts].slice(0, Math.max(8, priorityFacts.length))
+
+  // Compute `preHashRank` & `recencyOrder` from `(turnIndex, factSeq)` BEFORE `deterministicSortAndAssignIds`!
+  const preHashMaxByGroup = new Map()
+  const preHashExtSeen = new Map()
+  for (const [idx, f] of rawCappedFacts.entries()) {
+    const owner = f.owner ?? f.subject ?? ''
+    const semCat = classifyFactSemCat(f, kb)
+    const gk = `${normKey(owner)}|${semCat}|${Boolean(f.candidate)}`
+    const t = Number(f.turnIndex ?? f.turn ?? 0)
+    const seq = Number(f.factSeq ?? idx)
+    const prev = preHashMaxByGroup.get(gk)
+    if (!prev || t > prev.turn || (t === prev.turn && seq > prev.seq)) {
+      preHashMaxByGroup.set(gk, {turn: t, seq})
+    }
+  }
+  const cappedFacts = rawCappedFacts.map((f, idx) => {
+    const owner = f.owner ?? f.subject ?? ''
+    const semCat = classifyFactSemCat(f, kb)
+    const gk = `${normKey(owner)}|${semCat}|${Boolean(f.candidate)}`
+    const maxRec = preHashMaxByGroup.get(gk) ?? {turn: 0, seq: 0}
+    const t = Number(f.turnIndex ?? f.turn ?? 0)
+    const seq = Number(f.factSeq ?? idx)
+    const extCnt = (preHashExtSeen.get(gk) ?? 0) + 1
+    preHashExtSeen.set(gk, extCnt)
+    const preHashRank =
+      t < maxRec.turn || (t === maxRec.turn && seq < maxRec.seq)
+        ? 'prior'
+        : f.origin !== 'told' && extCnt > 1
+          ? 'alt'
+          : 'latest'
+    return {
+      ...f,
+      stableSourceId: f.toldFactId || f.id,
+      recencyOrder: t * 100000 + seq,
+      preHashRank,
+      rank: preHashRank
+    }
+  })
 
   // Deterministic, turn-order-invariant content-hash permutation of selectable `@wm.*` candidates
   // so position #1 is NOT privileged and reordered turns produce identical candidate lists!

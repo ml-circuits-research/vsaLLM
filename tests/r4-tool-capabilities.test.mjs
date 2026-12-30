@@ -126,34 +126,55 @@ test('R4 Capability 2: Graph weighted Dijkstra shortest-path, direct-edge vs rea
   const qShort = solveReasonQuery(
     rs,
     {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 1', object: 'Node 2', prop: 'shortest_path'},
-    {readingWords: ['what', 'is', 'the', 'shortest', 'path', 'weight', 'from', 'node', '1', 'to', 'node', '2']}
+    {graphObjective: 'min_weight'}
   )
   assert.equal(qShort.verdict, 'yes')
   assert.equal(qShort.openQuery, true)
   assert.equal(qShort.values[0], '6')
 
-  // Node degree of Node 3 is 2; isolated Node 7 in an indexed-node graph has degree 0 and no path
-  const qDeg3 = solveReasonQuery(rs, {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 3', object: '', prop: 'degree'})
+  // Node degree of Node 3 is 2; undeclared Node 99 is 'unknown' (no prefix-matching isolated node invention!),
+  // while explicitly declared isolated Node 7 in `declaredNodes` has degree 0 and no path
+  const qDeg3 = solveReasonQuery(
+    rs,
+    {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 3', object: '', prop: 'degree'},
+    {graphObjective: 'neighbor_degree'}
+  )
   assert.equal(qDeg3.values[0], '2')
 
-  const qDegIso = solveReasonQuery(rs, {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 7', object: '', prop: 'degree'})
+  const qDegUndeclared = solveReasonQuery(
+    rs,
+    {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 99', object: '', prop: 'degree'},
+    {graphObjective: 'neighbor_degree'}
+  )
+  assert.equal(qDegUndeclared.verdict, 'unknown')
+
+  const declaredWithIso = ['Node 1', 'Node 2', 'Node 3', 'Node 7']
+  const qDegIso = solveReasonQuery(
+    rs,
+    {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 7', object: '', prop: 'degree'},
+    {graphObjective: 'neighbor_degree', declaredNodes: declaredWithIso}
+  )
   assert.equal(qDegIso.values[0], '0')
 
   const qIsoPath = solveReasonQuery(
     rs,
     {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 7', object: 'Node 1'},
-    {readingWords: ['is', 'there', 'a', 'path', 'between', 'node', '7', 'and', 'node', '1']}
+    {graphObjective: 'reachable_path', declaredNodes: declaredWithIso}
   )
   assert.equal(qIsoPath.verdict, 'no')
 
   // Direct-edge check between Node 3 and an unlinked Node 4 vs transitive reachability
   rs = applyReasonAssert(rs, {rel: 'rel.connected_to', polarity: 'mod.pos', weight: 'wt.all', subject: 'Node 2', object: 'Node 4', prop: '1'}).reason
-  const qDirect = solveReasonQuery(rs, {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 3', object: 'Node 4', prop: 'direct_edge'})
+  const qDirect = solveReasonQuery(
+    rs,
+    {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 3', object: 'Node 4', prop: 'direct_edge'},
+    {graphObjective: 'direct_edge'}
+  )
   assert.equal(qDirect.verdict, 'no')
   const qReach = solveReasonQuery(
     rs,
     {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 3', object: 'Node 4'},
-    {readingWords: ['is', 'there', 'a', 'path', 'from', 'node', '3', 'to', 'node', '4']}
+    {graphObjective: 'reachable_path'}
   )
   assert.equal(qReach.verdict, 'yes')
 

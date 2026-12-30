@@ -34,7 +34,13 @@ import {
   ANAPHOR_WORDS,
   CLOSED_CLASS_WORDS
 } from '../kb/grammar.mjs'
-import {extractReadingClauses, parseSubjectOwnerAndAliases} from '../cognitive/reading.mjs'
+import {
+  extractReadingClauses,
+  parseSubjectOwnerAndAliases,
+  projectPartReading,
+  isInterrogativePartReading
+} from '../cognitive/reading.mjs'
+import {readUnifiedToldFacts} from '../cognitive/state.mjs'
 
 const strip = (v, prefix) => {
   const s = String(v ?? '')
@@ -242,8 +248,18 @@ export function entityMatchesRole(entry, queryRole) {
 // ("my cousin Ilario") has ONE canonical active slot per semantic category!
 export function activeSessionFacts(sessionState) {
   const list = []
-  for (const entry of sessionState?.facts ?? []) {
-    if (!entry || entry.retracted) continue
+  const unified = readUnifiedToldFacts(sessionState)
+  for (const tf of unified) {
+    if (!tf || tf.active === false || !tf.factRecord) continue
+    const entry = {
+      ...tf.factRecord,
+      toldFactId: tf.id,
+      kind: tf.kind,
+      isVisitorSelf: Boolean(tf.isVisitorSelf),
+      turnIndex: tf.turnIndex,
+      factSeq: tf.factSeq,
+      originTool: tf.originTool
+    }
     const eGroup = semanticSlotGroup(entry.field, entry.semanticCategory)
     const existingIdx = list.findIndex(prev => {
       if (lower(prev.subject) !== lower(entry.subject)) return false
@@ -290,10 +306,12 @@ export function activeSessionFacts(sessionState) {
 export function unifiedActiveFacts(sessionState, kb = null) {
   const baseMap = activeSessionFacts(sessionState)
   const items = [...baseMap.values()]
-  const premises = sessionState?.reasonState?.premises ?? []
+  const unified = readUnifiedToldFacts(sessionState)
 
-  for (const p of premises) {
-    if (!p || p.retracted) continue
+  for (const tf of unified) {
+    if (!tf || tf.active === false || !tf.premiseRecord) continue
+    const p = tf.premiseRecord
+    if (p.retracted || p.superseded) continue
     if ((p.scope?.mode ?? 'world') !== 'world') continue
     if (p.polarity <= 0) continue
     if ((p.weightLabel ?? 'all') !== 'all' || p.isDefault) continue
@@ -301,8 +319,7 @@ export function unifiedActiveFacts(sessionState, kb = null) {
     const rawSubj = String(p.rawSubject || p.subject || '').trim()
     const rawObj = String(p.rawObject || p.object || '').trim()
     if (!rawSubj || !rawObj) continue
-    // Skip generic universal taxonomic rules ("All terriers are dogs", plural bare class subjects)
-    if (/^(?:all|every|each|any|no|some|most)\s+/i.test(rawSubj)) continue
+    if (tf.kind === 'rule' || /^(?:all|every|each|any|no|some|most)\s+/i.test(rawSubj)) continue
     if (p.rel === 'is_a' && /^[a-z]+s$/i.test(rawSubj) && !/^(?:my|our|the|this|that)\b/i.test(rawSubj)) continue
 
     let field = null
@@ -331,10 +348,35 @@ export function unifiedActiveFacts(sessionState, kb = null) {
         semanticCategory = 'age'
       }
     }
+
+    const hadFirstPossSubj = /^(?:my|our)\s+/i.test(rawSubj)
+    const strippedFirstPoss = rawSubj.replace(/^(?:my|our)\s+/i, '').trim()
+    const strippedLow = strippedFirstPoss.toLowerCase()
+    let isSelfAttrPremise = false
+    if (!field && hadFirstPossSubj && (p.rel === 'is_a' || p.rel === 'has_prop' || p.rel === 'same_as')) {
+      if (/^(?:favourite|favorite)\b/.test(strippedLow)) {
+        const favTail = strippedLow.replace(/^(?:favourite|favorite)\s*/i, '').trim()
+        isSelfAttrPremise = true
+        semanticCategory = 'preference'
+        if (favTail === 'drink' || favTail === 'beverage') field = 'favorite_drink'
+        else if (favTail === 'color' || favTail === 'colour') field = 'favorite_color'
+        else if (favTail === 'food' || favTail === 'dish' || favTail === 'meal') field = 'favorite_food'
+        else if (favTail === 'music' || favTail === 'song' || favTail === 'band') field = 'favorite_music'
+        else field = 'preference'
+      } else if (Object.hasOwn(PERSONAL_ATTRIBUTE_NOUNS, strippedLow)) {
+        isSelfAttrPremise = true
+        field = PERSONAL_ATTRIBUTE_NOUNS[strippedLow]
+        semanticCategory = FIELD_TO_CATEGORY[field] || field
+      }
+    }
     if (!field) continue
 
     const cleanedOwner = rawSubj.replace(/^(?:my|our|the|a|an)\s+/i, '').trim()
-    const isSelf = FIRST_PERSON.has(cleanedOwner.toLowerCase()) || cleanedOwner.toLowerCase() === 'visitor'
+    const isSelf =
+      isSelfAttrPremise ||
+      FIRST_PERSON.has(cleanedOwner.toLowerCase()) ||
+      cleanedOwner.toLowerCase() === 'visitor' ||
+      cleanedOwner.toLowerCase() === 'user'
     const role = isSelf ? '' : cleanedOwner
     const alreadyCovered = items.some(
       ex =>
@@ -345,18 +387,24 @@ export function unifiedActiveFacts(sessionState, kb = null) {
 
     items.push({
       id: `uf.${p.id}`,
+      toldFactId: tf.id,
       fromPremiseId: p.id,
+      kind: isSelf ? 'personal' : tf.kind,
+      isVisitorSelf: isSelf,
+      originTool: tf.originTool || 'tool.reason-assert',
       subject: 'user',
       field,
       semanticCategory,
       role,
       aliases: [],
       value: sem?.normalizedValue || rawObj.replace(/^(?:a|an|the)\s+/i, '').trim(),
-      turn: p.turn ?? 0,
+      turn: tf.turnIndex ?? p.turn ?? 0,
+      turnIndex: tf.turnIndex ?? p.turn ?? 0,
+      factSeq: tf.factSeq ?? 0,
       origin: 'told'
     })
   }
-  return items
+  return items.sort((a, b) => (Number(a.turnIndex ?? a.turn ?? 0) - Number(b.turnIndex ?? b.turn ?? 0)) || (Number(a.factSeq ?? 0) - Number(b.factSeq ?? 0)))
 }
 
 // Project active `sessionState.facts` into symbolic `reasonState`-compatible premises (including alias `same_as` links)
@@ -367,6 +415,7 @@ export function projectFactsAsPremises(sessionState) {
   let seq = 1
 
   for (const f of facts) {
+    const isVisitorSelf = (f.subject || 'user') === 'user' && !f.role
     const subjRaw = f.role || (f.subject === 'assistant' ? 'assistant' : 'visitor')
     const subjNorm = cleanRoleKey(subjRaw) || lower(subjRaw)
     const valRaw = String(f.value ?? '').trim()
@@ -393,6 +442,7 @@ export function projectFactsAsPremises(sessionState) {
         rawSubject: subjRaw,
         object: valNorm,
         rawObject: valRaw,
+        isUserPersonal: isVisitorSelf,
         scope: {mode: 'world', agent: null, anchor: null},
         isDefault: false,
         origin: 'session',
@@ -415,6 +465,38 @@ export function projectFactsAsPremises(sessionState) {
           rawSubject: al,
           object: valNorm,
           rawObject: valRaw,
+          isUserPersonal: false,
+          scope: {mode: 'world', agent: null, anchor: null},
+          isDefault: false,
+          origin: 'session',
+          source: 'session.facts',
+          turn: f.turn ?? 0,
+          order: (f.turn ?? 0) * 100 + seq
+        })
+      }
+    }
+
+    // Project visitor-self personal attributes (`favorite_drink` -> `favorite drink` / `favourite drink`, `hobby`, `pet`, `vehicle`, `name`)
+    // so `reason-query` prioritizes active `owner === 'user'` (`personal`) facts over interleaved remarks regardless of which tool stored them!
+    if (isVisitorSelf && f.field) {
+      const attrLabels = new Set([f.field.replace(/_/g, ' ')])
+      if (f.field.startsWith('favorite_')) {
+        attrLabels.add(f.field.replace(/^favorite_/, 'favourite '))
+      }
+      for (const attrSubj of attrLabels) {
+        projected.push({
+          id: `pf.${seq++}`,
+          fromFactId: f.id,
+          rel: 'is_a',
+          modality: 'pos',
+          polarity: 1,
+          weight: 1.0,
+          weightLabel: 'all',
+          subject: attrSubj,
+          rawSubject: attrSubj,
+          object: valNorm,
+          rawObject: valRaw,
+          isUserPersonal: true,
           scope: {mode: 'world', agent: null, anchor: null},
           isDefault: false,
           origin: 'session',
@@ -831,22 +913,27 @@ function resolveSelectedWmFact(argId, workingMemory = null, wireById = null) {
 // from `partReading` syntactic chunks & clauses when a prospective booking/search frame is expressed
 // OR when `sessionState` already holds an active `booking` and the user updates/adds slot constraints!
 async function extractBookingFrameCandidates(partReading, clauses, kb, sessionState = null) {
+  const proj = projectPartReading(partReading)
   const words = (Array.isArray(partReading) ? partReading : []).flatMap(r =>
     (r?.sourceOrder ?? []).map(o => String(o?.value ?? '').trim()).filter(Boolean)
   )
   if (!words.length) return []
   const lowWords = words.map(w => w.toLowerCase())
-  const joined = words.join(' ')
-  const joinedLow = lowWords.join(' ')
+  const hasSeq = (...seq) =>
+    lowWords.some((_, idx) => seq.every((tok, k) => lowWords[idx + k] === tok))
 
   // Do NOT treat retrospective recall questions ("What time did I settle on?", "Which cuisine did I decide on?") as new slot updates!
-  const isRetrospectiveRecall =
-    (WH_WORDS.has(lowWords[0]) || (lowWords[0] === 'how' && lowWords[1] === 'many')) &&
-    /\b(?:did\s+i|should\s+the|was\s+the|have\s+i)\b/i.test(joinedLow) &&
-    /\b(?:decide|decided|settle|settled|choose|chose|pick|picked|book|booked|booking|reservation|end)\b/i.test(joinedLow)
-  if (isRetrospectiveRecall) return []
+  const startsWhOrHowMany = WH_WORDS.has(lowWords[0]) || (lowWords[0] === 'how' && lowWords[1] === 'many')
+  const hasPastAux =
+    hasSeq('did', 'i') || hasSeq('have', 'i') || hasSeq('should', 'the') || hasSeq('was', 'the')
+  const hasRetroVerb = lowWords.some(w =>
+    ['decide', 'decided', 'settle', 'settled', 'choose', 'chose', 'pick', 'picked', 'booked', 'booking', 'reservation', 'end'].includes(w)
+  )
+  if (startsWhOrHowMany && hasPastAux && hasRetroVerb) return []
 
-  const hasActiveBooking = (sessionState?.facts ?? []).some(f => !f?.retracted && f?.role === 'booking')
+  const activeFactsMap = activeSessionFacts(sessionState)
+  const activeFactsList = [...activeFactsMap.values()]
+  const hasActiveBooking = activeFactsList.some(f => f?.role === 'booking')
   const hasFirstOrSecondPerson = lowWords.some(w => FIRST_PERSON.has(w) || SECOND_PERSON.has(w))
   const GENERIC_FOOD_HEADS = new Set(['food', 'foods', 'cuisine', 'dish', 'dishes', 'meal', 'meals', 'option', 'options'])
   const isTownAreaToken = w => {
@@ -926,10 +1013,19 @@ async function extractBookingFrameCandidates(partReading, clauses, kb, sessionSt
     }
   }
   const hasMoodOrSearch =
-    /\bin\s+the\s+mood\s+for\b/i.test(joinedLow) ||
-    /\b(?:looking\s+(?:for|to)|need\s+(?:a|an|some|something|to\s+find|to\s+get)|want\s+(?:a|an|some|something|to\s+stay|to\s+eat|to\s+book|to\s+find)|would\s+like\s+(?:to\s+find|to\s+book|a\s+|it\s+)|i['’]d\s+like\s+(?:to|it|a|an)|place\s+to\s+(?:eat|stay|dine)|can\s+you\s+(?:find|book|check|get|suggest)|how\s+about\b|change\s+(?:the|it|that)\b|make\s+(?:it|that)\b|instead\b|would\s+be\s+(?:good|great|nice|perfect|fine))\b/i.test(joinedLow)
+    hasSeq('in', 'the', 'mood', 'for') ||
+    hasSeq('looking', 'for') ||
+    hasSeq('looking', 'to') ||
+    hasSeq('how', 'about') ||
+    hasSeq('what', 'about') ||
+    lowWords.includes('instead') ||
+    clauses.some(c =>
+      ['look', 'need', 'want', 'like', 'find', 'book', 'reserve', 'check', 'suggest', 'change', 'make'].includes(c.verbLemma) &&
+      (hasFirstOrSecondPerson || c.form === 'imperative' || c.isQuestion)
+    ) ||
+    (hasSeq('would', 'be') && lowWords.some(w => ['good', 'great', 'nice', 'perfect', 'fine', 'better'].includes(w)))
   let hasCuisineFoodPhrase =
-    /\b(?:kind|type|sort)\s+of\s+foods?\b/i.test(joinedLow) ||
+    lowWords.some((w, idx) => ['kind', 'type', 'sort', 'style'].includes(w) && lowWords[idx + 1] === 'of' && ['food', 'foods', 'cuisine'].includes(lowWords[idx + 2])) ||
     (mentionsFoodHead && (lowWords.includes('eat') || lowWords.includes('would') || lowWords.includes('want')))
   if (!hasCuisineFoodPhrase) {
     for (let i = 0; i < lowWords.length; i++) {
@@ -945,13 +1041,18 @@ async function extractBookingFrameCandidates(partReading, clauses, kb, sessionSt
     }
   }
   const hasPriceOrStarPhrase =
-    /\b(?:price\s+range|moderately\s+priced|cheap\s+(?:hotel|place|restaurant|guesthouse)|(?:\d|one|two|three|four|five)[- ]stars?)\b/i.test(joinedLow)
-  const hasTransitSchedulePhrase =
-    /\b(?:leave|leaving|depart|departing|arrive|arriving)\s+(?:at|after|by|before|from)\b/i.test(joinedLow)
+    hasSeq('price', 'range') ||
+    lowWords.some(w => Object.hasOwn(PRICE_RANGE_TERMS, w)) ||
+    proj.numbers.some(n => n.countNoun === 'star')
+  const hasTransitSchedulePhrase = lowWords.some(
+    (w, idx) =>
+      ['leave', 'leaving', 'depart', 'departing', 'arrive', 'arriving'].includes(w) &&
+      ['at', 'after', 'by', 'before', 'from'].includes(lowWords[idx + 1])
+  )
   const hasReachThereClock =
-    /\b(?:reach|arrive|be)\s+there\s+at\b/i.test(joinedLow) &&
-    clauses.some(c => c.complements.some(comp => Boolean(parseClockTime(comp.text))))
-  const standaloneSpokenClock = parseClockTime(joined)
+    lowWords.some((w, idx) => ['reach', 'arrive', 'be'].includes(w) && lowWords[idx + 1] === 'there' && lowWords[idx + 2] === 'at') &&
+    proj.clocks.length > 0
+  const standaloneSpokenClock = words.length <= 8 ? parseClockTime(words.join(' ')) : null
 
   const isBookingFrame =
     hasActiveBooking ||
@@ -967,12 +1068,24 @@ async function extractBookingFrameCandidates(partReading, clauses, kb, sessionSt
   if (!isBookingFrame) return []
 
   // Skip pure venue-property inquiry turns ("Do they serve alcohol? What is the address? How pricey are they?")
-  // unless the user is making an elliptical suggestion ("How about for 3 nights?", "Can you check if a table is available at 17:30?")
-  const isPureVenueInfoQuestion =
-    words.includes('?') &&
-    !/\b(?:how\s+about|what\s+about|can\s+you\s+(?:check|book|find|make|reserve)|could\s+you\s+(?:check|book|find|make|reserve)|instead|available\s+at|place\s+to\s+(?:eat|stay))\b/i.test(joinedLow) &&
-    /\b(?:what\s+is\s+(?:the|their)|do\s+they|does\s+it|how\s+(?:pricey|expensive)\s+(?:is|are)|can\s+i\s+have\s+the\s+(?:phone|address|postcode))\b/i.test(joinedLow)
-  if (isPureVenueInfoQuestion) return []
+  const hasProspectiveSuggestion =
+    hasSeq('how', 'about') ||
+    hasSeq('what', 'about') ||
+    lowWords.includes('instead') ||
+    hasSeq('available', 'at') ||
+    hasSeq('place', 'to', 'eat') ||
+    hasSeq('place', 'to', 'stay') ||
+    ((lowWords.includes('can') || lowWords.includes('could')) &&
+      lowWords.includes('you') &&
+      lowWords.some(w => ['check', 'book', 'find', 'make', 'reserve'].includes(w)))
+  const asksVenueProperty =
+    hasSeq('what', 'is', 'the') ||
+    hasSeq('what', 'is', 'their') ||
+    hasSeq('do', 'they') ||
+    hasSeq('does', 'it') ||
+    (lowWords[0] === 'how' && ['pricey', 'expensive'].includes(lowWords[1])) ||
+    (hasSeq('can', 'i', 'have', 'the') && lowWords.some(w => ['phone', 'address', 'postcode'].includes(w)))
+  if (proj.isQuestion && !hasProspectiveSuggestion && asksVenueProperty) return []
 
   const out = []
   const pushBookingSlot = (field, category, value, unit = '', pq = null) => {
@@ -1007,65 +1120,56 @@ async function extractBookingFrameCandidates(partReading, clauses, kb, sessionSt
     })
   }
 
-  // Classify whether a clock time in the utterance is specifically `leave_at`, `arrive_by`, or general `time`
-  const classifyClockSlot = rawClockSpan => {
-    const idx = joinedLow.indexOf(String(rawClockSpan ?? '').toLowerCase())
-    const pre = idx >= 0 ? joinedLow.slice(Math.max(0, idx - 32), idx) : joinedLow
-    if (/\b(?:arrive|arriving|arrival|reach|get\s+there|be\s+there)\s*(?:by|before|at|around)?\s*$/i.test(pre) && /\b(?:train|flight|taxi|cab|depart|leave|from)\b/i.test(joinedLow)) {
+  // Classify whether a projected clock time at `tokenIndex` is `leave_at`, `arrive_by`, or `time`
+  const hasTransitToken = lowWords.some(w => ['train', 'trains', 'flight', 'flights', 'taxi', 'cab', 'depart', 'leave', 'from'].includes(w))
+  const classifyClockSlotAt = tokIdx => {
+    const preWindow = lowWords.slice(Math.max(0, tokIdx - 5), tokIdx)
+    if (
+      (hasTransitToken && preWindow.some(w => ['arrive', 'arriving', 'arrival', 'reach'].includes(w))) ||
+      (hasTransitToken && hasSeq('get', 'there') && tokIdx >= 2) ||
+      (hasTransitToken && hasSeq('be', 'there') && tokIdx >= 2)
+    ) {
       return 'arrive_by'
     }
-    if (/\b(?:leave|leaving|depart|departing|departure)\s*(?:after|at|around|by)?\s*$/i.test(pre)) {
+    if (preWindow.some(w => ['leave', 'leaving', 'depart', 'departing', 'departure'].includes(w))) {
       return 'leave_at'
     }
     return 'time'
   }
 
-  // 1. Clock time (`17:15`, `1:30 pm`, `7 pm`, `half past 5 in the evening`, `half past 12 in the afternoon`, `Morning 11:45`)
-  const recordClock = (clk, rawSpan = '') => {
+  // 1. Clock time directly from `proj.clocks` & clause complements (`units.mjs`)
+  const recordClock = (clk, rawSpan = '', tokIdx = 0) => {
     if (!clk) return
-    const slot = classifyClockSlot(rawSpan || clk.formatted)
-    const cleanSpan = String(rawSpan ?? '').trim().replace(/^(?:at|for|as|by|after|around)\s+/i, '').replace(/[.,;!?]+$/g, '').trim()
-    const hasExplicitDaypartText = /\b(?:in\s+the\s+(?:morning|afternoon|evening)|^(?:morning|afternoon|evening)\s+\d)/i.test(cleanSpan)
+    const slot = classifyClockSlotAt(tokIdx)
+    const cleanSpan = String(rawSpan ?? '')
+      .trim()
+      .replace(/^(?:a|an|at|for|as|by|after|around)\s+/i, '')
+      .replace(/[.,;!?]+$/g, '')
+      .replace(/,?\s+please$/i, '')
+      .replace(/[.,;!?]+$/g, '')
+      .trim()
+    const cleanToksLow = cleanSpan.toLowerCase().split(/\s+/)
+    const hasExplicitDaypartText =
+      ['morning', 'afternoon', 'evening'].includes(cleanToksLow[0]) ||
+      (cleanToksLow.includes('in') && cleanToksLow.includes('the') && cleanToksLow.some(x => ['morning', 'afternoon', 'evening'].includes(x)))
     const val = hasExplicitDaypartText ? cleanSpan : clk.spoken ? clk.rawSpoken : clk.formatted
     pushBookingSlot(slot, 'time', val, 'clock')
     if (slot !== 'time') pushBookingSlot('time', 'time', val, 'clock')
   }
 
   if (standaloneSpokenClock) {
-    recordClock(standaloneSpokenClock, joined)
+    recordClock(standaloneSpokenClock, words.join(' '), 0)
   }
-  // Scan spoken clock spans in longer sentences ("Please make it for half past 5 in the evening", "at half past 12 in the afternoon")
-  for (const m of joined.matchAll(/\b(?:a\s+)?(?:quarter\s+past|half\s+past|quarter\s+to)\s+[a-z0-9]+(?:\s+in\s+the\s+(?:morning|afternoon|evening)|\s+at\s+night)?\b/gi)) {
-    const clk = parseClockTime(m[0])
-    if (clk) recordClock(clk, m[0])
-  }
-  for (const m of joined.matchAll(/\b((?:(?:morning|afternoon|evening)\s+)?\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm))\b/gi)) {
-    const clk = parseClockTime(m[1])
-    if (clk) recordClock(clk, m[1])
-  }
-  // Word-number + am/pm ("twelve pm", "seven pm")
-  for (let i = 0; i < lowWords.length - 1; i++) {
-    if (lowWords[i + 1] === 'am' || lowWords[i + 1] === 'pm') {
-      const n = parseNumberToken(lowWords[i])
-      if (n !== null && n >= 1 && n <= 12) {
-        const clk = parseClockTime(`${n} ${lowWords[i + 1]}`)
-        if (clk) recordClock(clk, `${words[i]} ${words[i + 1]}`)
-      }
-    }
+  for (const cEntry of proj.clocks) {
+    recordClock(cEntry.clock, cEntry.spanText, cEntry.tokenIndex ?? 0)
   }
   for (const cl of clauses) {
     for (const comp of cl.complements ?? []) {
       const clk = parseClockTime(comp.expandedText || comp.text) || parseClockTime(comp.text)
-      if (clk) recordClock(clk, comp.expandedText || comp.text)
-    }
-  }
-  for (const rows of Array.isArray(partReading) ? partReading : []) {
-    const order = rows?.sourceOrder ?? []
-    for (const c of rows?.chunks ?? []) {
-      if (c?.kind !== 'nominal') continue
-      const cText = (c.parts ?? []).map(idx => String(order[idx]?.value ?? '')).filter(Boolean).join(' ').trim()
-      const clk = parseClockTime(cText)
-      if (clk) recordClock(clk, cText)
+      if (clk) {
+        const cPos = lowWords.indexOf((comp.words?.[0] ?? '').toLowerCase())
+        recordClock(clk, comp.expandedText || comp.text, cPos >= 0 ? cPos : 0)
+      }
     }
   }
 
@@ -1079,7 +1183,7 @@ async function extractBookingFrameCandidates(partReading, clauses, kb, sessionSt
       if (n !== null) pushBookingSlot('party_size', 'quantity', String(n), 'people')
     }
   }
-  if (/\b(?:for\s+just\s+me|just\s+for\s+me|by\s+myself)\b/i.test(joinedLow)) {
+  if (hasSeq('for', 'just', 'me') || hasSeq('just', 'for', 'me') || hasSeq('by', 'myself')) {
     pushBookingSlot('party_size', 'quantity', '1', 'people')
   }
 
@@ -1175,16 +1279,16 @@ async function extractBookingFrameCandidates(partReading, clauses, kb, sessionSt
         }
       }
       // Specific restaurant subkind (`bistro`, `steakhouse`, `pizzeria`) in `"in the mood for ... <Subkind>"`
-      const prevWin4 = lowWords.slice(Math.max(0, i - 4), i).join(' ')
+      const prevWin4 = lowWords.slice(Math.max(0, i - 4), i)
       if (
-        /\bmood\s+for\b/.test(prevWin4) &&
+        prevWin4.some((pw, pIdx) => pw === 'mood' && prevWin4[pIdx + 1] === 'for') &&
         !['restaurant', 'restaurants', 'place', 'places', 'hotel', 'guesthouse'].includes(wLow) &&
         (await isVenueOrTransportWord(wLow))
       ) {
         pushBookingSlot('cuisine', 'preference', words[i].toLowerCase(), '')
         continue
       }
-      const activeHasCuisine = (sessionState?.facts ?? []).some(f => !f?.retracted && f?.role === 'booking' && f?.field === 'cuisine')
+      const activeHasCuisine = activeFactsList.some(f => f?.role === 'booking' && f?.field === 'cuisine')
       if (
         activeHasCuisine &&
         /^[A-Z][a-zA-Z-]+$/.test(words[i]) &&
@@ -1197,11 +1301,12 @@ async function extractBookingFrameCandidates(partReading, clauses, kb, sessionSt
       }
       continue
     }
-    const prevWindow = lowWords.slice(Math.max(0, i - 4), i).join(' ')
+    const prevWinToks = lowWords.slice(Math.max(0, i - 4), i)
     if (
       ['food', 'foods', 'cuisine', 'restaurant', 'restaurants', 'place', 'places', 'options', 'dining', 'takeaway'].includes(next1) ||
       isKindTypeFood ||
-      /\b(?:mood\s+for|serve|serves|serving|eat|want|like|about|prefer)\b/.test(prevWindow)
+      prevWinToks.some(pw => ['serve', 'serves', 'serving', 'eat', 'want', 'like', 'about', 'prefer'].includes(pw)) ||
+      prevWinToks.some((pw, pIdx) => pw === 'mood' && prevWinToks[pIdx + 1] === 'for')
     ) {
       pushBookingSlot('cuisine', 'preference', words[i], '')
     }
@@ -1268,18 +1373,24 @@ async function extractBookingFrameCandidates(partReading, clauses, kb, sessionSt
 }
 
 // Prepare structured `wm.fact` candidates (`{owner, aliases, field, value, unit, ...}`) from declarative told statements
-// (and prospective booking/venue-search constraints) in `partReading` BEFORE Decision (`buildWorkingMemory` — Opus Review 13 §3.1).
+// (and prospective booking/venue-search constraints or tentative correction hypotheses) in `partReading` BEFORE Decision (`buildWorkingMemory` — Opus Review 13 §3.1).
 export async function extractPreparedFactCandidates(partReading, sessionState = null, kb = null) {
-  const clauses = extractReadingClauses(partReading)
+  const proj = projectPartReading(partReading)
+  const clauses = proj.clauses
   const bookingCandidates = await extractBookingFrameCandidates(partReading, clauses, kb, sessionState)
   if (bookingCandidates.length) return bookingCandidates
   if (!clauses.length) return []
+  // Reject genuine WH / auxiliary-inverted recall questions ("How many tortoises do I keep?", "What is my favourite drink?")
+  // while allowing declarative-syntax hedged hypotheses ("Maybe my cousin is a carpenter?") used by `session-offer-correction`!
+  const firstSentTokens = proj.sentences[0]?.lowWords ?? []
+  const startsHedgedDeclarative = ['maybe', 'perhaps', 'possibly'].includes(firstSentTokens[0] ?? '')
+  if (isInterrogativePartReading(partReading) && !startsHedgedDeclarative) return []
   const unifiedFacts = unifiedActiveFacts(sessionState, kb)
   const candidates = []
   let lastClauseQuant = null // for inherited unit / countNoun across coordinated or consecutive clauses
 
   for (const cl of clauses) {
-    if (cl.form === 'interrogative' || cl.form === 'imperative') continue
+    if ((!startsHedgedDeclarative && (cl.form === 'interrogative' || cl.isQuestion)) || cl.form === 'imperative' || cl.isEntityDeclaration) continue
     if (cl.negated && !cl.hasCorrectionCue && !cl.isFragment) continue
     if (!cl.complements?.length) continue
 
@@ -1378,10 +1489,18 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
         aliases = [...new Set([...aliases, comp.namedEntity])]
       }
 
+      const isExpletiveWeatherOrRemark =
+        subjInfo.isAnaphor &&
+        subjInfo.anaphor === 'it' &&
+        !cl.hasCorrectionCue &&
+        cl.verbLemma !== 'be' &&
+        !['take', 'last', 'cost', 'start', 'begin', 'leave', 'depart', 'open', 'close'].includes(cl.verbLemma)
+      if (isExpletiveWeatherOrRemark) return
+
       const isImplicitCorr =
         cl.isFragment ||
         cl.isExplicitMeanCorrection ||
-        subjInfo.isAnaphor ||
+        (subjInfo.isAnaphor && !isExpletiveWeatherOrRemark) ||
         (cl.hasCorrectionCue && (!role || subjInfo.isUser))
 
       if (!role && isImplicitCorr && unifiedFacts.length) {
@@ -1489,6 +1608,14 @@ export async function executeSessionRemember(
   call,
   {sessionState, workingMemory = null, wireById = null, resolveWireText, turnIndex = 0, reading = [], kb = null}
 ) {
+  // Guard against storing interrogative clauses ("How many tortoises do I keep?" must NEVER overwrite "two tortoises")!
+  if (Array.isArray(reading) && reading.length > 0 && isInterrogativePartReading(reading)) {
+    return {
+      status: 'rejected',
+      reason: 'interrogative-clause-cannot-be-stored',
+      origin: 'tool.session-remember'
+    }
+  }
   const subjectHint = strip(call.args?.subject ?? 'party.user', 'party.') || 'user'
   const fieldHint = strip(call.args?.field ?? '', 'field.')
 
@@ -2131,34 +2258,78 @@ export function executeSessionApplyCorrection(call, {sessionState, workingMemory
 }
 
 // Infer specific syntactic sub-slot inside `executeSessionRecall` (Review 79 parameter resolution inside policy-selected tool)
-// so coarse menu fields (`field.preference`, `field.location`, `field.time`, `field.quantity`) resolve cleanly without cross-slot collision.
-function refineRecallSubslotFromReading(field, readingWordsLow, {isBookingRole = false, availableFieldsOnRole = null} = {}) {
-  if (!readingWordsLow.length) return field
-  const has = (...ws) => ws.some(w => readingWordsLow.includes(w))
+// using `syntactic-chunk` projection (`projectPartReading`) + `knowledgeBase` semantic categories (`kb.isKindOf`),
+// with ZERO open-class inline word lists!
+async function refineRecallSubslotFromReading(
+  field,
+  qClauses,
+  qWordsLow,
+  kb,
+  {isBookingRole = false, availableFieldsOnRole = null} = {}
+) {
+  if (!qWordsLow.length) return field
   const pickBookingSub = sub =>
     !availableFieldsOnRole || availableFieldsOnRole.has(sub) || !availableFieldsOnRole.has(field) ? sub : field
 
+  const contentWords = qWordsLow.filter(w => w.length >= 3 && !CLOSED_CLASS_WORDS.has(w))
+  const hasPrep = p => qClauses.some(cl => cl.complements.some(c => c.marker === p)) || qWordsLow.includes(p)
+
   if (field === 'preference' || field === 'likes' || !field) {
-    if (!isBookingRole && has('vehicle', 'car', 'cars', 'drive', 'driving', 'truck', 'motorcycle', 'bike')) return 'vehicle'
-    if (isBookingRole && has('price', 'pricey', 'range', 'budget', 'expensive', 'cheap')) return pickBookingSub('price_range')
-    if (isBookingRole && has('star', 'stars', 'rating')) return pickBookingSub('stars')
-    if (isBookingRole && (has('cuisine') || (has('type', 'kind', 'sort') && has('food', 'foods', 'restaurant')) || has('food', 'foods', 'restaurant'))) {
-      return pickBookingSub('cuisine')
+    if (!isBookingRole) {
+      for (const w of contentWords) {
+        if (await kb?.isKindOf?.(w, 'vehicle')) return 'vehicle'
+      }
     }
-    if (!isBookingRole && has('color', 'colour', 'colors', 'colours')) return 'favorite_color'
-    if (!isBookingRole && has('drink', 'beverage')) return 'favorite_drink'
-    if (!isBookingRole && has('food', 'foods', 'dish', 'meal', 'eat') && !has('cuisine')) return 'favorite_food'
+    if (isBookingRole && contentWords.some(w => Object.hasOwn(PRICE_RANGE_TERMS, w) || w === 'price' || w === 'range')) {
+      return pickBookingSub('price_range')
+    }
+    if (isBookingRole && contentWords.some(w => w === 'star' || w === 'stars' || w === 'rating')) {
+      return pickBookingSub('stars')
+    }
+    if (isBookingRole) {
+      for (const w of contentWords) {
+        if (w === 'cuisine' || (await kb?.isKindOf?.(w, 'food_or_beverage'))) {
+          return pickBookingSub('cuisine')
+        }
+      }
+    }
+    if (!isBookingRole && contentWords.some(w => w === 'color' || w === 'colour' || w === 'colors' || w === 'colours')) {
+      return 'favorite_color'
+    }
+    if (!isBookingRole) {
+      for (const w of contentWords) {
+        if (w === 'drink' || w === 'drinks' || w === 'beverage' || w === 'beverages') return 'favorite_drink'
+      }
+      for (const w of contentWords) {
+        if (await kb?.isKindOf?.(w, 'food_or_beverage')) return 'favorite_food'
+      }
+    }
   }
   if (isBookingRole && (field === 'location' || field === 'place' || field === 'city')) {
-    if (has('destination') || (readingWordsLow.includes('going') && readingWordsLow.includes('to'))) return pickBookingSub('destination')
-    if (has('departure', 'origin') || (has('leaving', 'departing') && readingWordsLow.includes('from'))) return pickBookingSub('departure')
+    if (contentWords.includes('destination') || (hasPrep('to') && !hasPrep('from'))) {
+      return pickBookingSub('destination')
+    }
+    if (contentWords.includes('departure') || contentWords.includes('origin') || (hasPrep('from') && !hasPrep('to'))) {
+      return pickBookingSub('departure')
+    }
   }
   if (isBookingRole && (field === 'time' || field === 'schedule')) {
-    if (has('arrive', 'arrival', 'arriving') && !has('leave', 'depart', 'departure')) return pickBookingSub('arrive_by')
-    if (has('leave', 'leaving', 'depart', 'departure', 'departing') && !has('arrive', 'arrival')) return pickBookingSub('leave_at')
+    const verbLemmas = qClauses.map(c => c.verbLemma).filter(Boolean)
+    const asksArrive = contentWords.some(w => w.startsWith('arriv')) || verbLemmas.includes('arrive')
+    const asksLeave =
+      contentWords.some(w => w.startsWith('leav') || w.startsWith('depart')) ||
+      verbLemmas.includes('leave') ||
+      verbLemmas.includes('depart')
+    if (asksArrive && !asksLeave) return pickBookingSub('arrive_by')
+    if (asksLeave && !asksArrive) return pickBookingSub('leave_at')
   }
   if (isBookingRole && field === 'quantity') {
-    if (has('people', 'person', 'guests', 'party', 'table', 'tickets', 'seats')) return pickBookingSub('party_size')
+    for (const w of contentWords) {
+      const u = lookupUnit(w)
+      if (u?.unit === 'person' || (await kb?.isKindOf?.(w, 'occupation')) || w === 'party' || w === 'guests' || w === 'people' || w === 'person') {
+        return pickBookingSub('party_size')
+      }
+    }
   }
   return field
 }
@@ -2184,18 +2355,37 @@ export async function executeSessionRecall(call, {sessionState, resolveWireText,
   let hasPersonalPronounOrPossessive = subject === 'assistant'
   let hasBookingQueryCue = false
 
-  const qWords = Array.isArray(reading)
-    ? reading.flatMap(r => (r?.sourceOrder ?? []).map(o => String(o?.value ?? ''))).filter(Boolean)
-    : []
+  const proj = projectPartReading(reading)
+  const qClauses = proj.clauses
+  const qWords = proj.sentences.flatMap(s => s.tokens.map(t => t.text))
   const qWordsLow = qWords.map(w => w.toLowerCase().replace(/(?:'s|’s)$/u, ''))
-  if (qWordsLow.some(w => FIRST_PERSON.has(w) || ['you', 'your', 'yours'].includes(w))) {
+  if (qWordsLow.some(w => FIRST_PERSON.has(w) || SECOND_PERSON.has(w))) {
     hasPersonalPronounOrPossessive = true
   }
-  if (
-    allUnified.some(f => f.role === 'booking') &&
-    qWordsLow.some(w => ['booking', 'reservation', 'table', 'hotel', 'restaurant', 'train', 'flight', 'taxi', 'settle', 'settled', 'decide', 'decided'].includes(w))
-  ) {
-    hasBookingQueryCue = true
+  if (allUnified.some(f => f.role === 'booking')) {
+    const contentWords = qWordsLow.filter(w => w.length >= 3 && !CLOSED_CLASS_WORDS.has(w))
+    for (const w of contentWords) {
+      if (
+        w === 'booking' ||
+        w === 'reservation' ||
+        w === 'cuisine' ||
+        Object.hasOwn(PRICE_RANGE_TERMS, w) ||
+        (await kb?.isKindOf?.(w, 'establishment_or_transport')) ||
+        (await kb?.isKindOf?.(w, 'vehicle'))
+      ) {
+        hasBookingQueryCue = true
+        break
+      }
+    }
+    if (!hasBookingQueryCue && allUnified.every(f => f.role === 'booking') && hasPersonalPronounOrPossessive) {
+      const bookingFields = new Set(allUnified.filter(f => f.role === 'booking').map(f => f.field))
+      if (
+        ['time', 'schedule', 'leave_at', 'arrive_by', 'quantity', 'party_size', 'location', 'destination', 'departure'].includes(rawField) &&
+        [...bookingFields].some(bf => areFieldsCompatibleForRecall(rawField, bf))
+      ) {
+        hasBookingQueryCue = true
+      }
+    }
   }
 
   if (!role && qWords.length) {
@@ -2214,7 +2404,6 @@ export async function executeSessionRecall(call, {sessionState, resolveWireText,
     } else if (distinctRoles.length === 0 && hasBookingQueryCue) {
       role = 'booking'
     } else if (distinctRoles.length === 0) {
-      const qClauses = extractReadingClauses(reading)
       for (const cl of qClauses) {
         if (!cl.subjectNP) continue
         const sToksLow = cl.subjectNP.rawTokens.map(t => t.toLowerCase())
@@ -2236,7 +2425,12 @@ export async function executeSessionRecall(call, {sessionState, resolveWireText,
               const cToks = comp.words ?? []
               if (cToks.length >= 2 && ['my', 'our'].includes(cToks[0].toLowerCase())) {
                 const headL = cToks.at(-1).toLowerCase()
-                if (Object.hasOwn(PERSONAL_ATTRIBUTE_NOUNS, headL) || ['car', 'vehicle', 'color', 'colour', 'food', 'drink', 'music'].includes(headL)) {
+                const isAttrOrKind =
+                  Object.hasOwn(PERSONAL_ATTRIBUTE_NOUNS, headL) ||
+                  cToks.some(t => /^(?:favourite|favorite)$/i.test(t)) ||
+                  Boolean(await kb?.isKindOf?.(headL, 'vehicle')) ||
+                  Boolean(await kb?.isKindOf?.(headL, 'food_or_beverage'))
+                if (isAttrOrKind) {
                   explicitFirstPersonSelfQuery = true
                 } else {
                   queriedUntoldEntity = cToks.slice(1).join(' ')
@@ -2262,7 +2456,10 @@ export async function executeSessionRecall(call, {sessionState, resolveWireText,
   const availableFieldsOnRole = role
     ? new Set(allUnified.filter(f => f.role && entityMatchesRole(f, role)).map(f => f.field))
     : null
-  const field = refineRecallSubslotFromReading(rawField, qWordsLow, {isBookingRole, availableFieldsOnRole})
+  const field = await refineRecallSubslotFromReading(rawField, qClauses, qWordsLow, kb, {
+    isBookingRole,
+    availableFieldsOnRole
+  })
 
   // Non-personal open-domain recall guard:
   // If `reading` is present and contains ZERO 1st/2nd-person references, ZERO active booking cues,
@@ -2302,9 +2499,16 @@ export async function executeSessionRecall(call, {sessionState, resolveWireText,
       return false
     }
     if (effectiveRole) return entityMatchesRole(f, effectiveRole)
-    if (explicitFirstPersonSelfQuery) return !f.role
+    if (explicitFirstPersonSelfQuery) return !f.role && f.kind !== 'story'
     return true
   })
+
+  // Prioritize active `owner === 'user'` (`personal`, `!f.role`) facts on any visitor-self query regardless of `originTool`
+  // so interleaved remarks ("It rained all morning.", "The shop was closed.") never shadow "my favourite drink"!
+  if (!effectiveRole && (explicitFirstPersonSelfQuery || hasPersonalPronounOrPossessive) && facts.length > 1) {
+    const personalSelf = facts.filter(f => !f.role && f.kind !== 'story')
+    if (personalSelf.length > 0) facts = personalSelf
+  }
 
   if (!facts.length) {
     const cleanRoleLabel = effectiveRole.replace(/^(?:my|your|our|the|a|an)\s+/i, '').replace(/(?:'s|’s)$/u, '').trim()

@@ -111,7 +111,7 @@ test('Step 3: 4-hop kinship, 2nd-order ToMi belief, shortest-path hop count, and
   const hopQ = solveReasonQuery(
     grRs,
     {op: 'rop.check', rel: 'rel.connected_to', subject: 'Beacon', object: 'Fjord'},
-    {isWhQuestion: true, readingWords: ['How', 'many', 'steps', 'from', 'Beacon', 'to', 'Fjord']}
+    {isWhQuestion: true, graphObjective: 'min_hops', explicitStepsUnit: true}
   )
   assert.equal(hopQ.openQuery, true)
   assert.equal(hopQ.values[0], '3 steps')

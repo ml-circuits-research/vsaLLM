@@ -6,7 +6,12 @@
 import {wire, atom, str, ref, get} from '../vsa/wires.mjs'
 import {WH_WORDS, ANAPHOR_WORDS} from '../kb/grammar.mjs'
 import {unitDimensionOf} from '../kb/units.mjs'
-import {extractCoordinatedEndpoints} from '../cognitive/reading.mjs'
+import {
+  extractCoordinatedEndpoints,
+  isInterrogativePartReading,
+  projectPartReading
+} from '../cognitive/reading.mjs'
+import {activeDeclaredEntities} from '../cognitive/state.mjs'
 import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
 import {
   executeSessionRemember,
@@ -364,6 +369,15 @@ export async function executeSelectedTool(
       break
     }
     case 'tool.reason-assert': {
+      // Guard against storing interrogative clauses as premises ("How many tortoises do I keep?" / "Is A above B?")
+      if (Array.isArray(reading) && reading.length > 0 && isInterrogativePartReading(reading)) {
+        outcome = {
+          status: 'rejected',
+          reason: 'interrogative-clause-cannot-be-stored',
+          origin: 'tool.reason-assert'
+        }
+        break
+      }
       const rawSubjHint = resolveWireText(call.args?.subject)
       const rawObjHint = resolveWireText(call.args?.object)
       const rawPropHint = call.args?.prop && call.args.prop !== 'arg.none' ? resolveWireText(call.args.prop) : ''
@@ -495,11 +509,13 @@ export async function executeSelectedTool(
       const subj = resolvedQuery.subject
       const obj = resolvedQuery.object
       const prop = resolvedQuery.prop
-      const rWords = Array.isArray(reading)
-        ? reading.flatMap(r => (r?.sourceOrder ?? []).map(o => String(o?.value ?? '')))
-        : []
-      const isWhQuestion = rWords.some(w => WH_WORDS.has(w.toLowerCase()))
+      const proj = projectPartReading(reading)
+      const isWhQuestion = proj.sentences.some(s => WH_WORDS.has(s.lowWords?.[0] ?? ''))
       const kFacts = typeof workingMemory?.knowledgeFacts === 'function' ? workingMemory.knowledgeFacts() : []
+      const cleanRelQ = String(resolvedQuery.rel ?? '').replace(/^rel\./, '')
+      const declNodes =
+        workingMemory?.declaredNodes ??
+        activeDeclaredEntities(sessionState, proj.declaredEntities)
       const solved = solveReasonQuery(
         rs,
         {op: resolvedQuery.op, rel: resolvedQuery.rel, subject: subj, object: obj, prop},
@@ -508,7 +524,21 @@ export async function executeSelectedTool(
           knowledgeFacts: kFacts,
           isWhQuestion,
           sessionState,
-          readingWords: rWords,
+          ...(cleanRelQ === 'connected_to'
+            ? {
+                graphObjective:
+                  resolvedQuery.graphObjective ||
+                  workingMemory?.queryCandidate?.graphObjective ||
+                  '',
+                explicitStepsUnit: Boolean(
+                  resolvedQuery.explicitStepsUnit ||
+                    workingMemory?.queryCandidate?.explicitStepsUnit
+                ),
+                declaredNodes: declNodes
+              }
+            : {}),
+          nestedBeliefAgents: resolvedQuery.nestedBeliefAgents ?? null,
+          strictRuleWorld: Boolean(resolvedQuery.strictRuleWorld),
           queryNegated: resolvedQuery.queryNegated
         }
       )

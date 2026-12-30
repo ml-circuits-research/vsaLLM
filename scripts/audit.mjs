@@ -56,6 +56,8 @@ const CLOSED_CLASS_ARRAY_ALLOWLIST = new Set([
   'src/tools/menu.mjs',
   'src/tools/converse-book.mjs'
 ])
+const FORBIDDEN_RAW_TEXT_RE = /\.(?:visitorText|sourceText|joinedLow)\b|\bsplitRawSentences\b/
+const FORBIDDEN_READING_SOURCETEXT_RE = /\.(?:visitorText|sourceText|joinedLow)\b|\bsplitRawSentences\b|['"]sourceText['"]/
 
 // Scan comment-stripped JS source for 1D string-literal arrays (`['a', 'b', ...]`, `new Set([...])`, `freezeSet([...])`)
 // and return any array whose top-level elements are > `maxItems` string literals.
@@ -235,6 +237,22 @@ export function runAudit() {
         (rel.startsWith('src/') && rel !== 'src/kb/catalog-node.mjs') || rel.startsWith('web/')
       if (isBrowserModule && ext === '.mjs') {
         assert(!/from\s+['"]node:/.test(codeOnly), `Browser-incompatible node: import in ${rel}`)
+      }
+
+      // Ban raw-text re-parsing tokens (`.visitorText`, `.sourceText`, `.joinedLow`, `splitRawSentences`)
+      // in Deduction, WorkingMemory, Datalog, and Tools, and forbid `sourceText` attachment in Reading!
+      const isNoRawTextModule =
+        rel === 'src/cognitive/working-memory.mjs' ||
+        rel === 'src/cognitive/story-deduction.mjs' ||
+        rel === 'src/cognitive/datalog.mjs' ||
+        rel.startsWith('src/tools/')
+      if (isNoRawTextModule && ext === '.mjs') {
+        const m = codeOnly.match(FORBIDDEN_RAW_TEXT_RE)
+        assert(!m, `Second raw-text parser violation in ${rel}: forbidden token "${m?.[0]}"`)
+      }
+      if (rel === 'src/cognitive/reading.mjs') {
+        const m = codeOnly.match(FORBIDDEN_READING_SOURCETEXT_RE)
+        assert(!m, `Raw sourceText/visitorText leak violation in ${rel}: forbidden token "${m?.[0]}"`)
       }
 
       // Ban open-class string array / Set literals (`> 16` string items) in `src/` outside allowlisted closed-class/protocol modules

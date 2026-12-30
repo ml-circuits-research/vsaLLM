@@ -16,7 +16,7 @@ import {execFileSync} from 'node:child_process'
 import {cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
 import {resolve, join, relative} from 'node:path'
 import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
-import {buildBootstrapArchive} from '../src/vsa/index.mjs'
+import {buildBootstrapArchive, unpack} from '../src/vsa/index.mjs'
 import {exportKbShards, resolveDefaultCatalogDir} from './export-kb-shards.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
@@ -105,10 +105,28 @@ export async function stageWebBundle({
     }
   }
 
+  let codeCommit = 'unknown'
+  try {
+    codeCommit = execFileSync('git', ['-C', ROOT, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim()
+  } catch {}
+
+  const stagedArchiveBytes = readFileSync(join(targetDir, 'assets/vsallm.zip'))
+  const unpackedArchive = await unpack(stagedArchiveBytes)
+  const archiveManifest = unpackedArchive.get('manifest.json') ?? {}
+  const archiveVersion =
+    archiveManifest.version ??
+    archiveManifest.archiveVersion ??
+    archiveManifest.contractVersion ??
+    config.contractVersion
+  const archiveSha256 = files['assets/vsallm.zip']?.sha256 ?? null
+
   const manifest = {
     application: 'vsaLLM',
     urlPath: '/nlu-demo/vsaLLM/',
+    codeCommit,
     contractVersion: config.contractVersion,
+    archiveVersion,
+    archiveSha256,
     datasetHash: config.dataset,
     policyUntrained,
     totalFiles: Object.keys(files).length,
@@ -116,7 +134,8 @@ export async function stageWebBundle({
     ...(knowledgeShards
       ? {
           knowledgeShardsBytes: knowledgeShards.totalCompressedBytes,
-          knowledgeDomains: Object.keys(knowledgeShards.domains)
+          knowledgeDomains: Object.keys(knowledgeShards.domains),
+          knowledgeDomainProvenance: knowledgeShards.domains
         }
       : {}),
     files
@@ -170,7 +189,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (intoNluDemo) {
     const relWorktree = join(SOPWORLDS, 'nlu-demo-rel194')
     assert(!existsSync(relWorktree), 'Refusing to touch nlu-demo while nlu-demo-rel194 worktree exists')
-    const topLog = execFileSync('git', ['-C', nluDemoDir, 'log', '-n', '10', '--oneline'], {encoding: 'utf8'}).trim()
+    const topLog = execFileSync('git', ['-C', nluDemoDir, 'log', '-n', '50', '--oneline'], {encoding: 'utf8'}).trim()
     assert(topLog.includes('6.15.194'), `Refusing to stage into nlu-demo before 6.15.194 is published (current HEAD: ${topLog})`)
     execFileSync(process.execPath, [join(nluDemoDir, 'scripts/build.mjs'), '--verify'], {stdio: 'inherit'})
     ensureNluDemoInventoryCoexistence(nluDemoDir)

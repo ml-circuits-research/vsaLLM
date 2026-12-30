@@ -84,15 +84,19 @@ function valuesMatch(expectedValue, candidateValue) {
   return false
 }
 
-function unitsMatch(expectedUnit, candidate, kb = null) {
+function unitsMatch(expectedUnit, candidate, kb = null, expectedValue = '') {
   const expRaw = expectedUnit ?? ''
   const exp = normalizeUnit(expRaw, kb)
   const got = normalizeUnit(candidate.unit ?? '', kb)
   if (!exp) {
-    // When expected omits `unit` (or sets `null`/`""`) on non-quantitative or clock-time facts, accept empty or `'clock'`
-    // OR accept when `expected.value` already embedded the unit word (e.g. expected `{value: "40 minutes", unit: ""}`)!
     if (!got || got === 'clock') return true
-    return true
+    // Accept only when `expected.value` literally contains the candidate unit word (e.g. expected `{value: "40 minutes", unit: ""}`)
+    const expValNorm = normStr(expectedValue)
+    const rawGotUnit = normStr(candidate.unit ?? '')
+    if (expValNorm && (expValNorm.split(/\s+/).includes(got) || (rawGotUnit && expValNorm.split(/\s+/).includes(rawGotUnit)))) {
+      return true
+    }
+    return false
   }
   return exp === got
 }
@@ -109,7 +113,7 @@ function scoreSingleExpected(exp, candidates, usedIndices, kb) {
     const aliasOk = aliasesMatch(exp.aliases ?? exp.alias, c)
     const fieldOk = fieldsMatch(exp.field, c)
     const valueOk = valuesMatch(exp.value, c.value)
-    const unitOk = unitsMatch(exp.unit, c, kb)
+    const unitOk = unitsMatch(exp.unit, c, kb, exp.value)
     const hits =
       Number(ownerOk) + Number(aliasOk) + Number(fieldOk) + Number(valueOk) + Number(unitOk)
     if (hits > bestHits) {
@@ -164,7 +168,11 @@ export async function scoreFactReadingCases(cases, {reader = null, kb = null} = 
   let unitHits = 0
   let exactHits = 0
   let sentenceExactHits = 0
+  let totalProducedCandidates = 0
+  let extraCandidatesCount = 0
+  let sentencesWithExtraCandidates = 0
   const failures = []
+  const extraCandidateRows = []
 
   try {
     for (let idx = 0; idx < cases.length; idx++) {
@@ -268,6 +276,19 @@ export async function scoreFactReadingCases(cases, {reader = null, kb = null} = 
         }
       }
       if (allRowExact) sentenceExactHits++
+      totalProducedCandidates += candidates.length
+      const extraForRow = candidates.filter((_, ci) => !used.has(ci))
+      if (extraForRow.length > 0) {
+        extraCandidatesCount += extraForRow.length
+        sentencesWithExtraCandidates++
+        extraCandidateRows.push({
+          id: row.id ?? `case-${idx + 1}`,
+          sentence,
+          expectedCount: expectedList.length,
+          producedCount: candidates.length,
+          extraCandidates: extraForRow
+        })
+      }
     }
   } finally {
     ownCatalog?.close?.()
@@ -282,6 +303,13 @@ export async function scoreFactReadingCases(cases, {reader = null, kb = null} = 
   return {
     totalSentences: cases.length,
     totalExpectedFacts: totalExpected,
+    totalProducedCandidates,
+    extraCandidatesCount,
+    sentencesWithExtraCandidates,
+    precisionPct:
+      totalProducedCandidates > 0
+        ? Number(((100 * exactHits) / totalProducedCandidates).toFixed(2))
+        : 0,
     sentenceExactHits,
     sentenceExactPct: cases.length > 0 ? Number(((100 * sentenceExactHits) / cases.length).toFixed(2)) : 0,
     counts: {
@@ -290,7 +318,8 @@ export async function scoreFactReadingCases(cases, {reader = null, kb = null} = 
       field: fieldHits,
       value: valueHits,
       unit: unitHits,
-      exact: exactHits
+      exact: exactHits,
+      spuriousExtra: extraCandidatesCount
     },
     percents: {
       ownerPct: pct(ownerHits),
@@ -305,7 +334,8 @@ export async function scoreFactReadingCases(cases, {reader = null, kb = null} = 
       meanMs: meanLatencyMs,
       medianMs: medianLatencyMs
     },
-    failures
+    failures,
+    extraCandidateRows
   }
 }
 

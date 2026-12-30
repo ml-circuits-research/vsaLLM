@@ -23,14 +23,14 @@ import {
   lookupKinshipTerm,
   inferKinshipClosure,
   canonicalizeSpatialEntity,
-  extractSpatialEdgesFromText,
   lookupSpatialRelation,
   parseSpatialComplement,
   inferSpatialClosure,
   parseNarrativeTimeAnchor
 } from '../kb/lexicon.mjs'
-import {ANAPHOR_WORDS, WH_WORDS, INDEFINITES, SHELL_HEADS} from '../kb/grammar.mjs'
+import {ANAPHOR_WORDS, WH_WORDS, INDEFINITES, SHELL_HEADS, FIRST_PERSON} from '../kb/grammar.mjs'
 import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
+import {activeDeclaredEntities} from '../cognitive/state.mjs'
 import {
   detectSentenceAct,
   extractReadingClauses,
@@ -53,19 +53,8 @@ export const WEIGHT_VALUES = Object.freeze({
 })
 
 const TIER_RANK = Object.freeze({session: 3, knowledge: 2, commonsense: 1})
+const edgeTier = e => (e?.isUserPersonal ? 4 : TIER_RANK[e?.origin] ?? 1)
 const NON_UNIVERSAL_WEIGHTS = new Set(['some', 'most', 'likely', 'even', 'rarely'])
-const MUTUAL_EXCLUSION_GROUPS = Object.freeze([
-  new Set(['solid', 'liquid', 'gas']),
-  new Set(['living', 'nonliving']),
-  new Set(['alive', 'dead']),
-  new Set(['mortal', 'immortal']),
-  new Set(['open', 'closed']),
-  new Set(['hot', 'cold']),
-  new Set(['wet', 'dry']),
-  new Set(['true', 'false']),
-  new Set(['full', 'empty']),
-  new Set(['red', 'blue', 'green', 'yellow', 'orange', 'purple', 'pink', 'brown', 'black', 'white', 'grey', 'gray'])
-])
 
 const stripPrefix = (val, prefix) => {
   const s = String(val ?? '')
@@ -394,11 +383,21 @@ function mutuallyExclusive(a, b, cs) {
   if (sameTerm(a, b, cs)) return false
   const ca = canonicalTerm(a, cs?.terms)
   const cb = canonicalTerm(b, cs?.terms)
+  if (!ca || !cb) return false
   if (isSubkind(ca, cb, cs, 4) || isSubkind(cb, ca, cs, 4)) return false
-  for (const g of MUTUAL_EXCLUSION_GROUPS) {
-    if ((g.has(a) || g.has(ca)) && (g.has(b) || g.has(cb))) return true
+  if (
+    ca === `non${cb}` ||
+    cb === `non${ca}` ||
+    ca === `in${cb}` ||
+    cb === `in${ca}` ||
+    ca === `im${cb}` ||
+    cb === `im${ca}`
+  ) {
+    return true
   }
-  return cs.antonymsOf(a).includes(b) || cs.areDisjoint(a, b)
+  if (cs.antonymsOf(a).includes(b) || cs.areDisjoint(a, b)) return true
+  if (isSubkind(ca, 'color', cs, 2) && isSubkind(cb, 'color', cs, 2)) return true
+  return false
 }
 
 // Preserve told entity casing ("Hugo", "Turku", "Maelle") across solver steps and verdicts!
@@ -601,7 +600,7 @@ function parseAnchorStep(anchor) {
   return m ? Number(m[1]) : null
 }
 
-function solveTemporal(subject, rel, object, facts, cs, prop = '', readingWords = []) {
+function solveTemporal(subject, rel, object, facts, cs, prop = '') {
   const s = canonicalTerm(subject, cs?.terms)
   const o = canonicalTerm(object, cs?.terms)
   const temporalEdges = facts.sessionFacts.filter(f => ['before', 'after', 'during', 'until'].includes(f.rel) && f.polarity > 0)
@@ -698,13 +697,7 @@ function solveTemporal(subject, rel, object, facts, cs, prop = '', readingWords 
     }
 
     // ToMi / Memory query: "Where was <subject> at the beginning / initially / originally?"
-    const lowRWords = (readingWords ?? []).map(w => String(w ?? '').toLowerCase())
-    const asksBeginning =
-      normalizeTerm(prop) === 'beginning' ||
-      lowRWords.includes('beginning') ||
-      lowRWords.includes('initially') ||
-      lowRWords.includes('originally') ||
-      (lowRWords.includes('first') && lowRWords[0] === 'where')
+    const asksBeginning = normalizeTerm(prop) === 'beginning'
     if (asksBeginning && s) {
       const hist = locHistory.get(s) ?? []
       if (hist.length > 0) {
@@ -911,7 +904,7 @@ function filterEventsObservedByAgent(sortedEvents, observerAgent, knownAgents, c
   return observed
 }
 
-function solveBelief(subject, rel, object, reasonState, facts, cs, {prop = '', readingWords = []} = {}) {
+function solveBelief(subject, rel, object, reasonState, facts, cs, {prop = '', nestedBeliefAgents = null} = {}) {
   const rs = ensureReasonState(reasonState)
   const activeAgent = rs.scope?.agent ? canonicalTerm(rs.scope.agent, cs?.terms) : null
   const anchorAgent = rs.scope?.anchor ? canonicalTerm(rs.scope.anchor, cs?.terms) : null
@@ -946,20 +939,12 @@ function solveBelief(subject, rel, object, reasonState, facts, cs, {prop = '', r
   } else if (activeAgent && propTerm && !sameTerm(activeAgent, propTerm, cs) && knownAgents.has(propTerm)) {
     outerAgent = activeAgent
     innerAgent = propTerm
-  } else if (readingWords.length) {
-    const mentionedAgents = []
-    for (const rw of readingWords) {
-      const cw = canonicalTerm(rw.replace(/(?:'s|’s)$/u, ''), cs?.terms)
-      if (cw && knownAgents.has(cw) && !mentionedAgents.some(a => sameTerm(a, cw, cs))) {
-        mentionedAgents.push(cw)
-      }
-    }
-    const beliefVerbCount = readingWords.filter(w =>
-      ['think', 'thinks', 'believe', 'believes', 'look', 'looks', 'search', 'searches'].includes(w.toLowerCase())
-    ).length
-    if (mentionedAgents.length >= 2 && beliefVerbCount >= 2) {
-      outerAgent = mentionedAgents[0]
-      innerAgent = mentionedAgents[1]
+  } else if (Array.isArray(nestedBeliefAgents) && nestedBeliefAgents.length >= 2) {
+    const candOuter = canonicalTerm(nestedBeliefAgents[0], cs?.terms)
+    const candInner = canonicalTerm(nestedBeliefAgents[1], cs?.terms)
+    if (candOuter && candInner && !sameTerm(candOuter, candInner, cs) && knownAgents.has(candOuter) && knownAgents.has(candInner)) {
+      outerAgent = candOuter
+      innerAgent = candInner
     }
   }
 
@@ -1097,46 +1082,39 @@ function solveBelief(subject, rel, object, reasonState, facts, cs, {prop = '', r
 
 // Graph solver (`rel.connected_to`): transitive reachability, weighted Dijkstra & unweighted BFS shortest-path length,
 // direct-edge adjacency, node degree / neighbor-count queries, and closed vertex-designator isolated nodes.
-function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWords = []} = {}) {
+function solveConnected(
+  subject,
+  rel,
+  object,
+  facts,
+  cs,
+  {prop = '', graphObjective = '', declaredNodes = [], explicitStepsUnit = false, isWhQuestion = false} = {}
+) {
   const s = canonicalTerm(subject, cs?.terms)
   const o = canonicalTerm(object, cs?.terms)
   const dispS = resolveDisplayTerm(s, subject, facts, cs)
   const dispO = resolveDisplayTerm(o, object, facts, cs)
   const connEdges = facts.sessionFacts.filter(f => f.rel === 'connected_to' && f.scope?.mode !== 'believe')
 
-  const lowR = (readingWords ?? []).map(w => String(w ?? '').toLowerCase())
-  const joinedR = lowR.join(' ')
-  const propLow = normalizeTerm(prop)
+  const propLow = String(prop ?? '').trim().toLowerCase().replace(/\s+/g, '_')
+  const rawObjMode = String(graphObjective ?? '').trim().toLowerCase().replace(/\s+/g, '_')
+  const objMode = rawObjMode || propLow
 
-  const asksShortestPath =
-    propLow === 'shortest_path' ||
-    propLow === 'shortest path' ||
-    propLow === 'distance' ||
-    ['hops', 'hop', 'steps', 'step', 'shortest', 'edges', 'length'].includes(propLow) ||
-    /\bshortest\s+path\b/.test(joinedR) ||
-    /\bminimum\s+(?:weight|distance|cost|hops|steps|edges)\b/.test(joinedR) ||
-    /\bhow\s+many\s+(?:hops|steps|edges)\b/.test(joinedR) ||
-    (lowR.includes('how') && lowR.includes('many') && lowR.some(w => ['hops', 'steps', 'distance'].includes(w))) ||
-    (/\bdistance\b/.test(joinedR) && Boolean(s && o))
-  const asksDistance = asksShortestPath
   const asksDegree =
-    propLow === 'degree' ||
-    /\bdegree\s+of\b/.test(joinedR) ||
-    /\bhow\s+many\s+(?:neighbors|neighbours)\b/.test(joinedR) ||
-    (/\bhow\s+many\s+(?:nodes|vertices|edges)\b/.test(joinedR) && !o)
-  const sDesig = parseEntityDesignator(subject)
-  const oDesig = parseEntityDesignator(object)
+    objMode === 'neighbor_degree' ||
+    objMode === 'degree'
+  const asksShortestPath =
+    !asksDegree &&
+    (objMode === 'min_hops' ||
+      objMode === 'min_weight' ||
+      objMode === 'shortest_path' ||
+      objMode === 'distance' ||
+      Boolean(isWhQuestion && s && o) ||
+      ['hops', 'hop', 'steps', 'step', 'shortest', 'edges', 'length'].includes(propLow))
   const asksDirectEdge =
     !asksShortestPath &&
     !asksDegree &&
-    (propLow === 'direct_edge' ||
-      propLow === 'direct edge' ||
-      /\b(?:an|direct)\s+edge\b/.test(joinedR) ||
-      /\bdirectly\s+connected\b/.test(joinedR) ||
-      /\badjacent\b/.test(joinedR) ||
-      (Boolean(sDesig && oDesig) &&
-        lowR.includes('connected') &&
-        !/\b(?:path|route|get|travel|reach|reachable|walk|fly)\b/.test(joinedR)))
+    objMode === 'direct_edge'
 
   if (!s || (!o && !asksDegree) || !connEdges.length) {
     return {
@@ -1154,11 +1132,14 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
   }
 
   const graphNodes = new Set()
+  const declaredNodeSet = new Set(
+    (declaredNodes ?? [])
+      .map(dn => canonicalTerm(String(dn ?? '').trim(), cs?.terms))
+      .filter(Boolean)
+  )
   const certainAdj = new Map()
   const uncertainAdj = new Map()
   const blockedDirect = new Set()
-  const desigHeadsInGraph = new Set()
-  let allEdgesAreDesignators = true
 
   const addAdj = (map, u, v, edge) => {
     if (!map.has(u)) map.set(u, [])
@@ -1168,14 +1149,6 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
   for (const e of connEdges) {
     graphNodes.add(e.subject)
     graphNodes.add(e.object)
-    const dS = parseEntityDesignator(e.rawSubject || e.subject)
-    const dO = parseEntityDesignator(e.rawObject || e.object)
-    if (dS && dO) {
-      desigHeadsInGraph.add(dS.head.toLowerCase())
-      desigHeadsInGraph.add(dO.head.toLowerCase())
-    } else {
-      allEdgesAreDesignators = false
-    }
     const isDirected = e.prop === 'directed' || e.prop === 'one_way'
     if (e.polarity < 0) {
       blockedDirect.add(`${e.subject}|${e.object}`)
@@ -1187,15 +1160,12 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
     if (!isDirected) addAdj(targetMap, e.object, e.subject, e)
   }
 
-  // In a closed indexed-vertex graph (`Node 0..N` / `Vertex 0..N`), an indexed vertex of the same designator head
-  // with 0 incident edges is an isolated vertex (degree 0, not open-world unknown).
-  const isKnownOrIsolatedDesignator = (term, desig) =>
-    graphNodes.has(term) ||
-    Boolean(allEdgesAreDesignators && desig && desigHeadsInGraph.size === 1 && desigHeadsInGraph.has(desig.head.toLowerCase()))
+  // Strictly check seen `graphNodes` or explicitly `declaredNodes` — NEVER invent isolated nodes by prefix-matching!
+  const isKnownOrDeclaredNode = term => Boolean(term && (graphNodes.has(term) || declaredNodeSet.has(term)))
 
-  // Mode A: Node Degree / Neighbor-Count Query
+  // Mode A: Node Degree / Neighbor-Count Query (`neighbor_degree`)
   if (asksDegree) {
-    if (!isKnownOrIsolatedDesignator(s, sDesig)) {
+    if (!isKnownOrDeclaredNode(s)) {
       return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'connected_to', subject: s, object: '', displaySubject: dispS, displayObject: '', steps: [], sources: ['session']}
     }
     const uniqueNeighbors = new Set()
@@ -1213,6 +1183,7 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
       values: [String(deg)],
       degree: deg,
       graphMode: 'degree',
+      graphObjective: 'neighbor_degree',
       polarity: 1,
       op: 'check',
       rel: 'connected_to',
@@ -1225,13 +1196,14 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
     }
   }
 
-  // Mode B: Direct-Edge Existence Query
+  // Mode B: Direct-Edge Existence Query (`direct_edge`)
   if (asksDirectEdge) {
     const directHit = (certainAdj.get(s) ?? []).find(x => sameTerm(x.to, o, cs) && !blockedDirect.has(`${s}|${x.to}`))
     if (directHit) {
       return {
         verdict: 'yes',
         graphMode: 'direct_edge',
+        graphObjective: 'direct_edge',
         polarity: 1,
         op: 'check',
         rel: 'connected_to',
@@ -1245,10 +1217,11 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
         sources: ['session']
       }
     }
-    if (isKnownOrIsolatedDesignator(s, sDesig) && isKnownOrIsolatedDesignator(o, oDesig)) {
+    if (isKnownOrDeclaredNode(s) && isKnownOrDeclaredNode(o)) {
       return {
         verdict: 'no',
         graphMode: 'direct_edge',
+        graphObjective: 'direct_edge',
         polarity: -1,
         op: 'check',
         rel: 'connected_to',
@@ -1260,12 +1233,12 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
         sources: ['session']
       }
     }
-    return {verdict: 'unknown', graphMode: 'direct_edge', polarity: 0, op: 'check', rel: 'connected_to', subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: ['session']}
+    return {verdict: 'unknown', graphMode: 'direct_edge', graphObjective: 'direct_edge', polarity: 0, op: 'check', rel: 'connected_to', subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: ['session']}
   }
 
-  // Mode C: Dijkstra Weighted / Unweighted Shortest-Path Solver
+  // Mode C: Dijkstra Weighted / Unweighted Shortest-Path & Reachability Solver (`min_hops` | `min_weight` | `reachable_path`)
   const dijkstra = includeUncertain => {
-    if (sameTerm(s, o, cs) && isKnownOrIsolatedDesignator(s, sDesig)) {
+    if (sameTerm(s, o, cs) && isKnownOrDeclaredNode(s)) {
       return {node: s, nodes: [s], edges: [], cost: 0}
     }
     const dist = new Map([[s, 0]])
@@ -1281,7 +1254,8 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
       ]
       for (const {to, edge, weight} of neighbors) {
         if (blockedDirect.has(`${cur.node}|${to}`)) continue
-        const nextCost = Math.round((cur.cost + weight) * 1e6) / 1e6
+        const stepCost = objMode === 'min_hops' ? 1 : weight
+        const nextCost = Math.round((cur.cost + stepCost) * 1e6) / 1e6
         if (nextCost < (dist.get(to) ?? Infinity)) {
           dist.set(to, nextCost)
           pq.push({node: to, nodes: [...cur.nodes, to], edges: [...cur.edges, edge], cost: nextCost})
@@ -1294,12 +1268,10 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
   const certainPath = dijkstra(false)
   if (certainPath) {
     const pathNodes = certainPath.nodes.map(n => resolveDisplayTerm(n, '', facts, cs))
-    const hasWeights = certainPath.edges.some(e => Number.isFinite(e.edgeWeight))
+    const hasWeights = objMode !== 'min_hops' && certainPath.edges.some(e => Number.isFinite(e.edgeWeight))
     const distanceVal = hasWeights ? certainPath.cost : certainPath.edges.length
     if (asksShortestPath) {
-      const explicitStepsUnit =
-        !hasWeights && !propLow && /\bsteps?\b/.test(joinedR) && !/\bshortest\s+path\b/.test(joinedR)
-      const valStr = explicitStepsUnit
+      const valStr = !hasWeights && explicitStepsUnit
         ? `${distanceVal} ${distanceVal === 1 ? 'step' : 'steps'}`
         : String(distanceVal)
       return {
@@ -1308,6 +1280,7 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
         values: [valStr],
         asksDistance: true,
         graphMode: 'shortest_path',
+        graphObjective: hasWeights ? 'min_weight' : 'min_hops',
         shortestDistance: distanceVal,
         hopCount: certainPath.edges.length,
         pathNodes,
@@ -1358,8 +1331,8 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
     }
   }
 
-  // If either endpoint was never mentioned in an open-world named graph, reachability is genuinely unknown!
-  if (!isKnownOrIsolatedDesignator(s, sDesig) || !isKnownOrIsolatedDesignator(o, oDesig)) {
+  // If either endpoint was never mentioned in an open-world named graph (and not in `declaredNodes`), reachability is genuinely unknown!
+  if (!isKnownOrDeclaredNode(s) || !isKnownOrDeclaredNode(o)) {
     return {
       verdict: 'unknown',
       polarity: 0,
@@ -1380,7 +1353,7 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
   )
   return {
     verdict: 'no',
-    ...(asksDistance ? {asksDistance: true} : {}),
+    ...(asksShortestPath ? {asksDistance: true} : {}),
     polarity: -1,
     op: 'check',
     rel: 'connected_to',
@@ -1710,8 +1683,9 @@ function deriveForwardRuleFacts(s, ancestors, facts, cs, maxRounds = 6) {
   return derivedEdges
 }
 
-function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false, {prop = '', readingWords = []} = {}) {
-  const s = canonicalTerm(subject, cs?.terms)
+function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false, {prop = '', strictRuleWorld = false} = {}) {
+  const rawCleanSubj = String(subject ?? '').replace(/^(?:my|our)\s+/i, '').trim()
+  const s = canonicalTerm(rawCleanSubj || subject, cs?.terms)
   const o = canonicalTerm(object, cs?.terms)
   const ancestors = getAncestors(s, facts, cs, 6)
   const forwardDerived = deriveForwardRuleFacts(s, ancestors, facts, cs)
@@ -1723,10 +1697,10 @@ function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false, {
   )
 
   if (rel === 'at_loc' && facts.sessionFacts.some(f => f.rel === 'moves_to' && f.polarity > 0 && sameTerm(f.subject, s, cs))) {
-    return solveTemporal(s, rel, o, facts, cs, prop, readingWords)
+    return solveTemporal(s, rel, o, facts, cs, prop)
   }
 
-  // Open WH query ("What is a seat used for?", "Where is the flowerpot?")
+  // Open WH query ("What is a seat used for?", "Where is the flowerpot?", "What is my favourite drink?")
   const openObj = !o || sameTerm(s, o, cs)
   if (openObj && ['used_for', 'at_loc', 'made_of', 'capable_of', 'has_part', 'has_prop', 'is_a'].includes(rel)) {
     const hits = []
@@ -1736,7 +1710,7 @@ function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false, {
       for (const e of getAllEdgesFor(anc.term, rel, facts, cs)) {
         if (e.polarity <= 0) continue
         if (rel === 'at_loc' && anc.dist > 0 && e.origin === 'commonsense' && (sessionNamedOnly || isGeoPlace)) continue
-        hits.push({val: String(e.object ?? '').trim(), tier: TIER_RANK[e.origin] ?? 1, dist: anc.dist, weight: e.weight ?? 1, edge: e})
+        hits.push({val: String(e.rawObject || e.object || '').trim(), tier: edgeTier(e), dist: anc.dist, weight: e.weight ?? 1, edge: e})
       }
     }
     if (hits.length) {
@@ -1808,11 +1782,13 @@ function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false, {
   const hasExplicitPositiveRuleDerivation = forwardDerived.some(
     d => (d.rel === rel || (rel === 'has_prop' && d.rel === 'is_a')) && d.polarity > 0 && d.universal && sameTerm(d.object, o, cs)
   )
-  const lowRWords = (readingWords ?? []).map(w => String(w ?? '').toLowerCase())
   const isStrictFormalRuleWorld =
-    lowRWords.includes('rules') ||
-    (lowRWords.includes('true') && lowRWords.includes('false') && lowRWords.includes('unknown')) ||
-    facts.sessionFacts.some(f => Array.isArray(f.antecedents) && f.antecedents.length >= 2)
+    Boolean(strictRuleWorld) ||
+    facts.sessionFacts.some(
+      f =>
+        (Array.isArray(f.antecedents) && f.antecedents.length >= 1) ||
+        (isUniversalEdge(f) && !sameTerm(f.subject, s, cs) && /^(?:all|every|each|any|no)\b/i.test(String(f.rawSubject || '')))
+    )
 
   const candidates = []
   const partialCandidates = []
@@ -2252,7 +2228,7 @@ export async function resolveReasonAssertFromClause({
     }
   }
 
-  const {relationalPair, embeddedClaim} = extractFramingAndRelationalTarget(reading)
+  const {relationalPair, embeddedClaim, graphQuery} = extractFramingAndRelationalTarget(reading)
   const isMetaSpan = async val => {
     const clean = String(val ?? '').replace(/^(?:the|a|an|those|these|this|that)\s+/i, '').trim().toLowerCase()
     if (!clean) return true
@@ -2489,7 +2465,7 @@ export async function resolveReasonQueryFromClause({
     return liveTerms.has(clean) || (canon ? liveTerms.has(canon) : false)
   }
 
-  const {relationalPair, embeddedClaim} = extractFramingAndRelationalTarget(reading)
+  const {relationalPair, embeddedClaim, graphQuery} = extractFramingAndRelationalTarget(reading)
   const isMetaSpan = async val => {
     const clean = String(val ?? '').replace(/^(?:the|a|an|those|these|this|that)\s+/i, '').trim().toLowerCase()
     if (!clean) return true
@@ -2597,12 +2573,49 @@ export async function resolveReasonQueryFromClause({
     }
   }
 
+  if (graphQuery?.objective === 'neighbor_degree' && graphQuery.nodeTarget && (!resolvedSubject || await isFramingOrInvalid(resolvedSubject))) {
+    resolutions.push({
+      slot: 'subject',
+      from: resolvedSubject,
+      to: graphQuery.nodeTarget,
+      evidence: 'strong:graph-degree-node-target'
+    })
+    resolvedSubject = graphQuery.nodeTarget
+  }
+
+  // Project initial-location temporal anchor (`at the beginning` / `initially` / `originally` / `where ... first`)
+  // and 2nd-order epistemic clause subjects strictly from `syntactic-chunk` clauses in `reading` (zero raw `readingWords` forwarding!).
+  const rClauses = extractReadingClauses(reading)
+  if (!resolvedProp) {
+    const asksInit = rClauses.some(cl =>
+      cl.complements.some(c =>
+        (c.words ?? []).some(w => ['beginning', 'initially', 'originally'].includes(w.toLowerCase()))
+      ) ||
+      (WH_WORDS.has(cl.subjectNP?.rawTokens?.[0]?.toLowerCase() ?? '') &&
+        cl.complements.some(c => (c.words ?? []).some(w => w.toLowerCase() === 'first')))
+    )
+    if (asksInit) resolvedProp = 'beginning'
+  }
+  const epistemicSubjects = []
+  for (const cl of rClauses) {
+    if (['think', 'believe', 'look', 'search'].includes(cl.verbLemma) && cl.subjectNP) {
+      const sRaw = cl.subjectNP.rawText?.trim() ?? ''
+      if (sRaw && !WH_WORDS.has(sRaw.toLowerCase()) && !epistemicSubjects.some(x => x.toLowerCase() === sRaw.toLowerCase())) {
+        epistemicSubjects.push(sRaw)
+      }
+    }
+  }
+
   return {
     op,
     rel: resolvedRel,
     subject: resolvedSubject,
     object: resolvedObject,
     prop: resolvedProp,
+    graphObjective: graphQuery?.objective || '',
+    explicitStepsUnit: Boolean(graphQuery?.explicitStepsUnit),
+    nestedBeliefAgents: epistemicSubjects.length >= 2 ? epistemicSubjects.slice(0, 2) : null,
+    strictRuleWorld: Boolean(embeddedClaim?.isTruthFrame),
     queryNegated,
     resolutions
   }
@@ -2616,7 +2629,11 @@ export function solveReasonQuery(
     knowledgeFacts = [],
     isWhQuestion = false,
     sessionState = null,
-    readingWords = [],
+    graphObjective = '',
+    declaredNodes = null,
+    explicitStepsUnit = false,
+    nestedBeliefAgents = null,
+    strictRuleWorld = false,
     queryNegated = false
   } = {}
 ) {
@@ -2626,6 +2643,7 @@ export function solveReasonQuery(
   const object = args.object ?? ''
   const prop = args.prop ?? ''
   const facts = collectFacts(reasonState, knowledgeFacts, cs, sessionState)
+  const effDeclaredNodes = Array.isArray(declaredNodes) ? declaredNodes : activeDeclaredEntities(sessionState)
 
   const finalizeVerdict = res => {
     if (!res) return res
@@ -2650,7 +2668,17 @@ export function solveReasonQuery(
     return out
   }
 
-  if (rel === 'connected_to') return finalizeVerdict(solveConnected(subject, rel, object, facts, cs, {prop, readingWords}))
+  if (rel === 'connected_to') {
+    return finalizeVerdict(
+      solveConnected(subject, rel, object, facts, cs, {
+        prop,
+        graphObjective: graphObjective || args.graphObjective || '',
+        declaredNodes: effDeclaredNodes,
+        explicitStepsUnit: Boolean(explicitStepsUnit || args.explicitStepsUnit),
+        isWhQuestion
+      })
+    )
+  }
   if (rel === 'antonym_of') return finalizeVerdict(solveAntonym(subject, object, facts, cs, isWhQuestion))
 
   // Check kinship & 2D spatial composition when premises + query carry kinship or spatial structure
@@ -2671,20 +2699,18 @@ export function solveReasonQuery(
     facts.sessionFacts.some(f => f.rel === 'more_than' || f.rel === 'less_than')
   ) {
     const candComp = lookupComparativeAxis(object || prop)
-    if (
-      candComp &&
-      candComp.primaryAxis !== (object || prop).toLowerCase() &&
-      (!readingWords.length ||
-        !facts.sessionFacts.some(f =>
-          readingWords.some(w => sameTerm(w, f.subject, cs) || sameTerm(w, f.object, cs))
-        ))
-    ) {
+    const subjClean = String(subject ?? '').trim().toLowerCase()
+    const hasNamedEntityInQuery =
+      Boolean(subjClean) &&
+      !WH_WORDS.has(subjClean) &&
+      facts.sessionFacts.some(f => sameTerm(subjClean, f.subject, cs) || sameTerm(subjClean, f.object, cs))
+    if (candComp && candComp.primaryAxis !== (object || prop).toLowerCase() && !hasNamedEntityInQuery) {
       return finalizeVerdict(solveComparative('', 'more_than', '', object || prop, facts, cs, true))
     }
   }
 
-  if (op === 'temporal') return finalizeVerdict(solveTemporal(subject, rel, object, facts, cs, prop, readingWords))
-  if (op === 'belief') return finalizeVerdict(solveBelief(subject, rel, object, reasonState, facts, cs, {prop, readingWords}))
+  if (op === 'temporal') return finalizeVerdict(solveTemporal(subject, rel, object, facts, cs, prop))
+  if (op === 'belief') return finalizeVerdict(solveBelief(subject, rel, object, reasonState, facts, cs, {prop, nestedBeliefAgents}))
   if (op === 'deontic') {
     const s = canonicalTerm(subject, cs?.terms)
     const o = canonicalTerm(object, cs?.terms)
@@ -2695,7 +2721,7 @@ export function solveReasonQuery(
     if (pos && neg) return finalizeVerdict({verdict: 'contradiction', polarity: 0, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']})
     return finalizeVerdict({verdict: pos ? 'yes' : 'no', polarity: pos ? 1 : -1, deontic: hits[0].deontic, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']})
   }
-  return finalizeVerdict({...solveDeductive(subject, rel, object, facts, cs, isWhQuestion, {prop, readingWords}), op})
+  return finalizeVerdict({...solveDeductive(subject, rel, object, facts, cs, isWhQuestion, {prop, strictRuleWorld}), op})
 }
 
 function parseClockOrDurationOperand(opnd) {
