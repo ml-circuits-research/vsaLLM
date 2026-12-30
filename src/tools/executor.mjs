@@ -5,7 +5,9 @@
 
 import {wire, atom, str, ref, get} from '../vsa/wires.mjs'
 import {WH_WORDS, ANAPHOR_WORDS} from '../kb/grammar.mjs'
+import {unitDimensionOf} from '../kb/units.mjs'
 import {extractCoordinatedEndpoints} from '../cognitive/reading.mjs'
+import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
 import {
   executeSessionRemember,
   executeSessionOfferCorrection,
@@ -22,34 +24,135 @@ import {
   applyReasonAssert,
   applyReasonKb,
   solveReasonQuery,
-  computeReasonCalc
+  computeReasonCalc,
+  resolveReasonAssertFromClause,
+  resolveReasonQueryFromClause,
+  validateReasonCalcBinding
 } from './reasoning.mjs'
-import {executeReasonRender} from './render.mjs'
+import {executeReasonRender, appendCleanParenthetical} from './render.mjs'
 import {executeDialogSay} from './converse.mjs'
 
 const OUTCOME_STATUSES = new Set(['found', 'miss', 'contradiction', 'ambiguous', 'pending', 'rejected'])
 const QUANTITY_PRODUCER_OPS = new Set(['tool.session-recall', 'tool.knowledge-get', 'tool.reason-calc'])
 
-function buildQuantityValueWire(stepNumber, callId, quantity, {leftRef = '', rightRef = '', wireById = null} = {}) {
+function attachPayload(w, payload) {
+  Object.defineProperty(w, 'payload', {
+    value: payload,
+    enumerable: false,
+    configurable: true
+  })
+  return w
+}
+
+function lemmaToken(raw) {
+  const clean = String(raw ?? '').trim().toLowerCase()
+  if (!clean) return ''
+  const forms = lemmatiseWord(clean)
+  return forms.length > 1 ? forms[1] : forms[0] ?? clean
+}
+
+function findMatchingLiteralIdInPool(rawPhrase, wireById) {
+  if (!rawPhrase || !wireById) return 'arg.none'
+  const clean = String(rawPhrase).trim().toLowerCase()
+  if (!clean || ['visitor', 'user', 'assistant'].includes(clean)) return 'arg.none'
+  const cleanLem = clean.split(/\s+/).map(lemmaToken).join(' ')
+  for (const [id, w] of wireById.entries()) {
+    if (w?.type !== 'vm.value' || w.slots?.some(([k]) => k === 'register')) continue
+    const txt = String(get(w, 'text') ?? '').trim().toLowerCase()
+    if (!txt) continue
+    if (txt === clean || txt.split(/\s+/).map(lemmaToken).join(' ') === cleanLem) return id
+  }
+  // Secondary check: trailing proper token of compound role ("Team Nuc" -> "Nuc")
+  const toks = clean.split(/\s+/).filter(Boolean)
+  if (toks.length === 2 && !/^\d+$/.test(toks[1])) {
+    for (const [id, w] of wireById.entries()) {
+      if (w?.type !== 'vm.value' || w.slots?.some(([k]) => k === 'register')) continue
+      const txt = String(get(w, 'text') ?? '').trim().toLowerCase()
+      if (txt === toks[1]) return id
+    }
+  }
+  return 'arg.none'
+}
+
+function buildQuantityValueWire(
+  stepNumber,
+  callId,
+  quantity,
+  {leftRef = '', rightRef = '', wireById = null, call = null} = {}
+) {
   const valId = `v${stepNumber}`
   const subj = String(quantity.subject ?? '')
+  const amtNum = Number(quantity.amount)
   const amtStr = String(quantity.amount)
   const unitStr = String(quantity.unit ?? '')
   const srcStr = String(quantity.source ?? 'calculator')
   const summary = [subj, amtStr, unitStr].filter(Boolean).join(' ')
+
+  let subjRef = 'arg.none'
+  if (call?.type === 'tool.session-recall' && call.args?.role && call.args.role !== 'arg.none') {
+    const rId = String(call.args.role).replace(/^@/, '')
+    if (wireById?.has(rId)) subjRef = rId
+  }
+  if (subjRef === 'arg.none' && subj) {
+    subjRef = findMatchingLiteralIdInPool(subj, wireById)
+  }
+  if (subjRef === 'arg.none' && call?.type === 'tool.reason-calc' && wireById) {
+    const lWire = leftRef ? wireById.get(leftRef) : null
+    const rWire = rightRef ? wireById.get(rightRef) : null
+    const lSubj = lWire?.type === 'value.quantity' ? get(lWire, 'subjRef', 'arg.none') : 'arg.none'
+    const rSubj = rWire?.type === 'value.quantity' ? get(rWire, 'subjRef', 'arg.none') : 'arg.none'
+    if (lSubj !== 'arg.none' && rSubj === 'arg.none') subjRef = lSubj
+    else if (rSubj !== 'arg.none' && lSubj === 'arg.none') subjRef = rSubj
+  }
+
+  const predRef = unitStr && unitStr !== 'clock' ? findMatchingLiteralIdInPool(unitStr, wireById) : 'arg.none'
+  const unitDim = unitDimensionOf({scale: quantity.scale || '', unit: unitStr})
+  const semCat =
+    unitDim === 'clock'
+      ? 'time'
+      : unitDim === 'currency'
+        ? 'money'
+        : unitDim === 'duration'
+          ? 'duration'
+          : 'quantity'
+  const qRole =
+    call?.type === 'tool.reason-calc'
+      ? 'asked'
+      : stepNumber === 1
+        ? 'target_a'
+        : stepNumber === 2
+          ? 'target_b'
+          : 'subject'
+
+  const validLeft = leftRef && (!wireById || wireById.has(leftRef)) ? leftRef : 'arg.none'
+  const validRight = rightRef && (!wireById || wireById.has(rightRef)) ? rightRef : 'arg.none'
+
   const slots = [
     ref('by', callId),
-    str('summary', summary),
-    str('subject', subj),
-    atom('amount', amtStr),
-    str('unit', unitStr),
-    str('source', srcStr)
+    ref('subjRef', !wireById || subjRef === 'arg.none' || wireById.has(subjRef) ? subjRef : 'arg.none'),
+    ref('objRef', 'arg.none'),
+    ref('predRef', !wireById || predRef === 'arg.none' || wireById.has(predRef) ? predRef : 'arg.none'),
+    atom('qRole', qRole),
+    atom('semCat', semCat),
+    atom('unitDim', unitDim),
+    atom('polarity', amtNum < 0 ? 'neg' : 'pos'),
+    atom('rank', 'latest'),
+    ...(quantity.op ? [atom('op', String(quantity.op))] : []),
+    ref('left', validLeft),
+    ref('right', validRight),
+    atom('tie', quantity.tie ? 'true' : 'false')
   ]
-  if (quantity.op) slots.push(atom('op', String(quantity.op)))
-  if (leftRef && (!wireById || wireById.has(leftRef))) slots.push(ref('left', leftRef))
-  if (rightRef && (!wireById || wireById.has(rightRef))) slots.push(ref('right', rightRef))
-  if (quantity.tie !== undefined) slots.push(atom('tie', quantity.tie ? 'true' : 'false'))
-  return wire(valId, 'value.quantity', ...slots)
+
+  return attachPayload(wire(valId, 'value.quantity', ...slots), {
+    summary,
+    subject: subj,
+    amount: amtNum,
+    unit: unitStr,
+    scale: quantity.scale || '',
+    source: srcStr,
+    ...(quantity.op ? {op: String(quantity.op)} : {}),
+    ...(quantity.tie !== undefined ? {tie: Boolean(quantity.tie)} : {})
+  })
 }
 
 export function buildExecutionWires(stepNumber, call, outcome, {wireById = null} = {}) {
@@ -112,7 +215,8 @@ export function buildExecutionWires(stepNumber, call, outcome, {wireById = null}
       buildQuantityValueWire(stepNumber, callId, outcome.quantity, {
         leftRef: leftArg,
         rightRef: rightArg,
-        wireById
+        wireById,
+        call
       })
     )
   }
@@ -148,38 +252,45 @@ export async function executeSelectedTool(
     if (!w) return String(id)
     if (w.type === 'vm.value') return String(get(w, 'text') ?? '')
     if (w.type === 'value.quantity') {
+      const p = w.payload
+      if (p) return [p.amount, p.unit].filter(x => x !== undefined && x !== '').join(' ')
       return [get(w, 'amount'), get(w, 'unit')].filter(Boolean).join(' ')
     }
     if (w.type?.startsWith('wm.')) {
+      const p = w.payload
+      if (p) {
+        return String(p.label || p.answer || p.value || p.spanLabel || p.subject || p.owner || id)
+      }
       return String(get(w, 'label') || get(w, 'answer') || get(w, 'value') || get(w, 'spanLabel') || get(w, 'subject') || id)
     }
     return String(get(w, 'name') || get(w, 'text') || id)
   }
 
-  // Read structured `@v*` (`value.quantity`) operands directly from typed wire slots / `rs.values` — NEVER scraping prose!
+  // Read structured `@v*` (`value.quantity`) operands directly from typed `rs.values` / non-enumerable `w.payload` — NEVER scraping prose!
   const resolveCalcOperand = (rawId, curRs) => {
     const id = stripAt(rawId)
     if (!id || id === 'arg.none') return ''
     const stored = curRs?.values?.[id]
     const w = wireById.get(id)
     if (stored || w?.type === 'value.quantity') {
-      const amt = stored ? stored.amount : Number(get(w, 'amount'))
-      const unit = stored ? stored.unit : String(get(w, 'unit') ?? '')
-      const subject = stored ? stored.subject : String(get(w, 'subject') ?? '')
-      const source = stored ? stored.source : String(get(w, 'source') ?? 'calculator')
+      const p = w?.payload ?? null
+      const amt = stored ? stored.amount : p ? Number(p.amount) : Number(get(w, 'amount'))
+      const unit = stored ? stored.unit : p ? String(p.unit ?? '') : String(get(w, 'unit') ?? '')
+      const subject = stored ? stored.subject : p ? String(p.subject ?? '') : String(get(w, 'subject') ?? '')
+      const source = stored ? stored.source : p ? String(p.source ?? 'calculator') : String(get(w, 'source') ?? 'calculator')
       return {
         isStructuredQuantity: true,
         wireId: id,
         value: amt,
         amount: amt,
         unit,
-        scale: stored?.scale ?? undefined,
+        scale: stored?.scale ?? p?.scale ?? undefined,
         subject,
         source,
         citations: stored?.citations ?? (source && source !== 'calculator' ? [source] : []),
         clockMeta: stored?.clockMeta ?? null,
         traceStep: stored?.traceStep ?? (subject ? `${subject}: ${amt}${unit && unit !== 'clock' ? ' ' + unit : ''}` : `${amt}${unit && unit !== 'clock' ? ' ' + unit : ''}`),
-        tie: stored?.tie
+        tie: stored?.tie ?? p?.tie
       }
     }
     return resolveWireText(id)
@@ -251,9 +362,24 @@ export async function executeSelectedTool(
       break
     }
     case 'tool.reason-assert': {
-      let subj = resolveWireText(call.args?.subject)
-      const obj = resolveWireText(call.args?.object)
-      const prop = call.args?.prop && call.args.prop !== 'arg.none' ? resolveWireText(call.args.prop) : ''
+      const rawSubjHint = resolveWireText(call.args?.subject)
+      const rawObjHint = resolveWireText(call.args?.object)
+      const rawPropHint = call.args?.prop && call.args.prop !== 'arg.none' ? resolveWireText(call.args.prop) : ''
+      const resolvedAssert = resolveReasonAssertFromClause({
+        rel: call.args?.rel,
+        polarity: call.args?.polarity,
+        weight: call.args?.weight,
+        subject: rawSubjHint,
+        object: rawObjHint,
+        prop: rawPropHint,
+        reading,
+        reasonState: rs,
+        sessionState,
+        cs: kb?.commonsense
+      })
+      let subj = resolvedAssert.subject
+      const obj = resolvedAssert.object
+      const prop = resolvedAssert.prop
       if (!subj || !obj) {
         outcome = {status: 'rejected', reason: 'missing-assert-subject-or-object', origin: 'tool.reason-assert'}
       } else {
@@ -264,9 +390,9 @@ export async function executeSelectedTool(
           if (latestRole?.role) subj = latestRole.role
         }
         // Preserve coordinated second endpoints ("A is connected to B and C" -> both (A,B) and (A,C)!)
-        const relClean = String(call.args?.rel ?? '').replace(/^rel\./, '')
+        const relClean = String(resolvedAssert.rel ?? '').replace(/^rel\./, '')
         const endpoints =
-          relClean === 'connected_to' || /\s+and\s+/i.test(obj)
+          !resolvedAssert.antecedents && (relClean === 'connected_to' || /\s+and\s+/i.test(obj))
             ? extractCoordinatedEndpoints(reading, obj)
             : [obj]
         const targetObjs = endpoints.length ? endpoints : [obj]
@@ -277,12 +403,14 @@ export async function executeSelectedTool(
           const res = applyReasonAssert(
             rs,
             {
-              rel: call.args?.rel,
-              polarity: call.args?.polarity,
-              weight: call.args?.weight,
+              rel: resolvedAssert.rel,
+              polarity: resolvedAssert.polarity,
+              weight: resolvedAssert.weight,
               subject: subj,
               object: singleObj,
-              ...(prop ? {prop} : {})
+              ...(prop ? {prop} : {}),
+              ...(resolvedAssert.antecedents ? {antecedents: resolvedAssert.antecedents} : {}),
+              ...(resolvedAssert.targetEntity ? {targetEntity: resolvedAssert.targetEntity} : {})
             },
             {cs: kb?.commonsense, turn: turnIndex}
           )
@@ -293,7 +421,7 @@ export async function executeSelectedTool(
 
         // Retract any superseded `sessionState.facts` entry on world-scope positive place/work/schedule assertions!
         const retractedFactIds = []
-        if ((rs.scope?.mode ?? 'world') === 'world' && String(call.args?.polarity ?? 'mod.pos') !== 'mod.neg') {
+        if ((rs.scope?.mode ?? 'world') === 'world' && String(resolvedAssert.polarity ?? 'mod.pos') !== 'mod.neg') {
           const effSubj = addedPremises[0]?.rawSubject || subj
           for (const f of sessionState?.facts ?? []) {
             if (!f || f.retracted || !f.role) continue
@@ -312,6 +440,13 @@ export async function executeSelectedTool(
           duplicate: anyDuplicate && addedPremises.length <= 1,
           items: addedPremises,
           ...(retractedFactIds.length ? {retractedFactIds} : {}),
+          originalHints: {
+            rel: call.args?.rel,
+            subject: rawSubjHint,
+            object: rawObjHint,
+            ...(rawPropHint ? {prop: rawPropHint} : {})
+          },
+          ...(resolvedAssert.resolutions.length ? {resolutions: resolvedAssert.resolutions} : {}),
           origin: 'tool.reason-assert'
         }
       }
@@ -334,9 +469,23 @@ export async function executeSelectedTool(
       break
     }
     case 'tool.reason-query': {
-      const subj = resolveWireText(call.args?.subject)
-      const obj = call.args?.object && call.args.object !== 'arg.none' ? resolveWireText(call.args.object) : ''
-      const prop = call.args?.prop && call.args.prop !== 'arg.none' ? resolveWireText(call.args.prop) : ''
+      const rawSubjHint = resolveWireText(call.args?.subject)
+      const rawObjHint = call.args?.object && call.args.object !== 'arg.none' ? resolveWireText(call.args.object) : ''
+      const rawPropHint = call.args?.prop && call.args.prop !== 'arg.none' ? resolveWireText(call.args.prop) : ''
+      const resolvedQuery = resolveReasonQueryFromClause({
+        op: call.args?.op,
+        rel: call.args?.rel,
+        subject: rawSubjHint,
+        object: rawObjHint,
+        prop: rawPropHint,
+        reading,
+        reasonState: rs,
+        sessionState,
+        cs: kb?.commonsense
+      })
+      const subj = resolvedQuery.subject
+      const obj = resolvedQuery.object
+      const prop = resolvedQuery.prop
       const rWords = Array.isArray(reading)
         ? reading.flatMap(r => (r?.sourceOrder ?? []).map(o => String(o?.value ?? '')))
         : []
@@ -344,8 +493,15 @@ export async function executeSelectedTool(
       const kFacts = typeof workingMemory?.knowledgeFacts === 'function' ? workingMemory.knowledgeFacts() : []
       const solved = solveReasonQuery(
         rs,
-        {op: call.args?.op, rel: call.args?.rel, subject: subj, object: obj, prop},
-        {cs: kb?.commonsense, knowledgeFacts: kFacts, isWhQuestion, sessionState, readingWords: rWords}
+        {op: resolvedQuery.op, rel: resolvedQuery.rel, subject: subj, object: obj, prop},
+        {
+          cs: kb?.commonsense,
+          knowledgeFacts: kFacts,
+          isWhQuestion,
+          sessionState,
+          readingWords: rWords,
+          queryNegated: resolvedQuery.queryNegated
+        }
       )
       const verdictId = `verdict.${stepNumber}`
       rs = {...rs, verdicts: {...rs.verdicts, [verdictId]: solved}, lastSubject: subj || rs.lastSubject}
@@ -362,6 +518,14 @@ export async function executeSelectedTool(
         count: solved.values?.length ?? (status === 'found' ? 1 : 0),
         items: [solved],
         sources: solved.sources ?? [],
+        originalHints: {
+          op: call.args?.op,
+          rel: call.args?.rel,
+          subject: rawSubjHint,
+          ...(rawObjHint ? {object: rawObjHint} : {}),
+          ...(rawPropHint ? {prop: rawPropHint} : {})
+        },
+        ...(resolvedQuery.resolutions.length ? {resolutions: resolvedQuery.resolutions} : {}),
         origin: 'tool.reason-query'
       }
       break
@@ -369,7 +533,18 @@ export async function executeSelectedTool(
     case 'tool.reason-calc': {
       const opA = resolveCalcOperand(call.args?.a, rs)
       const opB = resolveCalcOperand(call.args?.b, rs)
-      const calc = computeReasonCalc(call.args?.op, opA, opB)
+      const bindingCheck = validateReasonCalcBinding({
+        opRaw: call.args?.op,
+        rawIdA: call.args?.a,
+        rawIdB: call.args?.b,
+        opA,
+        opB,
+        wireById,
+        reading
+      })
+      const calc = bindingCheck.ok
+        ? computeReasonCalc(call.args?.op, opA, opB)
+        : {ok: false, error: bindingCheck.error}
       if (!calc.ok) {
         outcome = {status: 'rejected', reason: calc.error, origin: 'tool.reason-calc'}
       } else {
@@ -404,9 +579,9 @@ export async function executeSelectedTool(
             ? calc.tie && calc.tiedSubjects?.length === 2
               ? `${calc.op}(${fmtOpnd(opA, leftRec)}, ${fmtOpnd(opB, rightRec)}) = ${calc.text}`
               : `${calc.op}(${fmtOpnd(opA, leftRec)}, ${fmtOpnd(opB, rightRec)}) → ${calc.text}`
-            : `${fmtOpnd(opA, leftRec)} ${stepSym} ${fmtOpnd(opB, rightRec)} = ${calc.text}`
+            : `${fmtOpnd(opA, leftRec)} ${stepSym} ${fmtOpnd(opB, rightRec)} = ${calc.text.replace(/\.\s*$/, '')}`
         const chainNotes = [...new Set([...priorNotes, curNote])]
-        const explainText = `${calc.text} (${chainNotes.join('; ')})`
+        const explainText = appendCleanParenthetical(calc.text, chainNotes.join('; ')).replace(/\.\s*$/, '')
         const effSources = calc.sources?.length ? calc.sources : ['calculator']
         const effCitations = calc.citations ?? []
         const quantityMeta = calc.quantity

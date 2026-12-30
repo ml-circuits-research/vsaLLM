@@ -30,6 +30,27 @@ function cleanRenderedEntityName(raw) {
   return toks.join(' ')
 }
 
+// Attach trailing parenthetical provenance/explanation cleanly without double periods `. (...).`
+// or stacked colliding parentheticals `(...) (...)`.
+export function appendCleanParenthetical(leadSentence, noteText) {
+  const base = String(leadSentence ?? '').trim()
+  const cleanNote = String(noteText ?? '').trim().replace(/^[.;,\s]+|[.\s]+$/g, '')
+  if (!base) return cleanNote ? `${cleanNote}.` : ''
+  if (!cleanNote) return /[.!?]$/.test(base) ? base : `${base}.`
+
+  const withoutEndDot = base.replace(/\.\s*$/, '').trim()
+  const trailingParen = withoutEndDot.match(/^(.*?\S)\s*\(([^()]+)\)$/)
+  if (trailingParen) {
+    const leadCore = trailingParen[1].trim()
+    const existing = trailingParen[2].trim().replace(/\.\s*$/, '')
+    if (existing.toLowerCase().includes(cleanNote.toLowerCase())) {
+      return `${leadCore} (${existing}).`
+    }
+    return `${leadCore} (${existing}; ${cleanNote}).`
+  }
+  return `${withoutEndDot} (${cleanNote}).`
+}
+
 function formatUnknownRelationSentence(v, subj, obj) {
   if (!subj || !obj) {
     return `I don't have enough evidence to determine that${subj ? ` about ${subj}` : ''}.`
@@ -163,7 +184,7 @@ export function executeReasonRender(call, {reasonState, workingMemory, resolveWi
           : fact.value
       const srcPhrase = formatSourceTag([fact.origin])
       const base = `${capFirst(fact.subject)}: ${neg}${valText}.`
-      const reply = format === 'explain' && srcPhrase ? `${base.slice(0, -1)} (${srcPhrase}).` : base
+      const reply = format === 'explain' && srcPhrase ? appendCleanParenthetical(base, srcPhrase) : base
       return {
         status: 'found',
         count: 1,
@@ -383,7 +404,7 @@ function renderSolverVerdict(v, targetId, format, focus) {
             : `${capFirst(ans)}.`
     const reply =
       format === 'explain' && stepsText
-        ? `${base} (${stepsText}${srcPhrase ? ', ' + srcPhrase : ''}.)`
+        ? appendCleanParenthetical(base, `${stepsText}${srcPhrase ? ', ' + srcPhrase : ''}`)
         : base
     return {
       status: 'found',
@@ -441,7 +462,7 @@ function renderSolverVerdict(v, targetId, format, focus) {
       reply = v.verdict === 'yes' ? `Yes, ${subj} is ${compWord} ${obj}.` : `No, ${subj} is not ${compWord} ${obj}.`
     }
     if (format === 'explain' && stepsText) {
-      reply = `${reply.slice(0, -1)} (${stepsText}).`
+      reply = appendCleanParenthetical(reply, stepsText)
     }
   }
 

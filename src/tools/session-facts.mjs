@@ -786,6 +786,7 @@ function resolveSelectedWmFact(argId, workingMemory = null, wireById = null) {
   }
   const w = wireById?.get?.(cleanId)
   if (w?.type === 'wm.fact') {
+    if (w.payload) return w.payload
     const owner = get(w, 'owner') || get(w, 'subject') || ''
     const isSelf = !owner || owner === 'visitor' || owner === 'user' || owner === 'assistant'
     return {
