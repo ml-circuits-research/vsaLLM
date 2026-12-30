@@ -41,7 +41,7 @@ Every prediction step computes and exposes five parameter-free geometric and str
 - `src/cognitive/` — `Reading`, `sessionState` & `history`, fixed-point `workingMemory` (`Retrieval ↔ Deduction` with selectable `@wm.*` IDs), and the 6-step turn/part loop.
 - `src/tools/` — The 5 minimal tool families (`session-facts.mjs`, `knowledge.mjs`, `reasoning.mjs`, `render.mjs`, `converse.mjs`) and unified menu contract.
 - `training/` — Read-only dataset inventory (`inventory-batches.mjs` for Runs A & B), 6-step episode replayer & leak checker (`replay-and-pack.mjs`), and PyTorch trainer (`fit_vsallm.py` supporting supervised Runs A/B and pairwise preference margin Run C).
-- `eval/` — Standalone evaluation & small-LLM comparison harness (`harness.mjs`) sharing the browser worker entry point.
+- `eval/` — Standalone evaluation & small-LLM comparison harness (`harness.mjs`) sharing the browser worker entry point, plus `eval/independent-everyday-val.jsonl` (`150` multi-turn conversations — cross-hand development validation set independent of all `gen-vsallm-*` training generators, documented in `eval/README.md`).
 - `web/` — Minimal single-column local Web Worker chat UI (`/nlu-demo/vsaLLM/`) with optional `"How did you get that?"` evidence & VSA diagnostics drawer.
 - `tests/` — Automated independence audit, Riga/Oslo 5-turn pipeline smoke test, VSA geometry/metrics tests, tool tests, and replay/eval tests.
 

@@ -174,6 +174,19 @@ function buildForbiddenIndex() {
     }
   }
 
+  // Also forbid 100% of utterances & 5-grams from cross-hand independent-everyday-val.jsonl and reviews!
+  const indepValPath = resolve(ROOT, 'eval/independent-everyday-val.jsonl')
+  if (existsSync(indepValPath)) {
+    for (const r of readJsonlAny(indepValPath)) {
+      for (const t of r.turns ?? []) addSentence(t?.visitor ?? t?.say)
+    }
+  }
+  for (const docPath of [resolve(SOPWORLDS, 'opus-review.md'), resolve(SOPWORLDS, 'astra-review.md')]) {
+    if (existsSync(docPath)) {
+      for (const line of readFileSync(docPath, 'utf8').split('\n')) addSentence(line)
+    }
+  }
+
   return {forbidden5Grams, forbiddenUtterances, addSentence}
 }
 
@@ -667,7 +680,8 @@ function buildMultiCandidateStayAndQtyConversation(rng, idNum, {isVal = false, a
 
   // On 90% of multi conversations, open concurrent replacement offers on qty1 (and qty2 when present)
   // so `pendingOffers` holds 2 or 3 simultaneous open offers (`wm.offer1..wm.offer3`), testing true content-bound offer selection!
-  if (idNum % 10 !== 9) {
+  const openedConcurrentOffers = idNum % 10 !== 9
+  if (openedConcurrentOffers) {
     const altV1 = qty1.vA === 5 ? 9 : 5
     const altSpan1 = `${altV1} ${qty1.unit}`
     turns.push({
@@ -697,7 +711,9 @@ function buildMultiCandidateStayAndQtyConversation(rng, idNum, {isVal = false, a
     }
   }
 
-  // Swap confirmation on stays + immediate comparative follow-up ("Yes. Between X and Y, where did I stay longer?" / "No. ...")
+  // Swap confirmation on stays + comparative follow-up.
+  // Astra §2: Whenever multiple offers are open (`openedConcurrentOffers`), keep the target cities INSIDE the
+  // confirmation/rejection clause itself so Part 0 NEVER has to guess an entity appearing only in Part 1!
   const swapSay = rng.pick(isVal ? VAL_SWAP_PHRASINGS : TRAIN_SWAP_PHRASINGS)
   turns.push({
     say: swapSay,
@@ -716,7 +732,6 @@ function buildMultiCandidateStayAndQtyConversation(rng, idNum, {isVal = false, a
   }
   const stayWin = (stayUp ? effA > effB : effA < effB) ? stay.placeA : stay.placeB
   const stayLose = stayWin === stay.placeA ? stay.placeB : stay.placeA
-  const pref = acceptOffer ? rng.pick(YES_CONFIRM_PREFIXES) : rng.pick(NO_REJECT_PREFIXES)
   const followQ = isVal
     ? rng.pick([
         `So between ${stay.placeA} and ${stay.placeB}, which stay was ${stayComp}?`,
@@ -728,15 +743,61 @@ function buildMultiCandidateStayAndQtyConversation(rng, idNum, {isVal = false, a
         `Then between ${stay.placeA} and ${stay.placeB}, which city was ${stayComp}?`
       ])
 
-  turns.push({
-    say: `${pref} ${followQ}`,
-    drawn: 'nothing',
-    calls: [
-      {type: 'tool.session-apply-correction', args: {decision: acceptOffer ? 'confirm.accept' : 'confirm.reject', offer: `wm.offer@${stay.placeA}`}},
-      {type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.c@${stay.placeA}|${stay.placeB}`}}
-    ]
-  })
-  checks.push({mustInclude: [stayWin.toLowerCase()], forbid: [stayLose.toLowerCase()]})
+  if (openedConcurrentOffers) {
+    const confirmClause = acceptOffer
+      ? isVal
+        ? rng.pick([
+            `Yes, swap the stays on ${stay.placeA} and ${stay.placeB}.`,
+            `Correct, invert the stays for ${stay.placeA} and ${stay.placeB}.`,
+            `Right, trade the two figures on ${stay.placeA} and ${stay.placeB}.`
+          ])
+        : rng.pick([
+            `Yes, swap ${stay.placeA} and ${stay.placeB}.`,
+            `Yeah, switch ${stay.placeA} with ${stay.placeB}.`,
+            `Right, reverse ${stay.placeA} and ${stay.placeB}.`,
+            `Correct, flip ${stay.placeA} and ${stay.placeB}.`
+          ])
+      : isVal
+        ? rng.pick([
+            `No, preserve ${stay.placeA} and ${stay.placeB} unchanged.`,
+            `Nope, cancel the swap on ${stay.placeA} and ${stay.placeB}.`,
+            `No, leave ${stay.placeA} and ${stay.placeB} at the initial counts.`
+          ])
+        : rng.pick([
+            `No, keep ${stay.placeA} and ${stay.placeB} as they were.`,
+            `Nope, leave ${stay.placeA} and ${stay.placeB} unchanged.`,
+            `No, keep my original stays for ${stay.placeA} and ${stay.placeB}.`
+          ])
+
+    turns.push({
+      say: confirmClause,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-apply-correction', args: {decision: acceptOffer ? 'confirm.accept' : 'confirm.reject', offer: `wm.offer@${stay.placeA}`}}
+      ]
+    })
+    checks.push({mustInclude: [acceptOffer ? 'updated' : 'kept']})
+
+    turns.push({
+      say: followQ,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.c@${stay.placeA}|${stay.placeB}`}}
+      ]
+    })
+    checks.push({mustInclude: [stayWin.toLowerCase()], forbid: [stayLose.toLowerCase()]})
+  } else {
+    const pref = acceptOffer ? rng.pick(YES_CONFIRM_PREFIXES) : rng.pick(NO_REJECT_PREFIXES)
+    turns.push({
+      say: `${pref} ${followQ}`,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-apply-correction', args: {decision: acceptOffer ? 'confirm.accept' : 'confirm.reject', offer: `wm.offer@${stay.placeA}`}},
+        {type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.c@${stay.placeA}|${stay.placeB}`}}
+      ]
+    })
+    checks.push({mustInclude: [stayWin.toLowerCase()], forbid: [stayLose.toLowerCase()]})
+  }
 
   if (!askUnestEarly) pushUnestablishedStayOrQty()
 
@@ -1202,10 +1263,16 @@ function buildMixedToldPublicKbToldConversation(rng, idNum, {isVal = false} = {}
 }
 
 // Family 5: Single-, Dual-, & Triple-Offer Replacement Confirmations (`@wm.offer1..@wm.offer3`)
-function buildReplaceOfferConversation(rng, idNum, {isVal = false} = {}) {
+// Astra Review 13 §2 fixes:
+//   1. Train and Val BOTH contain stratified single-, dual-, and triple-offer conversations (disjoint phrasing templates so 0 train/val leak drops!).
+//   2. Target city is kept INSIDE the confirmation/rejection clause ("Yes, apply that for Krakow." / "No, keep Krakow as it was.")
+//      so Part 0 NEVER has to guess an entity appearing only in Part 1.
+//   3. Strict polarity fidelity: `confirm.reject` NEVER says "Apply that for..." — always expresses keeping/leaving unchanged!
+function buildReplaceOfferConversation(rng, idNum, {isVal = false, slotIdx = null} = {}) {
   const places = isVal ? VAL_PLACES : TRAIN_PLACES
   const [city1, city2, city3] = rng.pickDistinctTriple(places)
-  const accept = idNum % 2 === 0
+  const strat = slotIdx ?? idNum
+  const accept = strat % 2 === 0
   const u = rng.pick(['days', 'nights'])
   const n1 = rng.int(2, 8)
   let n2 = rng.int(3, 10)
@@ -1223,22 +1290,46 @@ function buildReplaceOfferConversation(rng, idNum, {isVal = false} = {}) {
   const span4 = `${n4} ${u}`
   const span5 = `${n5} ${u}`
   const span6 = `${n6} ${u}`
-  const tripleOffer = idNum % 5 < 3
-  const dualOffer = !tripleOffer && idNum % 5 === 3
+  const tripleOffer = strat % 5 < 2
+  const dualOffer = strat % 5 === 2 || strat % 5 === 3
 
   const openSay = tripleOffer
     ? isVal
-      ? `Last autumn I spent ${span1} in ${city1}, ${span3} in ${city2}, and ${span5} in ${city3}.`
-      : `Earlier this year I stayed ${span1} in ${city1}, ${span3} in ${city2}, and ${span5} in ${city3}.`
+      ? rng.pick([
+          `On our rail holiday we lodged ${span1} in ${city1}, ${span3} in ${city2}, and ${span5} in ${city3}.`,
+          `Across autumn stops I passed ${span1} in ${city1}, ${span3} in ${city2}, and ${span5} in ${city3}.`,
+          `Before winter arrived we rested ${span1} in ${city1}, ${span3} in ${city2}, and ${span5} in ${city3}.`
+        ])
+      : rng.pick([
+          `Over spring I stayed ${span1} in ${city1}, ${span3} in ${city2}, and ${span5} in ${city3}.`,
+          `My coastal tour covered ${span1} in ${city1}, ${span3} in ${city2}, and ${span5} in ${city3}.`,
+          `During summer we spent ${span1} in ${city1}, ${span3} in ${city2}, and ${span5} in ${city3}.`,
+          `Earlier that season I stopped ${span1} in ${city1}, ${span3} in ${city2}, and ${span5} in ${city3}.`,
+          `Along that route we camped ${span1} in ${city1}, ${span3} in ${city2}, and ${span5} in ${city3}.`
+        ])
     : dualOffer
       ? isVal
-        ? `Last autumn I spent ${span1} in ${city1} and ${span3} in ${city2}.`
-        : `Earlier this year I stayed ${span1} in ${city1} and ${span3} in ${city2}.`
+        ? rng.pick([
+            `On our rail holiday we lodged ${span1} in ${city1} and ${span3} in ${city2}.`,
+            `Across autumn stops I passed ${span1} in ${city1} and ${span3} in ${city2}.`,
+            `Before winter arrived we rested ${span1} in ${city1} and ${span3} in ${city2}.`
+          ])
+        : rng.pick([
+            `Over spring I stayed ${span1} in ${city1} and ${span3} in ${city2}.`,
+            `My coastal tour covered ${span1} in ${city1} and ${span3} in ${city2}.`,
+            `During summer we spent ${span1} in ${city1} and ${span3} in ${city2}.`,
+            `Earlier that season I stopped ${span1} in ${city1} and ${span3} in ${city2}.`,
+            `Along that route we camped ${span1} in ${city1} and ${span3} in ${city2}.`
+          ])
       : isVal
-        ? `In October I stayed ${span1} in ${city1}.`
+        ? rng.pick([
+            `In October I stayed ${span1} in ${city1}.`,
+            `During September we rested ${span1} in ${city1}.`,
+            `On that harbour break I passed ${span1} in ${city1}.`
+          ])
         : rng.pick([
             `I stayed ${span1} in ${city1}.`,
-            `Last autumn I spent ${span1} in ${city1}.`,
+            `Last spring I spent ${span1} in ${city1}.`,
             `During July I spent ${span1} in ${city1}.`,
             `We lodged for ${span1} in ${city1}.`
           ])
@@ -1298,7 +1389,10 @@ function buildReplaceOfferConversation(rng, idNum, {isVal = false} = {}) {
     turns.push({
       say: isVal
         ? `And should we adjust ${city3} to ${span6} too?`
-        : `Also maybe adjust ${city3} to ${span6}?`,
+        : rng.pick([
+            `Also maybe adjust ${city3} to ${span6}?`,
+            `Plus could we shift ${city3} to ${span6}?`
+          ]),
       drawn: 'nothing',
       calls: [{type: 'tool.session-offer-correction', args: {kind: 'corr.replace', field: 'field.stay', value: span6, role: city3}}]
     })
@@ -1306,32 +1400,100 @@ function buildReplaceOfferConversation(rng, idNum, {isVal = false} = {}) {
   }
 
   const targetCity = tripleOffer
-    ? [city1, city2, city3][idNum % 3]
-    : dualOffer && idNum % 2 === 1
-      ? city2
+    ? [city1, city2, city3][Math.floor(strat / 2) % 3]
+    : dualOffer
+      ? [city1, city2][Math.floor(strat / 2) % 2]
       : city1
   const origVal = targetCity === city1 ? n1 : targetCity === city2 ? n3 : n5
   const newVal = targetCity === city1 ? n2 : targetCity === city2 ? n4 : n6
   const finalVal = accept ? newVal : origVal
   expectedFacts.set(`stay|${targetCity.toLowerCase()}`, finalVal)
 
-  const pref = accept ? rng.pick(YES_CONFIRM_PREFIXES) : rng.pick(NO_REJECT_PREFIXES)
-  const confirmSay =
-    tripleOffer || dualOffer
-      ? `${pref} Apply that for ${targetCity}, and remind me how long I stayed in ${targetCity}?`
-      : `${pref} ${isVal ? `What duration do you have recorded for ${targetCity} now?` : `How long did I stay in ${targetCity}?`}`
-
-  turns.push({
-    say: confirmSay,
-    drawn: 'nothing',
-    calls: [
-      {type: 'tool.session-apply-correction', args: {decision: accept ? 'confirm.accept' : 'confirm.reject', offer: `wm.offer@${targetCity}`}},
-      {type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.stay', role: targetCity}}
-    ]
-  })
   const finalProse = humanizeQuantity(finalVal, u, {prose: true})
   const wrongProse = humanizeQuantity(accept ? origVal : newVal, u, {prose: true})
-  checks.push({mustInclude: [targetCity.toLowerCase(), finalProse.toLowerCase()], forbid: [wrongProse.toLowerCase()]})
+
+  // Disjoint >= 5 Val held-out vs Train confirmation/rejection clauses, ALWAYS keeping `targetCity` inside the clause!
+  const confirmOnlyClause = accept
+    ? isVal
+      ? rng.pick([
+          `Yes, put that revision through on ${targetCity}`,
+          `Correct, record that adjustment on ${targetCity}`,
+          `Right, accept the proposed stay on ${targetCity}`,
+          `Yeah, save that updated figure on ${targetCity}`,
+          `Yes, commit that change on ${targetCity}`
+        ])
+      : rng.pick([
+          `Yes, apply that for ${targetCity}`,
+          `Yeah, update ${targetCity} to that`,
+          `Right, go ahead with ${targetCity}`,
+          `Correct, change ${targetCity} to that`,
+          `Yes, make that update for ${targetCity}`,
+          `Right, apply that change to ${targetCity}`
+        ])
+    : isVal
+      ? rng.pick([
+          `No, preserve the initial stay on ${targetCity}`,
+          `Nope, discard that revision on ${targetCity}`,
+          `No, hold onto the earlier count on ${targetCity}`,
+          `Nope, cancel that adjustment on ${targetCity}`,
+          `No, let ${targetCity} remain untouched`
+        ])
+      : rng.pick([
+          `No, keep ${targetCity} as it was`,
+          `Nope, leave ${targetCity} unchanged`,
+          `No, keep my earlier figure for ${targetCity}`,
+          `Nope, drop that update for ${targetCity}`,
+          `No, leave the original stay for ${targetCity}`,
+          `No, keep ${targetCity} at what I first told you`
+        ])
+
+  const recallAsk = isVal
+    ? rng.pick([
+        `What duration do you have recorded for ${targetCity} now?`,
+        `How many ${u} are logged for ${targetCity} at this point?`,
+        `Which stay length is stored for ${targetCity} currently?`,
+        `What count of ${u} is on file for ${targetCity} now?`,
+        `Could you check the stay recorded for ${targetCity} now?`
+      ])
+    : rng.pick([
+        `How long did I stay in ${targetCity}?`,
+        `Remind me how long my stay in ${targetCity} was?`,
+        `What stay do you have for ${targetCity} now?`,
+        `How many ${u} did I spend in ${targetCity}?`,
+        `Tell me how long I stayed in ${targetCity}?`
+      ])
+
+  const useTwoTurns = Math.floor(strat / 5) % 2 === 0
+  if (useTwoTurns) {
+    turns.push({
+      say: `${confirmOnlyClause}.`,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-apply-correction', args: {decision: accept ? 'confirm.accept' : 'confirm.reject', offer: `wm.offer@${targetCity}`}}
+      ]
+    })
+    checks.push({mustInclude: [accept ? 'updated' : 'kept']})
+
+    turns.push({
+      say: recallAsk,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.stay', role: targetCity}}
+      ]
+    })
+    checks.push({mustInclude: [targetCity.toLowerCase(), finalProse.toLowerCase()], forbid: [wrongProse.toLowerCase()]})
+  } else {
+    const tailAsk = recallAsk[0].toLowerCase() + recallAsk.slice(1)
+    turns.push({
+      say: `${confirmOnlyClause}, and ${tailAsk}`,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-apply-correction', args: {decision: accept ? 'confirm.accept' : 'confirm.reject', offer: `wm.offer@${targetCity}`}},
+        {type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.stay', role: targetCity}}
+      ]
+    })
+    checks.push({mustInclude: [targetCity.toLowerCase(), finalProse.toLowerCase()], forbid: [wrongProse.toLowerCase()]})
+  }
 
   return {
     conv: {
@@ -1802,6 +1964,33 @@ function stampConcreteWmHandlesAndVerify(conv, rep, groundTruth, config) {
           return {ok: false, reason: `public-kb-turn-emitted-wm-nothing-at-turn-${ti}`}
         }
       }
+
+      // Astra §2 verification:
+      // (a) When >= 2 `wm.offer*` cells are active in this step and `session-apply-correction` is predicted,
+      //     the current part's words MUST explicitly contain the target city/role (never orphan "Yes." / "No."!).
+      // (b) When `confirm.reject` is predicted, `turn.say` must NEVER contain positive-apply wording ("apply that", "put that revision through").
+      const clsOffer = config.classes.indexOf('wm.offer')
+      const nConst = config.constants
+      const offerCellCount = st.packed.cells.filter(
+        (c, ci) => !c.gone && st.types[nConst + ci] === clsOffer
+      ).length
+      for (const dec of st.decisions) {
+        if (dec.call?.type === 'tool.session-apply-correction') {
+          if (dec.call.args?.decision === 'confirm.reject') {
+            if (/\b(?:apply that|put that revision through|accept the proposed|commit that change)\b/i.test(turn.say)) {
+              return {ok: false, reason: `reject-polarity-contradiction-turn-${ti}:${turn.say}`}
+            }
+          }
+          if (offerCellCount >= 2) {
+            const rawOfferSel = (turn.calls ?? []).find(c => c.type === 'tool.session-apply-correction')?.args?.offer ?? ''
+            const targetHint = rawOfferSel.includes('@') ? rawOfferSel.split('@')[1].toLowerCase() : ''
+            const stepWordsLow = (st.words ?? []).map(w => String(w).toLowerCase())
+            if (targetHint && !stepWordsLow.some(w => w.includes(targetHint))) {
+              return {ok: false, reason: `multi-offer-part-missing-target-entity:${targetHint}:words=${stepWordsLow.join(' ')}`}
+            }
+          }
+        }
+      }
     }
 
     const chosenReplies = explicitReplies.length ? explicitReplies : receiptReplies
@@ -1970,7 +2159,7 @@ async function main() {
     {tag: 'stay', count: 24, allowPairedTurn0: false, make: (att, acc) => buildSinglePairStaySwapConversation(rngVal, att, {isVal: true, acceptOffer: acc % 2 === 0})},
     {tag: 'compform', count: 60, make: att => buildComparativeFormsAndAbcConversation(rngVal, att, {isVal: true})},
     {tag: 'mixedkb', count: 50, make: att => buildMixedToldPublicKbToldConversation(rngVal, att, {isVal: true})},
-    {tag: 'repl', count: 40, make: att => buildReplaceOfferConversation(rngVal, att, {isVal: true})},
+    {tag: 'repl', count: 40, make: (att, acc) => buildReplaceOfferConversation(rngVal, att, {isVal: true, slotIdx: acc})},
     {tag: 'personsched', count: 40, make: att => buildPersonAndScheduleConversation(rngVal, att, {isVal: true})},
     {tag: 'unit', count: 36, make: att => buildUnitConversionAndCalcConversation(rngVal, att, {isVal: true})},
     {tag: 'incompat', count: 24, make: (att, acc) => buildIncompatibleAndAbstainConversation(rngVal, acc % 2 === 0 ? att * 2 : att * 2 + 1, {isVal: true, specIndex: Math.floor(acc / 2)})}
@@ -2001,7 +2190,7 @@ async function main() {
     {tag: 'stay', count: 100, make: (att, acc) => buildSinglePairStaySwapConversation(rngTrain, att, {isVal: false, acceptOffer: acc % 2 === 0})},
     {tag: 'compform', count: 350, make: att => buildComparativeFormsAndAbcConversation(rngTrain, att, {isVal: false})},
     {tag: 'mixedkb', count: 300, make: att => buildMixedToldPublicKbToldConversation(rngTrain, att, {isVal: false})},
-    {tag: 'repl', count: 250, make: att => buildReplaceOfferConversation(rngTrain, att, {isVal: false})},
+    {tag: 'repl', count: 250, make: (att, acc) => buildReplaceOfferConversation(rngTrain, att, {isVal: false, slotIdx: acc})},
     {tag: 'personsched', count: 300, make: att => buildPersonAndScheduleConversation(rngTrain, att, {isVal: false})},
     {tag: 'unit', count: 240, make: att => buildUnitConversionAndCalcConversation(rngTrain, att, {isVal: false})},
     {tag: 'incompat', count: 160, make: (att, acc) => buildIncompatibleAndAbstainConversation(rngTrain, acc % 2 === 0 ? att * 2 : att * 2 + 1, {isVal: false, specIndex: Math.floor(acc / 2)})}
@@ -2045,6 +2234,14 @@ async function main() {
     )
   }
 
+  // Verify multi-offer parity in `single_and_dual_replace_offer` across BOTH train and val (Astra Review 13 §2)!
+  for (const dom of ['single_stay_replace', 'dual_stay_replace', 'triple_stay_replace']) {
+    const trCnt = trainRes.conversations.filter(c => c.domain === dom).length
+    const vaCnt = valRes.conversations.filter(c => c.domain === dom).length
+    assert(trCnt >= 40, `Expected >= 40 ${dom} in train.jsonl, got ${trCnt}`)
+    assert(vaCnt >= 8, `Expected >= 8 ${dom} in val.jsonl, got ${vaCnt}`)
+  }
+
   const trainWmStats = countWmPositions(trainRes.conversations)
   const valWmStats = countWmPositions(valRes.conversations)
   assert(
@@ -2074,7 +2271,7 @@ async function main() {
 
   const manifest = {
     batch: 'vsallm-core-v1',
-    writer: 'vsaLLM/training/gen-vsallm-core-v1.mjs (Review #12 plausible multi-candidate ground-truth-verified build)',
+    writer: 'vsaLLM/training/gen-vsallm-core-v1.mjs (Review #12 + Review #13 Astra §2 multi-offer same-clause & polarity-verified build)',
     files: {
       'authored/train.jsonl': {
         sha256: trainSha,
@@ -2091,6 +2288,13 @@ async function main() {
   const trainTurns = trainRes.conversations.reduce((s, c) => s + c.turns.length, 0)
   const valTurns = valRes.conversations.reduce((s, c) => s + c.turns.length, 0)
 
+  const trainReplBreakdown = ['single_stay_replace', 'dual_stay_replace', 'triple_stay_replace']
+    .map(d => `${d}=${trainRes.conversations.filter(c => c.domain === d).length}`)
+    .join(', ')
+  const valReplBreakdown = ['single_stay_replace', 'dual_stay_replace', 'triple_stay_replace']
+    .map(d => `${d}=${valRes.conversations.filter(c => c.domain === d).length}`)
+    .join(', ')
+
   const readme = `# \`vsallm-core-v1\`
 
 Oracle-verified & independent-ground-truth-checked multi-turn core reasoning, multi-candidate \`workingMemory\` reference selection, session memory, correction-confirmation, unit-conversion, mixed public-\`knowledgeBase\`, and justified-abstention batch for standalone \`vsaLLM\` (**Run A · Core** and **Run B · Dialogue**, \`vsaLLM/PROPOSAL.md\` §3–§6).
@@ -2099,6 +2303,9 @@ Oracle-verified & independent-ground-truth-checked multi-turn core reasoning, mu
 - **Splits & Row Counts (see \`manifest.json\`):**
   - \`authored/train.jsonl\`: **\`2,600\` conversations** (\`${trainTurns}\` turns), SHA-256 \`${trainSha}\` (training split).
   - \`authored/val.jsonl\`: **\`400\` conversations** (\`${valTurns}\` turns), SHA-256 \`${valSha}\` (**held-out validation split for choosing candidates** — scenario-isolated entity pools + \`>= 5\` held-out phrasing templates per family, **\`0\`** sliding 5-gram overlaps with \`train.jsonl\`).
+- **Multi-Offer Clause-Split & Polarity Repair (Astra Review 13 §2):**
+  - Stratified multi-offer parity in \`single_and_dual_replace_offer\`: \`train.jsonl\` (\`${trainReplBreakdown}\`) and \`val.jsonl\` (\`${valReplBreakdown}\`).
+  - Whenever \`>= 2\` offers are open simultaneously, the target entity/city is kept **inside the same confirmation/rejection clause** (\`"Yes, apply that for ..."\` / \`"No, keep ... as it was."\`), verified so Part 0 never has to guess an entity appearing only in Part 1, with \`0\` reject-polarity contradictions.
 - **Multi-Candidate \`workingMemory\` Balance (Opus Review 12 §1.2 & Astra Review 12 §1):**
   - \`train.jsonl\`: \`pos1 = ${trainWmStats.pos1}\`, \`pos2 = ${trainWmStats.pos2}\`, \`pos3+ = ${trainWmStats.pos3Plus}\` (\`total = ${trainWmStats.total}\` \`@wm.*\` choices; **position #1 share = \`${(trainWmStats.pos1Share * 100).toFixed(1)}%\`**, **item \`>= 2\` share = \`${(trainWmStats.item2PlusShare * 100).toFixed(1)}%\`**).
   - \`val.jsonl\`: \`pos1 = ${valWmStats.pos1}\`, \`pos2 = ${valWmStats.pos2}\`, \`pos3+ = ${valWmStats.pos3Plus}\` (\`total = ${valWmStats.total}\` \`@wm.*\` choices; **position #1 share = \`${(valWmStats.pos1Share * 100).toFixed(1)}%\`**, **item \`>= 2\` share = \`${(valWmStats.item2PlusShare * 100).toFixed(1)}%\`**).
