@@ -529,6 +529,184 @@ function chooseCallsForPart(remainingCalls, pIdx, allParts, encoded, config) {
   return taken
 }
 
+// Astra §6: Verify replayed turn outcome & state delta against the episode's expected answer / verdict / state target
+// BEFORE admitting packed training targets (separating label-verified, state-delta-verified, unlabeled, and tool-corrected cases!).
+function replyContainsExpectedToken(replyLow, expectedStr) {
+  const expLow = String(expectedStr ?? '').trim().toLowerCase()
+  if (!expLow) return true
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(expLow)) {
+    const esc = expLow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const commaNum = Number(expLow).toLocaleString('en-US').toLowerCase()
+    const escComma = commaNum.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const numRe = new RegExp(`(?<![0-9.])${esc}(?![0-9])|(?<![0-9.])${escComma}(?![0-9])`, 'i')
+    return numRe.test(replyLow)
+  }
+  if (/^[a-z0-9]+$/i.test(expLow)) {
+    const esc = expLow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`\\b${esc}\\b`, 'i').test(replyLow)
+  }
+  return replyLow.includes(expLow)
+}
+
+export function verifyReplayedTurnOutcome({
+  conv,
+  turn,
+  turnIndex,
+  isFinalTurn,
+  prevState,
+  nextState,
+  calls,
+  outcomes
+} = {}) {
+  const toolResolutions = outcomes.flatMap(o => (o?.resolutions ?? []).filter(r => !String(r?.evidence ?? '').startsWith('fallback:')))
+  const toolCorrected = toolResolutions.length > 0
+
+  const stateMutatingTypes = new Set([
+    'tool.session-remember',
+    'tool.reason-assert',
+    'tool.session-apply-correction'
+  ])
+  const answerProducingTypes = new Set([
+    'tool.knowledge-get',
+    'tool.session-recall',
+    'tool.reason-render'
+  ])
+
+  const lastReplyOutcome = [...outcomes].reverse().find(o => typeof o?.reply === 'string' && o.reply.trim().length > 0)
+  const replyText = String(lastReplyOutcome?.reply ?? '').trim()
+  const replyLow = replyText.toLowerCase()
+
+  // 1. State-mutation delta check: any turn calling a state-mutating tool must actually commit or confirm state (or duplicate an active fact)
+  const hasStateMutatingCall = calls.some(c => stateMutatingTypes.has(c?.type))
+  let stateDeltaVerified = false
+  if (hasStateMutatingCall) {
+    const prevToldLen = Array.isArray(prevState?.toldFacts) ? prevState.toldFacts.length : 0
+    const nextToldLen = Array.isArray(nextState?.toldFacts) ? nextState.toldFacts.length : 0
+    const prevPremLen = Array.isArray(prevState?.reasonState?.premises) ? prevState.reasonState.premises.length : 0
+    const nextPremLen = Array.isArray(nextState?.reasonState?.premises) ? nextState.reasonState.premises.length : 0
+    const hadStateEffect =
+      nextToldLen > prevToldLen ||
+      nextPremLen > prevPremLen ||
+      outcomes.some(
+        o =>
+          o?.updated === true ||
+          o?.duplicate === true ||
+          Boolean(o?.closedOfferId) ||
+          (Array.isArray(o?.retractedFactIds) && o.retractedFactIds.length > 0) ||
+          (Array.isArray(o?.retractedPremiseIds) && o.retractedPremiseIds.length > 0)
+      )
+    if (!hadStateEffect) {
+      return {ok: false, reason: 'outcome-mismatch:missing-state-delta', verificationKind: 'failed', toolCorrected}
+    }
+    stateDeltaVerified = true
+  }
+
+  // 2. Determine explicit gold expectations on this turn (or final turn of conversation)
+  const turnGoldKind = turn?.goldKind ?? (isFinalTurn ? conv?.goldKind : null) ?? null
+  const turnExpVerdict =
+    turn?.expectedVerdict ??
+    (isFinalTurn ? conv?.expectedVerdict ?? conv?.entails : null) ??
+    null
+  const turnExpAnswer =
+    turn?.expectedAnswer ??
+    (isFinalTurn && conv?.expectedAnswer !== undefined ? conv.expectedAnswer : null) ??
+    (isFinalTurn && conv?.expectedTotal !== undefined ? String(conv.expectedTotal) : null)
+  const mustIncludeList = [
+    ...(Array.isArray(turn?._mustInclude) ? turn._mustInclude : []),
+    ...(isFinalTurn && Array.isArray(conv?._mustInclude) ? conv._mustInclude : [])
+  ]
+  const expectsAbstainOrUnknown =
+    turnGoldKind === 'abstain' ||
+    turnGoldKind === 'no_answer' ||
+    String(turnExpVerdict ?? '').toLowerCase() === 'unknown' ||
+    String(turnExpAnswer ?? '').toLowerCase() === 'unknown'
+
+  const scriptedAbstentionCall = calls.some(
+    (c, idx) =>
+      (c?.type === 'tool.dialog-say' &&
+        (String(c.args?.act ?? '').endsWith('no-answer') || String(c.args?.about ?? '').replace(/^@/, '').startsWith('wm.n'))) ||
+      (c?.type === 'tool.reason-render' && outcomes[idx]?.status === 'miss' && expectsAbstainOrUnknown)
+  )
+
+  // 3. Answer-producing calls must never produce an empty reply, nor an unintended lookup/query `miss` unless abstention/unknown is expected!
+  const hasAnswerCall =
+    calls.some(c => answerProducingTypes.has(c?.type)) ||
+    (calls.length > 0 && calls.at(-1)?.type === 'tool.reason-calc')
+  if (hasAnswerCall && !replyText) {
+    return {ok: false, reason: 'outcome-mismatch:empty-answer-reply', verificationKind: 'failed', toolCorrected}
+  }
+  if (!expectsAbstainOrUnknown && !scriptedAbstentionCall) {
+    for (let i = 0; i < calls.length; i++) {
+      const c = calls[i]
+      const o = outcomes[i]
+      if (!c || !o) continue
+      if (c.type === 'tool.knowledge-get' && o.status === 'miss') {
+        return {
+          ok: false,
+          reason: o.guardrailBlocked ? 'outcome-mismatch:kb-guard-blocked' : 'outcome-mismatch:knowledge-get-miss',
+          verificationKind: 'failed',
+          toolCorrected
+        }
+      }
+    }
+  }
+
+  // 4. Verify explicit gold labels when present (`expectedVerdict`, `entails`, `expectedAnswer`, `_mustInclude`, `goldKind`)
+  let hasExplicitLabel = Boolean(turnGoldKind || turnExpVerdict !== null || turnExpAnswer !== null || mustIncludeList.length > 0)
+  if (expectsAbstainOrUnknown) {
+    const looksConfidentYesNo = /^(?:yes|no)\b[,.\s—–-]/i.test(replyText)
+    if (looksConfidentYesNo) {
+      return {ok: false, reason: 'outcome-mismatch:confident-answer-on-unknown-target', verificationKind: 'failed', toolCorrected}
+    }
+  } else {
+    if (turnExpVerdict !== null) {
+      const evLow = String(turnExpVerdict).trim().toLowerCase()
+      const queryVerdicts = outcomes.filter(o => o?.verdict).map(o => String(o.verdict).toLowerCase())
+      if (evLow === 'yes' && !(/^yes\b/i.test(replyText) || queryVerdicts.includes('yes'))) {
+        return {ok: false, reason: 'outcome-mismatch:expected-yes', verificationKind: 'failed', toolCorrected}
+      }
+      if (evLow === 'no' && !(/^no\b/i.test(replyText) || /^not directly\b/i.test(replyText) || queryVerdicts.includes('no'))) {
+        return {ok: false, reason: 'outcome-mismatch:expected-no', verificationKind: 'failed', toolCorrected}
+      }
+      if (evLow === 'contradiction' && !(queryVerdicts.includes('contradiction') || /conflict|contradict/i.test(replyText))) {
+        return {ok: false, reason: 'outcome-mismatch:expected-contradiction', verificationKind: 'failed', toolCorrected}
+      }
+    }
+    if (turnExpAnswer !== null && String(turnExpAnswer).trim() !== '') {
+      if (!replyContainsExpectedToken(replyLow, String(turnExpAnswer))) {
+        return {ok: false, reason: 'outcome-mismatch:expected-answer-missing', verificationKind: 'failed', toolCorrected}
+      }
+    }
+    for (const group of mustIncludeList) {
+      const alts = Array.isArray(group) ? group : [group]
+      if (alts.length > 0 && !alts.some(alt => replyContainsExpectedToken(replyLow, String(alt)))) {
+        return {ok: false, reason: 'outcome-mismatch:must-include-missing', verificationKind: 'failed', toolCorrected}
+      }
+    }
+  }
+
+  // 5. Verify `conv.confirmed` correction contract on the final turn when present
+  if (isFinalTurn && typeof conv?.confirmed === 'boolean') {
+    hasExplicitLabel = true
+    const appliedAny = outcomes.some(o => Boolean(o?.appliedOffer))
+    const rejectedAny = outcomes.some(o => Boolean(o?.rejectedOffer))
+    if (conv.confirmed === true && rejectedAny && !appliedAny) {
+      return {ok: false, reason: 'outcome-mismatch:confirmed-offer-was-rejected', verificationKind: 'failed', toolCorrected}
+    }
+    if (conv.confirmed === false && appliedAny) {
+      return {ok: false, reason: 'outcome-mismatch:unconfirmed-offer-was-applied', verificationKind: 'failed', toolCorrected}
+    }
+  }
+
+  const verificationKind = hasExplicitLabel
+    ? 'label_verified'
+    : stateDeltaVerified
+      ? 'state_delta_verified'
+      : 'unlabeled_dialogue'
+
+  return {ok: true, verificationKind, toolCorrected, toolResolutions}
+}
+
 export async function replayConversation(
   conv,
   {config, reader, kb, enableDeduction = true, featureHelper = null, initialSessionState = null, initialHistory = null}
@@ -794,6 +972,38 @@ export async function replayConversation(
       return {ok: false, steps: [], droppedReasons}
     }
 
+    const turnStartIdx = steps.findIndex(st => st.turnIndex === turnIndex)
+    const outcomeCheck = verifyReplayedTurnOutcome({
+      conv,
+      turn,
+      turnIndex,
+      isFinalTurn: turnIndex === (conv.turns?.length ?? 0) - 1,
+      prevState: sessionState,
+      nextState: currentState,
+      calls: turnAllCalls,
+      outcomes: turnAllOutcomes
+    })
+    if (!outcomeCheck.ok) {
+      droppedReasons[outcomeCheck.reason] = (droppedReasons[outcomeCheck.reason] ?? 0) + 1
+      return {
+        ok: false,
+        steps: [],
+        droppedReasons,
+        outcomeDetail: {
+          convId: conv.id ?? 'conv',
+          turnIndex,
+          say: turn.say,
+          reason: outcomeCheck.reason
+        }
+      }
+    }
+    if (turnStartIdx >= 0) {
+      for (let si = turnStartIdx; si < steps.length; si++) {
+        steps[si].verificationKind = outcomeCheck.verificationKind
+        steps[si].toolCorrected = outcomeCheck.toolCorrected
+      }
+    }
+
     sessionState = {...currentState, turnIndex: turnIndex + 1}
     history = [
       ...history,
@@ -962,12 +1172,21 @@ export async function replayConversationsAndAudit(
     }
   }
 
+  const outcomeAudit = {
+    labelVerifiedEpisodes: replayedEpisodes.filter(e => e.verificationKind === 'label_verified').length,
+    stateDeltaVerifiedEpisodes: replayedEpisodes.filter(e => e.verificationKind === 'state_delta_verified').length,
+    unlabeledDialogueEpisodes: replayedEpisodes.filter(e => e.verificationKind === 'unlabeled_dialogue').length,
+    exactCallEpisodes: replayedEpisodes.filter(e => !e.toolCorrected).length,
+    toolCorrectedEpisodes: replayedEpisodes.filter(e => Boolean(e.toolCorrected)).length
+  }
+
   return {
     conversationsInput: conversations.length,
     episodesPacked: replayedEpisodes.length,
     decisionsPacked: replayedEpisodes.reduce((s, e) => s + e.decisions.length, 0),
     contradictoryTargets,
     contradictionsDropped,
+    outcomeAudit,
     dropped,
     episodes: replayedEpisodes
   }

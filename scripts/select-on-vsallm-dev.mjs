@@ -18,6 +18,7 @@ import {createVsaModel} from '../src/vsa/network.mjs'
 import {openSyntaxReader} from '../src/cognitive/reading.mjs'
 import {createCognitiveSession} from '../src/cognitive/loop.mjs'
 import {createKnowledgeBase, loadCommonsense, createBrowserCatalog} from '../src/kb/index.mjs'
+import {farewellGuardStats} from '../src/tools/converse.mjs'
 import {exportKbShards, resolveDefaultCatalogDir} from './export-kb-shards.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
@@ -76,19 +77,52 @@ function classifyExchangeStopSymptom(ex) {
   return null
 }
 
-function extractTypedVerdictAndAbstention(ex, guardrailBlocked) {
+function extractTypedVerdictAndAbstention(ex) {
   const calls = ex?.calls ?? []
   const outcomes = ex?.outcomes ?? []
   const parts = ex?.partTraces ?? []
   if (!calls.length) {
     return {
+      rawDeductionVerdict: 'empty_stop',
       rawVerdictBeforeRender: 'empty_stop',
-      abstentionReason: 'explicit_stop_before_call'
+      abstentionReason: 'explicit_stop_before_call',
+      finalTurnGuardBlocked: false
     }
   }
 
+  let rawDeductionVerdict = null
   let rawVerdict = null
-  let abstReason = guardrailBlocked ? 'kb_field_guard_blocked' : null
+  let abstReason = null
+  let finalTurnGuardBlocked = false
+
+  // 1. Capture the raw pre-render Deduction / Solver / KB verdict strictly BEFORE `tool.reason-render` (`Astra §4`)!
+  for (let i = outcomes.length - 1; i >= 0; i--) {
+    const out = outcomes[i]
+    const call = calls[i]
+    if (!out || !call) continue
+    if (call.type === 'tool.knowledge-get' && out.guardrailBlocked) {
+      finalTurnGuardBlocked = true
+      if (!abstReason) abstReason = 'kb_field_guard_blocked'
+    }
+    if (call.type === 'tool.reason-query' || call.type === 'tool.reason-calc') {
+      if (!rawDeductionVerdict) {
+        const item0 = out.items?.[0]
+        if (item0?.twoReadings) rawDeductionVerdict = `two_readings:${item0.directTruth || 'unknown'}`
+        else if (item0?.multiHolder) rawDeductionVerdict = 'multi_holder'
+        else if (item0?.missingWeights) rawDeductionVerdict = 'missing_edge_weights'
+        else rawDeductionVerdict = String(out.verdict || out.status || 'unknown')
+      }
+    } else if (call.type === 'tool.reason-render' && !rawDeductionVerdict) {
+      const refArg = String(call.args?.verdict ?? '').replace(/^@/, '')
+      if (refArg.startsWith('wm.')) {
+        const item0 = out.items?.[0]
+        if (item0?.twoReadings || item0?.kind === 'two_readings') rawDeductionVerdict = `wm:two_readings:${item0.directTruth || 'unknown'}`
+        else if (item0?.multiHolder || item0?.kind === 'multi_holder') rawDeductionVerdict = 'wm:multi_holder'
+        else if (item0?.kind === 'unused_quantity' || item0?.kind === 'missing_edge_weights') rawDeductionVerdict = `wm:${item0.kind}`
+        else if (item0?.verdict) rawDeductionVerdict = `wm:${item0.verdict}`
+      }
+    }
+  }
 
   for (let i = outcomes.length - 1; i >= 0; i--) {
     const out = outcomes[i]
@@ -116,7 +150,7 @@ function extractTypedVerdictAndAbstention(ex, guardrailBlocked) {
       }
     } else if (call.type === 'tool.knowledge-get' || call.type === 'tool.session-recall') {
       if (!rawVerdict) rawVerdict = `${call.type.slice(5)}:${out.status}`
-      if (!abstReason && out.status === 'miss') abstReason = out.reason || `${call.type.slice(5)}_miss`
+      if (!abstReason && out.status === 'miss') abstReason = out.guardrailBlocked ? 'kb_field_guard_blocked' : (out.reason || `${call.type.slice(5)}_miss`)
     } else if (call.type === 'tool.dialog-say') {
       const act = out.items?.[0]?.act || String(call.args?.act ?? 'plain').replace(/^act\./, '')
       if (!rawVerdict) rawVerdict = `dialog:${act}`
@@ -130,7 +164,12 @@ function extractTypedVerdictAndAbstention(ex, guardrailBlocked) {
     const lastOut = outcomes.at(-1)
     rawVerdict = String(lastOut?.verdict || lastOut?.status || (parts.at(-1)?.stopReason ?? 'completed'))
   }
-  return {rawVerdictBeforeRender: rawVerdict, abstentionReason: abstReason}
+  return {
+    rawDeductionVerdict: rawDeductionVerdict || rawVerdict,
+    rawVerdictBeforeRender: rawVerdict,
+    abstentionReason: abstReason,
+    finalTurnGuardBlocked
+  }
 }
 
 function gitHeadSha(repoDir) {
@@ -357,9 +396,19 @@ async function loadEnv() {
 async function rolloutCases(cases, model, env, enableDeduction, scoreOneFn = null) {
   const kb = env.makeKb()
   kb.guardStats?.().reset?.()
+  farewellGuardStats().reset()
   const preds = []
   let emptyTurns = 0
   let totalTurns = 0
+  const blockedCallAudit = {
+    blockedCallsTotal: 0,
+    blockedCallsOnFinalTurn: 0,
+    blockedWithFoundUnblockedRecord: 0,
+    blockedWouldHaveMatchedGold: 0,
+    blockedPreventedWrongOrIrrelevant: 0,
+    wouldHaveMatchedGoldSamples: [],
+    preventedWrongSamples: []
+  }
   const turnStopReasons = {
     explicit_stop_before_call: 0,
     all_calls_rejected: 0,
@@ -408,44 +457,91 @@ async function rolloutCases(cases, model, env, enableDeduction, scoreOneFn = nul
     convTotalLatencies.push(convTotalMs)
 
     const guardAfter = kb.guardStats ? kb.guardStats() : {blocked: 0}
-    const guardrailBlocked = (guardAfter.blocked - guardBefore.blocked) > 0
+    const anyTurnGuardBlocked = (guardAfter.blocked - guardBefore.blocked) > 0
     const replyText = String(lastRes?.replyText ?? '')
-    const typedMeta = extractTypedVerdictAndAbstention(lastRes?.exchange, guardrailBlocked)
+    const typedMeta = extractTypedVerdictAndAbstention(lastRes?.exchange)
+    const guardrailBlocked = typedMeta.finalTurnGuardBlocked
+
+    // Per-call `questionMatchesKbField` attribution & unblocked counterfactual gold-match check (`Opus §4`, `Astra §4`)
+    for (let ti = 0; ti < exchanges.length; ti++) {
+      const ex = exchanges[ti]
+      const isLastTurn = ti === exchanges.length - 1
+      for (let oi = 0; oi < (ex?.outcomes ?? []).length; oi++) {
+        const out = ex.outcomes[oi]
+        const call = ex.calls?.[oi]
+        if (call?.type !== 'tool.knowledge-get' || !out?.guardrailBlocked) continue
+        blockedCallAudit.blockedCallsTotal++
+        if (isLastTurn) {
+          blockedCallAudit.blockedCallsOnFinalTurn++
+          const unbBody = String(out.guardDiagnostic?.unblockedBody ?? '').trim()
+          if (unbBody) {
+            blockedCallAudit.blockedWithFoundUnblockedRecord++
+            const unbScore = scoreOneFn ? scoreOneFn(c, {id: c.id, reply: unbBody, replyText: unbBody}) : 'unknown'
+            if (unbScore === 'right') {
+              blockedCallAudit.blockedWouldHaveMatchedGold++
+              if (blockedCallAudit.wouldHaveMatchedGoldSamples.length < 15) {
+                blockedCallAudit.wouldHaveMatchedGoldSamples.push({id: c.id, field: out.field, subject: out.subject, unblockedBody: unbBody})
+              }
+            } else {
+              blockedCallAudit.blockedPreventedWrongOrIrrelevant++
+              if (blockedCallAudit.preventedWrongSamples.length < 15) {
+                blockedCallAudit.preventedWrongSamples.push({id: c.id, field: out.field, subject: out.subject, unblockedBody: unbBody})
+              }
+            }
+          } else {
+            blockedCallAudit.blockedPreventedWrongOrIrrelevant++
+          }
+        }
+      }
+    }
+
     const diag = diagnoseVsallmDevChain(c, exchanges)
-    if (Object.hasOwn(firstObservedSymptomCounts, diag.firstObservedSymptom)) {
+    const prelimEntry = {id: c.id, reply: replyText, replyText}
+    const scorerOutcome = scoreOneFn ? scoreOneFn(c, prelimEntry) : null
+    // Astra §4: Compute `firstErrorStage` ONLY on non-`right` cases (`scorerOutcome !== 'right'`)
+    // so solved conversations are NEVER tagged with a failure stage (keeping `intermediateSymptom` separate)!
+    const isFailure = scorerOutcome !== 'right'
+    if (isFailure && Object.hasOwn(firstObservedSymptomCounts, diag.firstObservedSymptom)) {
       firstObservedSymptomCounts[diag.firstObservedSymptom]++
     }
     const predEntry = {
       id: c.id,
       reply: replyText,
       replyText,
+      rawDeductionVerdict: typedMeta.rawDeductionVerdict,
       rawVerdictBeforeRender: typedMeta.rawVerdictBeforeRender,
-      abstentionReason: typedMeta.abstentionReason,
+      abstentionReason: isFailure ? typedMeta.abstentionReason : null,
       guardrailBlocked,
-      scorerOutcome: null,
+      anyTurnGuardBlocked,
+      scorerOutcome,
       ms: finalTurnMs,
       finalTurnMs,
       convTotalMs,
       policyEmptyStop: Boolean(lastRes?.exchange?.policyEmptyStop),
-      firstErrorStage: diag.firstErrorStage,
-      firstObservedSymptom: diag.firstObservedSymptom,
-      firstErrorTurn: diag.firstErrorTurn,
+      firstErrorStage: isFailure ? diag.firstErrorStage : null,
+      firstObservedSymptom: isFailure ? diag.firstObservedSymptom : null,
+      intermediateSymptom: diag.firstObservedSymptom,
+      firstErrorTurn: isFailure ? diag.firstErrorTurn : -1,
       firstUnstoredSetupTurn: diag.firstUnstoredSetupTurn,
       policyChosenActions: diag.policyChosenActions
-    }
-    if (scoreOneFn) {
-      predEntry.scorerOutcome = scoreOneFn(c, predEntry)
     }
     preds.push(predEntry)
   }
   const finalGuard = kb.guardStats ? kb.guardStats() : {checked: 0, passed: 0, blocked: 0, focusInherited: 0}
+  const fwGuard = farewellGuardStats()
   return {
     preds,
     guardStats: {
       checked: finalGuard.checked,
       passed: finalGuard.passed,
       blocked: finalGuard.blocked,
-      focusInherited: finalGuard.focusInherited
+      focusInherited: finalGuard.focusInherited,
+      blockedCallAudit
+    },
+    farewellGuardStats: {
+      checked: fwGuard.checked,
+      allowed: fwGuard.allowed,
+      rewritten: fwGuard.rewritten
     },
     timingSummary: {
       finalTurnMedianMs: medianOf(finalTurnLatencies),
@@ -494,8 +590,12 @@ async function main() {
   }
   const stage1PredsPath = resolve(opt('--baseline-stage1', resolve(ROOT, 'runs/eval-stage1-clean-v4/v4_stage1_clean-preds-on.jsonl')))
   const stage2cPredsPath = resolve(opt('--baseline-stage2c', resolve(ROOT, 'runs/eval-stage2c-datalog-v4/v4_stage2c-preds-on.jsonl')))
+  const stage2dPredsPath = resolve(
+    opt('--baseline-stage2d', resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/results/vsallm-dev/vsallm-stage2d-v4.predictions.jsonl'))
+  )
   const stage1Preds = existsSync(stage1PredsPath) ? readJsonl(stage1PredsPath) : null
   const stage2cPreds = existsSync(stage2cPredsPath) ? readJsonl(stage2cPredsPath) : null
+  const stage2dPreds = existsSync(stage2dPredsPath) ? readJsonl(stage2dPredsPath) : null
   const provenance = {
     vsaLLM: gitHeadSha(ROOT),
     sopLlmDataset: gitHeadSha(resolve(SOPWORLDS, 'sop-llm-dataset')),
@@ -530,7 +630,8 @@ async function main() {
     )
     const transitions = {
       ...(stage1Preds ? {vsStage1: buildTransitionMatrix(cases, stage1Preds, devOn.preds, scoreOneFn)} : {}),
-      ...(stage2cPreds ? {vsStage2C: buildTransitionMatrix(cases, stage2cPreds, devOn.preds, scoreOneFn)} : {})
+      ...(stage2cPreds ? {vsStage2C: buildTransitionMatrix(cases, stage2cPreds, devOn.preds, scoreOneFn)} : {}),
+      ...(stage2dPreds ? {vsStage2D: buildTransitionMatrix(cases, stage2dPreds, devOn.preds, scoreOneFn)} : {})
     }
     const rawScored = JSON.parse(readFileSync(repPath, 'utf8'))
     const scored = {
@@ -544,6 +645,10 @@ async function main() {
       guardStats: {
         deductionOn: devOn.guardStats,
         deductionOff: devOff.guardStats
+      },
+      farewellGuardStats: {
+        deductionOn: devOn.farewellGuardStats,
+        deductionOff: devOff.farewellGuardStats
       },
       transitionsDeductionOn: transitions
     }

@@ -630,12 +630,18 @@ export async function retrieveFacts(sessionCtx, kb, partReading, history = []) {
   if (isQ) {
     const choiceFrame = extractChoiceListFrame(partReading, history)
     if (choiceFrame?.options?.length >= 2) hasChoiceOptions = true
+    const relConceptTerms = [
+      ...new Set([
+        ...proj.contentLemmas,
+        ...proj.contentWords.map(cw => String(cw.raw ?? '').toLowerCase()).filter(Boolean)
+      ])
+    ]
     const relConcepts = typeof kb.relationConceptOf === 'function'
-      ? (await Promise.all(proj.contentLemmas.map(w => kb.relationConceptOf(w)))).filter(Boolean)
+      ? (await Promise.all(relConceptTerms.map(w => kb.relationConceptOf(w)))).filter(Boolean)
       : []
     const asksAntonym = relConcepts.some(rc => rc.concept === 'antonym') || Boolean(proj.quoteFrame?.asksAntonym)
     const asksCycleNext =
-      relConcepts.some(rc => rc.concept === 'next') ||
+      relConcepts.some(rc => rc.concept === 'next' || rc.concept === 'prev') ||
       proj.sentences.some(s => s.hasAfterPrep || s.hasBeforePrep)
     const asksOddOneOut =
       Boolean(proj.quoteFrame?.asksOddOneOut) || relConcepts.some(rc => rc.rel === 'odd_one_out')
@@ -655,7 +661,10 @@ export async function retrieveFacts(sessionCtx, kb, partReading, history = []) {
         if (cw.raw && (await kb.isCycleMember(cw.raw))) cycleItems.push(cw.raw)
       }
       if (cycleItems.length >= 1) {
-        const dir = proj.sentences.some(s => s.hasBeforePrep && !s.hasAfterPrep) ? 'prev' : 'next'
+        const asksPrev =
+          relConcepts.some(rc => rc.concept === 'prev') ||
+          proj.sentences.some(s => s.hasBeforePrep && !s.hasAfterPrep)
+        const dir = asksPrev ? 'prev' : 'next'
         cycleConclusion = await kb.nextInCycle(cycleItems, {direction: dir})
       }
     }
@@ -2473,7 +2482,7 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
         }
         if (kb?.warmComparativeTerm) await kb.warmComparativeTerm(candWord)
         const ax = lookupComparativeAxis(candWord)
-        if (ax && ax.primaryAxis !== 'degree') {
+        if (ax && ax.primaryAxis !== 'degree' && ax.verifiedAdjective) {
           askedComp = candWord
           break
         }

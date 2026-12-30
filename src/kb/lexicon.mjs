@@ -175,24 +175,34 @@ export function lookupComparativeAxis(rawWord, rel = 'more_than') {
       signByAxis: {[spec.axis]: effSign},
       label: clean,
       inverse: spec.inverse,
+      verifiedAdjective: true,
       baseCandidates: [clean]
     }
   }
 
   let degMult = 1
   let core = clean
+  let hasAnalyticDegree = false
   if (clean.startsWith('more ') || clean.startsWith('most ')) {
     core = clean.slice(5).trim()
     degMult = 1
+    hasAnalyticDegree = true
   } else if (clean.startsWith('less ')) {
     core = clean.slice(5).trim()
     degMult = -1
+    hasAnalyticDegree = true
   } else if (clean.startsWith('least ')) {
     core = clean.slice(6).trim()
     degMult = -1
+    hasAnalyticDegree = true
   }
 
   const baseCandidates = extractComparativeCandidates(core)
+  const verifiedAdjective = Boolean(
+    hasAnalyticDegree ||
+      Object.hasOwn(IRREGULAR_COMPARATIVE_BASES, core) ||
+      baseCandidates.some(c => VERIFIED_ADJECTIVE_BASES.has(c) || LEARNED_COMPARATIVE_OPPOSITES.has(c))
+  )
   const base =
     baseCandidates.find(c => c !== core && LEARNED_COMPARATIVE_OPPOSITES.has(c)) ||
     baseCandidates.find(c => LEARNED_COMPARATIVE_OPPOSITES.has(c)) ||
@@ -228,6 +238,7 @@ export function lookupComparativeAxis(rawWord, rel = 'more_than') {
     signByAxis,
     label: clean,
     inverse: firstOpp,
+    verifiedAdjective,
     base,
     baseCandidates
   }

@@ -276,28 +276,35 @@ export function parseClockTime(raw) {
       formatted: formatClockMinutes(h * 60 + m, {use12h: Boolean(clock[3]), zeroPaddedHour})
     }
   }
-  const hourOnly = s.match(/^(\d{1,2})\s*(am|pm)$/)
+  const hourOnly = s.match(/^([a-z0-9-]+)\s*(am|pm|o'clock|oclock)(?:\s+in\s+the\s+([a-z]+)|\s+at\s+([a-z]+))?$/)
   if (hourOnly) {
-    let h = Number(hourOnly[1])
-    if (h < 1 || h > 12) return null
-    if (hourOnly[2] === 'pm' && h !== 12) h += 12
-    if (hourOnly[2] === 'am' && h === 12) h = 0
-    return {
-      hours: h,
-      minutes: 0,
-      totalMinutes: h * 60,
-      use12h: true,
-      zeroPaddedHour: false,
-      formatted: formatClockMinutes(h * 60, {use12h: true})
+    let h = parseNumberToken(hourOnly[1])
+    const tag = hourOnly[2].toLowerCase()
+    const rawPer = (hourOnly[3] || hourOnly[4] || '').toLowerCase()
+    if (h !== null && Number.isInteger(h) && h >= 1 && h <= 12 && (!rawPer || Object.hasOwn(CLOCK_DAYPARTS, rawPer))) {
+      const effAp = tag === 'am' || tag === 'pm' ? tag : rawPer ? CLOCK_DAYPARTS[rawPer] : ''
+      if (effAp === 'pm' && h !== 12) h += 12
+      if (effAp === 'am' && h === 12) h = 0
+      const use12h = Boolean(effAp)
+      return {
+        hours: h,
+        minutes: 0,
+        totalMinutes: h * 60,
+        use12h,
+        zeroPaddedHour: false,
+        spoken: !/^\d+$/.test(hourOnly[1]) || tag.includes('clock'),
+        rawSpoken: s,
+        formatted: formatClockMinutes(h * 60, {use12h: tag === 'am' || tag === 'pm', zeroPaddedHour: false})
+      }
     }
   }
-  // Spoken English clock phrases ("twenty past five", "quarter to six", "half past four", "a quarter past 5 in the evening")
+  // Spoken English clock phrases ("twenty past five", "ten to eight", "twenty-five to four", "quarter to six", "half past four")
   const spoken = s
     .replace(/^(?:a\s+)/, '')
     .replace(/,?\s*please$/i, '')
     .trim()
   const spokenMatch = spoken.match(
-    /^([a-z0-9-]+(?:\s+[a-z0-9-]+)?)\s+(past|to)\s+([a-z0-9-]+)(?:\s+in\s+the\s+([a-z]+)|\s+at\s+([a-z]+))?$/i
+    /^([a-z0-9-]+(?:\s+[a-z0-9-]+){0,2})\s+(past|to)\s+([a-z0-9-]+)(?:\s+o'clock|\s+oclock)?(?:\s+in\s+the\s+([a-z]+)|\s+at\s+([a-z]+))?$/i
   )
   const rawPeriod = (spokenMatch?.[4] || spokenMatch?.[5] || '').toLowerCase()
   if (spokenMatch && (!rawPeriod || Object.hasOwn(CLOCK_DAYPARTS, rawPeriod))) {
@@ -645,29 +652,31 @@ const FRACTION_DENOMINATORS = Object.freeze({
 })
 
 export function parseFractionPhrase(raw) {
-  const s = String(raw ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/[.,;!?]+$/g, '')
-    .replace(/\s+of(?:\s+(?:them|it|those|these))?$/i, '')
+  const orig = String(raw ?? '').trim().toLowerCase().replace(/[.,;!?]+$/g, '').trim()
+  if (!orig) return null
+  const hadPartitiveOf = /\bof\b/i.test(orig) || /^half\s+(?:the|my|her|his|their|our)\b/i.test(orig)
+  const s = orig
+    .replace(/\s+of\s+.+$/i, '')
+    .replace(/\s+of$/i, '')
+    .replace(/^half\s+(?:the|my|her|his|their|our)\s+.+$/i, 'half')
     .trim()
   if (!s) return null
   const slash = s.match(/^(\d+)\s*\/\s*(\d+)$/)
   if (slash) {
     const num = Number(slash[1])
     const den = Number(slash[2])
-    if (den > 0 && Number.isFinite(num)) return {numerator: num, denominator: den, factor: num / den, raw: s}
+    if (den > 0 && Number.isFinite(num)) return {numerator: num, denominator: den, factor: num / den, hadPartitiveOf, raw: s}
   }
   const toks = s.replace(/-/g, ' ').split(/\s+/).filter(Boolean)
   if (toks.length === 1 && Object.hasOwn(FRACTION_DENOMINATORS, toks[0])) {
     const den = FRACTION_DENOMINATORS[toks[0]]
-    return {numerator: 1, denominator: den, factor: 1 / den, raw: s}
+    return {numerator: 1, denominator: den, factor: 1 / den, hadPartitiveOf, raw: s}
   }
   if (toks.length === 2 && Object.hasOwn(FRACTION_DENOMINATORS, toks[1])) {
     const den = FRACTION_DENOMINATORS[toks[1]]
     const num = toks[0] === 'a' || toks[0] === 'an' || toks[0] === 'one' ? 1 : parseNumberToken(toks[0])
     if (num !== null && den > 0) {
-      return {numerator: num, denominator: den, factor: num / den, raw: s}
+      return {numerator: num, denominator: den, factor: num / den, hadPartitiveOf, raw: s}
     }
   }
   return null

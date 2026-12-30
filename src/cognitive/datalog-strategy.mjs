@@ -4,7 +4,7 @@ import {
   isVar, normAtomId as normId, atomKey, NON_UNIVERSAL_QUANTS as NON_UNIVERSAL,
   assertPureDeductionInput, formatProofStepText as formatStepText,
   collectProofChain, mergeProofChains, makeDeductionConclusion as makeConc,
-  shortestGraphPath, candidateGraphPathArcs, resolveComparativeExtremum
+  shortestGraphPath, unweightedCouldAffectShortestCost, resolveComparativeExtremum
 } from './deduction-strategy.mjs'
 
 const INHERITABLE_PREDS = new Set(['is_a', 'has_prop', 'capable_of', 'has_part', 'made_of', 'used_for', 'does_vp'])
@@ -81,14 +81,11 @@ function solveGraphConnectivity({factList, declaredEntities, query, dispOf, clos
         ? graphNo('dc.dist.no', 'reachable', incEdges, 'schema.graph_disconnected', {asksDistance: true})
         : {conclusions: [], doubts: [], unknown: true}
     }
-    const candArcs = candidateGraphPathArcs(adj, blocked, src, dst)
-    const allCandWeighted = candArcs.length > 0 && candArcs.every(a => a.hasWeight && a.weight >= 0)
-    const anyCandWeighted = candArcs.some(a => a.hasWeight)
-    if ((asksWeight && !allCandWeighted) || (!asksWeight && !asksHops && anyCandWeighted && !allCandWeighted)) {
+    const useWeight = asksWeight || (!asksHops && hasAnyWeights)
+    const weightRes = useWeight ? shortestGraphPath(adj, null, src, dst, blocked, nodes, true) : null
+    if (useWeight && (!hasAnyWeights || unweightedCouldAffectShortestCost(adj, blocked, nodes, src, dst, weightRes))) {
       return {conclusions: [], unknown: true, doubts: [{id: 'dd.missing_weights.1', kind: 'missing_edge_weights', pred: 'min_weight', args: [src, dst], displayArgs: [dispSrc, dispDst], reason: `Edge weights are not specified on all paths between ${dispSrc} and ${dispDst}.`}]}
     }
-    const useWeight = asksWeight || (!asksHops && allCandWeighted)
-    const weightRes = useWeight ? shortestGraphPath(adj, null, src, dst, blocked, nodes, true) : null
     const chosen = useWeight ? weightRes : hopRes
     if (!chosen) return {conclusions: [], doubts: [], unknown: true}
     const numVal = useWeight ? chosen.cost : chosen.hops

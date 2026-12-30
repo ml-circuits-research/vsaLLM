@@ -130,6 +130,38 @@ test('Commit 2D-1 (1): Exact Node-vs-Browser accessible record ID list & order p
   const lightBrowser = await browserCatalog.find('light', 'knowledge.language')
   assert.ok(rightBrowser.records.length >= 45, `Expected >32 accessible records for 'right', got ${rightBrowser.records.length}`)
   assert.ok(lightBrowser.records.length >= 40, `Expected >32 accessible records for 'light', got ${lightBrowser.records.length}`)
+
+  // Commit 2E-2 / Astra §5: Verify terms that strictly EXCEED the 64-record cap (`matchedTotal > 64`)
+  // preserve exact 64-ID order, `(p ASC, id ASC)` boundary tie-breaking, and pre-cut `matchedTotal` parity!
+  const over64Probes = [
+    ['noun', 'knowledge.language'],
+    ['verb', 'knowledge.language'],
+    ['adjective', 'knowledge.language'],
+    ['adverb', 'knowledge.language'],
+    ['run', 'knowledge.language'],
+    ['make', 'knowledge.language'],
+    ['break', 'knowledge.language']
+  ]
+  let sawOver64 = 0
+  for (const [term, domain] of over64Probes) {
+    const nRes = await nodeCatalog.find(term, domain)
+    const bRes = await browserCatalog.find(term, domain)
+    assert.equal(nRes.status, 'found')
+    assert.equal(bRes.status, 'found')
+    assert.equal(bRes.matchedTotal, nRes.matchedTotal, `Pre-cut matchedTotal mismatch on >64 probe '${term}'`)
+    assert.equal(bRes.total, nRes.total, `Post-cut total mismatch on >64 probe '${term}'`)
+    if (nRes.matchedTotal > 64) {
+      sawOver64++
+      assert.equal(nRes.records.length, 64)
+      assert.equal(bRes.records.length, 64)
+    }
+    assert.deepEqual(
+      bRes.records.map(r => r.id),
+      nRes.records.map(r => r.id),
+      `Exact 64-ID boundary order mismatch on '${term}'`
+    )
+  }
+  assert.ok(sawOver64 >= 3, `Expected at least 3 probes to exceed 64 matched records, got ${sawOver64}`)
 })
 
 test('Commit 2D-1 (2): Automated WordNet 3.1 gloss & supersense audit on EVERY configured wire ID across Node & Browser catalogs', async () => {
@@ -144,7 +176,7 @@ test('Commit 2D-1 (2): Automated WordNet 3.1 gloss & supersense audit on EVERY c
     ...Object.values(ARITHMETIC_QUERY_SENSE_IDS).flat(),
     ...Object.values(BOOKING_SUBSLOT_SENSE_IDS).flat()
   ])
-  assert.ok(allConfiguredIds.size >= 107)
+  assert.equal(allConfiguredIds.size, 132, 'Exact count of all distinct configured k.words sense IDs across the 7 tables')
 
   const recordById = new Map()
   for (const wireId of allConfiguredIds) {
@@ -488,7 +520,16 @@ test('Commit 2D-3 (6): Polysemous comparative axis coverage, non-elliptical copu
   assert.equal(await kb.isKindOf('committee', 'establishment_or_transport'), false)
 
   assert.equal((await kb.arithmeticQueryConceptsOf(['difference'])).has('difference'), true)
-  assert.equal((await kb.arithmeticQueryConceptsOf(['remainder'])).has('difference'), true)
+  assert.equal((await kb.arithmeticQueryConceptsOf(['minus'])).has('difference'), true)
+  // Astra §5: Polysemous `remainder` distinguishes division modulo ("remainder when 17 is divided by 5")
+  // from subtraction `difference` and leftover `remainder`!
+  const modConcepts = await kb.arithmeticQueryConceptsOf(['what', 'remainder', 'when', 'divide'])
+  assert.equal(modConcepts.has('modulo'), true)
+  assert.equal(modConcepts.has('difference'), false)
+  const leftConcepts = await kb.arithmeticQueryConceptsOf(['how', 'much', 'remainder'])
+  assert.equal(leftConcepts.has('remainder'), true)
+  assert.equal(leftConcepts.has('difference'), false)
+  assert.equal(leftConcepts.has('modulo'), false)
   assert.equal((await kb.arithmeticQueryConceptsOf(['departure'])).has('difference'), false)
   assert.equal((await kb.arithmeticQueryConceptsOf(['variation'])).has('difference'), false)
 

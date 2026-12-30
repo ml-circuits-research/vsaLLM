@@ -1894,6 +1894,20 @@ export async function resolveReasonAssertFromClause({
     cl => cl.form === 'declarative' && !cl.isQuestion && !cl.isEntityDeclaration && !cl.isFragment && cl.subjectNP
   )
   const cleanQuantSubj = raw => String(raw ?? '').replace(/^(?:all|every|each|any|no|the|a|an)\s+/i, '').trim()
+  const stripTrailingShellHead = s => {
+    const parts = String(s ?? '').trim().split(/\s+/).filter(Boolean)
+    if (parts.length >= 2 && SHELL_HEADS.has(parts.at(-1).toLowerCase())) {
+      return parts.slice(0, -1).join(' ').trim()
+    }
+    return String(s ?? '').trim()
+  }
+  const sameClauseSubj = (rawClauseSubj, candSubj) => {
+    const csClean = cleanQuantSubj(rawClauseSubj)
+    return (
+      sameTerm(csClean, candSubj, cs) ||
+      sameTerm(stripTrailingShellHead(csClean), stripTrailingShellHead(cleanQuantSubj(candSubj)), cs)
+    )
+  }
   const cleanConnObj = raw => String(raw ?? '').replace(/^[a-z]+ed\s+(?:to|with)\s+/i, '').replace(/^(?:to|with|the|a|an)\s+/i, '').trim()
   let handledSpatialClause = false
 
@@ -1984,7 +1998,7 @@ export async function resolveReasonAssertFromClause({
         cl.complements.some(c => {
           const cClean = cleanConnObj(c.expandedText || c.text)
           return Boolean(cClean && sameTerm(cClean, cleanConnObj(resolvedObject), cs))
-        }) && !sameTerm(cleanQuantSubj(cl.subjectNP.rawText), resolvedSubject, cs)
+        }) && !sameClauseSubj(cl.subjectNP.rawText, resolvedSubject)
       )
   )
 
@@ -2029,17 +2043,14 @@ export async function resolveReasonAssertFromClause({
 
     const clauseMentionsTerm = (cl, termCandidate) => {
       if (!termCandidate) return false
-      const cleanCand = cleanConnObj(termCandidate)
-      const csClean = cleanQuantSubj(cl.subjectNP?.rawText || '')
-      if (csClean && sameTerm(csClean, cleanCand, cs)) return true
+      if (cl.subjectNP?.rawText && sameClauseSubj(cl.subjectNP.rawText, termCandidate)) return true
       return clauseMentionsObject(cl, termCandidate)
     }
 
     const isFluentMoveOrHold = ['moves_to', 'holds_at'].includes(stripPrefix(resolvedRel, 'rel.'))
     const exactDeclClause =
       groundDeclPool.find(cl => {
-        const csClean = cleanQuantSubj(cl.subjectNP.rawText)
-        return sameTerm(csClean, resolvedSubject, cs) && clauseMentionsObject(cl, resolvedObject)
+        return sameClauseSubj(cl.subjectNP.rawText, resolvedSubject) && clauseMentionsObject(cl, resolvedObject)
       }) ||
       groundDeclPool.find(cl => clauseMentionsTerm(cl, resolvedSubject) && clauseMentionsObject(cl, resolvedObject)) ||
       (isFluentMoveOrHold
@@ -2047,12 +2058,37 @@ export async function resolveReasonAssertFromClause({
         : null)
     const subjMatchedClauses = isFluentMoveOrHold
       ? []
-      : groundDeclPool.filter(cl => sameTerm(cleanQuantSubj(cl.subjectNP.rawText), resolvedSubject, cs))
+      : groundDeclPool.filter(cl => sameClauseSubj(cl.subjectNP.rawText, resolvedSubject))
+    const objMatchedClauses =
+      !exactDeclClause && subjMatchedClauses.length === 0 && !isFluentMoveOrHold
+        ? groundDeclPool.filter(cl => clauseMentionsObject(cl, resolvedObject))
+        : []
+    const subjectIsOtherDeclEntity =
+      objMatchedClauses.length === 1 &&
+      Boolean(resolvedSubject) &&
+      groundDeclPool.some(
+        cl =>
+          cl !== objMatchedClauses[0] &&
+          (sameTerm(cleanQuantSubj(cl.subjectNP.rawText), resolvedSubject, cs) ||
+            cl.complements.some(c => {
+              const cClean = cleanConnObj(c.expandedText || c.text)
+              return Boolean(cClean && sameTerm(cClean, resolvedSubject, cs))
+            }))
+      )
+    const groundedViaSingleObjClause =
+      !exactDeclClause &&
+      groundDeclPool.length >= 2 &&
+      subjMatchedClauses.length === 0 &&
+      objMatchedClauses.length === 1 &&
+      !objMatchedClauses[0].subjectNP?.isExpletive &&
+      Boolean(cleanQuantSubj(objMatchedClauses[0].subjectNP?.rawText || '')) &&
+      !subjectIsOtherDeclEntity
     // Opus §3.2: Strict Single-Clause Grounding — NEVER allow a cross-clause merged assert
     // (e.g. subject "Liv" from Clause 1 + object "Tobiah" from Clause 2 -> fake "Liv is older than Tobiah"!).
     const matchedDeclClause =
       exactDeclClause ||
-      (subjMatchedClauses.length === 1 ? subjMatchedClauses[0] : null)
+      (subjMatchedClauses.length === 1 ? subjMatchedClauses[0] : null) ||
+      (groundedViaSingleObjClause ? objMatchedClauses[0] : null)
 
     if (!matchedDeclClause && !isFluentMoveOrHold && groundDeclPool.length >= 2 && objectAppearsInAnotherClause) {
       ungroundedMergedAssert = true
@@ -2108,6 +2144,9 @@ export async function resolveReasonAssertFromClause({
       const strippedS = cleanQuantSubj(rawS)
       if (isNoQuant && strippedS && /^no\s+/i.test(resolvedSubject)) {
         resolutions.push({slot: 'subject', from: resolvedSubject, to: strippedS, evidence: 'strong:strip-negative-quantifier'})
+        resolvedSubject = strippedS
+      } else if (groundedViaSingleObjClause && strippedS && !sameTerm(strippedS, resolvedSubject, cs)) {
+        resolutions.push({slot: 'subject', from: resolvedSubject, to: strippedS, evidence: 'strong:align-same-clause-subject'})
         resolvedSubject = strippedS
       }
 
@@ -2373,13 +2412,17 @@ export async function resolveReasonAssertFromClause({
     }
   }
 
-  // 3b. Weighted graph edge weight recovery on `connected_to` ("Node 0 is connected to node 2 with weight 3")
-  if (stripPrefix(resolvedRel, 'rel.') === 'connected_to' && resolvedSubject && resolvedObject && !/[+-]?\d/.test(resolvedProp)) {
+  // 3b. Weighted graph edge weight alignment & recovery on `connected_to` ("Node 0 is connected to node 2 with weight 3")
+  if (stripPrefix(resolvedRel, 'rel.') === 'connected_to' && resolvedSubject && resolvedObject) {
     const clauses = extractReadingClauses(reading)
     const hitGraphCl = clauses.find(cl => {
       if (!cl.subjectNP || !cl.complements?.length) return false
       const toC = cl.complements.find(c => c.marker === 'to' || c.marker === 'with') || cl.complements[0]
-      return sameTerm(cl.subjectNP.rawText, resolvedSubject, cs) && toC && sameTerm(toC.expandedText || toC.text, resolvedObject, cs)
+      return (
+        sameTerm(cleanQuantSubj(cl.subjectNP.rawText), resolvedSubject, cs) &&
+        toC &&
+        sameTerm(cleanConnObj(toC.expandedText || toC.text), cleanConnObj(resolvedObject), cs)
+      )
     })
     let weightC = null
     for (const candC of hitGraphCl?.complements ?? []) {
@@ -2395,13 +2438,15 @@ export async function resolveReasonAssertFromClause({
     }
     if (weightC) {
       const nextP = weightC.expandedText || weightC.text
-      resolutions.push({
-        slot: 'prop',
-        from: resolvedProp,
-        to: nextP,
-        evidence: 'strong:clause-edge-weight'
-      })
-      resolvedProp = nextP
+      if (!sameTerm(nextP, resolvedProp, cs)) {
+        resolutions.push({
+          slot: 'prop',
+          from: resolvedProp,
+          to: nextP,
+          evidence: 'strong:clause-edge-weight'
+        })
+        resolvedProp = nextP
+      }
     }
   }
 
@@ -2580,9 +2625,13 @@ export async function resolveReasonQueryFromClause({
       'connected_to', 'more_than', 'less_than', 'before', 'after', 'same_as', 'antonym_of'
     ].includes(cleanRel) || relationalPair.pattern === 'of-to'
 
+    const sameEndpoint = (a, b) =>
+      sameTerm(a, b, cs) ||
+      (relationalPair.pattern === 'of-to' &&
+        sameTerm(canonicalizeSpatialEntity(a), canonicalizeSpatialEntity(b), cs))
     if (await isFramingOrInvalid(resolvedSubject)) {
       const nextSubj =
-        resolvedObject && sameTerm(resolvedObject, relationalPair.endpointA, cs)
+        resolvedObject && sameEndpoint(resolvedObject, relationalPair.endpointA)
           ? relationalPair.endpointB
           : relationalPair.endpointA
       resolutions.push({
@@ -2596,12 +2645,12 @@ export async function resolveReasonQueryFromClause({
     const objInvalid = await isFramingOrInvalid(resolvedObject)
     if (
       (needsBinaryEndpoints || objInvalid) &&
-      (objInvalid || sameTerm(resolvedObject, resolvedSubject, cs))
+      (objInvalid || sameEndpoint(resolvedObject, resolvedSubject))
     ) {
-      const nextObj = sameTerm(resolvedSubject, relationalPair.endpointA, cs)
+      const nextObj = sameEndpoint(resolvedSubject, relationalPair.endpointA)
         ? relationalPair.endpointB
         : relationalPair.endpointA
-      if (!sameTerm(nextObj, resolvedSubject, cs)) {
+      if (!sameEndpoint(nextObj, resolvedSubject)) {
         resolutions.push({
           slot: 'object',
           from: resolvedObject,
@@ -2611,8 +2660,23 @@ export async function resolveReasonQueryFromClause({
         resolvedObject = nextObj
       }
     }
-    if (relationalPair.pattern === 'of-to' && !resolvedProp && (await isMetaSpan(subject))) {
-      resolvedProp = 'kinship'
+    if (relationalPair.pattern === 'of-to') {
+      const premsEarly = ensureReasonState(reasonState).premises
+      const hasSpatialPrems = premsEarly.some(p => p && !p.retracted && p.prop && lookupSpatialRelation(p.prop))
+      const hasKinPrems = extractKinshipSeedEdges(premsEarly).length > 0
+      if (hasSpatialPrems && !hasKinPrems) {
+        const spA = canonicalizeSpatialEntity(resolvedSubject)
+        const spB = canonicalizeSpatialEntity(resolvedObject)
+        if (spA && spA !== resolvedSubject) resolvedSubject = spA
+        if (spB && spB !== resolvedObject) resolvedObject = spB
+        if (stripPrefixes(resolvedRel) !== 'at_loc') {
+          resolutions.push({slot: 'rel', from: resolvedRel, to: 'rel.at_loc', evidence: 'strong:relational-noun-of-to-spatial'})
+          resolvedRel = 'rel.at_loc'
+        }
+        resolvedProp = 'spatial'
+      } else if (!resolvedProp && (await isMetaSpan(subject))) {
+        resolvedProp = 'kinship'
+      }
     }
   }
 
@@ -2645,6 +2709,7 @@ export async function resolveReasonQueryFromClause({
   const hasCompPremises = rsEnsure.premises.some(p => p && !p.retracted && ['more_than', 'less_than'].includes(p.rel))
   let binaryQueryRel = null
   let existentialQueryObj = false
+  let inlineKinshipPremises = []
   let graphObjective = ''
   let explicitStepsUnit = false
 
@@ -2790,6 +2855,16 @@ export async function resolveReasonQueryFromClause({
   // modifier (preventing stale premise `prop: "weaker"` on `"Is Brann stronger than Cato?"` and routing `"Who is the weakest?"` cleanly).
   const qSentIdx = qCl?.sentIdx ?? proj.sentences.at(-1)?.sentIdx ?? 0
   const qCompCandidates = (proj.comparativeTokens ?? []).filter(ct => (ct.sentIdx ?? 0) === qSentIdx)
+  const qThanC =
+    qCl?.complements?.find(c => c.marker === 'than') ||
+    proj.nominalMentions.find(m => m.sentIdx === qSentIdx && m.marker === 'than') ||
+    null
+  const qNominalHeadLowSet = new Set(
+    proj.nominalMentions
+      .filter(m => m.sentIdx === qSentIdx && m.kind === 'nominal')
+      .map(m => String(m.cleanText || m.text || '').trim().toLowerCase().split(/\s+/).at(-1))
+      .filter(Boolean)
+  )
   let qAskedComp = ''
   for (const ct of qCompCandidates) {
     let candWord = ct.word
@@ -2797,17 +2872,31 @@ export async function resolveReasonQueryFromClause({
       const nextAdj = proj.contentWords.find(x => x.pos === ct.pos + 1)
       if (nextAdj?.low) candWord = `${candWord} ${nextAdj.low}`
     }
+    // Reject `-er` nominal heads ("the container", "the cleaner") when no `than` complement is present;
+    // allow substantive superlatives ("Who is the weakest?", "Who is the best?").
+    const isSuperlativeForm =
+      candWord.endsWith('est') ||
+      candWord.startsWith('most ') ||
+      candWord.startsWith('least ') ||
+      ['best', 'worst', 'furthest', 'farthest'].includes(candWord)
+    if (!qThanC && !isSuperlativeForm && qNominalHeadLowSet.has(candWord)) continue
     if (kb?.warmComparativeTerm) await kb.warmComparativeTerm(candWord)
     const ax = lookupComparativeAxis(candWord)
-    if (ax && ax.primaryAxis !== 'degree') {
+    if (ax && ax.primaryAxis !== 'degree' && ax.verifiedAdjective) {
       qAskedComp = candWord
       break
     }
   }
-  const qThanC =
-    qCl?.complements?.find(c => c.marker === 'than') ||
-    proj.nominalMentions.find(m => m.sentIdx === qSentIdx && m.marker === 'than') ||
-    null
+  const matchesExistingCompPremiseTerm = term => {
+    if (!term) return false
+    return rsEnsure.premises.some(
+      p =>
+        p &&
+        !p.retracted &&
+        ['more_than', 'less_than'].includes(p.rel) &&
+        (sameTerm(term, p.subject, cs) || sameTerm(term, p.object, cs))
+    )
+  }
   if (qAskedComp && (hasCompPremises || Boolean(qThanC))) {
     if (!['more_than', 'less_than'].includes(stripPrefixes(resolvedRel))) {
       resolutions.push({slot: 'rel', from: resolvedRel, to: 'rel.more_than', evidence: 'strong:interrogative-comparative-relation'})
@@ -2824,11 +2913,21 @@ export async function resolveReasonQueryFromClause({
         qSubjComp = qSubjComp.slice(0, -(qAskedComp.length + 1)).trim()
       }
       const qObjComp = String(qThanC.expandedText || qThanC.text || qThanC.cleanText || '').replace(/^(?:than|the|a|an)\s+/i, '').trim()
-      if (qSubjComp && !WH_WORDS.has(qSubjComp.toLowerCase()) && !sameTerm(qSubjComp, resolvedSubject, cs)) {
+      if (
+        qSubjComp &&
+        !WH_WORDS.has(qSubjComp.toLowerCase()) &&
+        !sameTerm(qSubjComp, resolvedSubject, cs) &&
+        !(matchesExistingCompPremiseTerm(resolvedSubject) && !matchesExistingCompPremiseTerm(qSubjComp))
+      ) {
         resolutions.push({slot: 'subject', from: resolvedSubject, to: qSubjComp, evidence: 'strong:interrogative-comparative-subject'})
         resolvedSubject = qSubjComp
       }
-      if (qObjComp && !WH_WORDS.has(qObjComp.toLowerCase()) && !sameTerm(qObjComp, resolvedObject, cs)) {
+      if (
+        qObjComp &&
+        !WH_WORDS.has(qObjComp.toLowerCase()) &&
+        !sameTerm(qObjComp, resolvedObject, cs) &&
+        !(matchesExistingCompPremiseTerm(resolvedObject) && !matchesExistingCompPremiseTerm(qObjComp))
+      ) {
         resolutions.push({slot: 'object', from: resolvedObject, to: qObjComp, evidence: 'strong:interrogative-comparative-object'})
         resolvedObject = qObjComp
       }
@@ -2855,6 +2954,97 @@ export async function resolveReasonQueryFromClause({
       resolvedSubject = qSubjVp
       resolvedObject = qVp.vpText
       resolvedProp = ''
+    }
+  }
+
+  // Opus §2: Copular kinship interrogative ("Who is Sabe's grandfather?", "Who is the grandfather of Sabe?",
+  // "Is Oriel Sabe's grandfather?") + Review 79 rest-of-request inline kinship setup clauses when unasserted in `rs`.
+  for (const dCl of rClauses) {
+    if (dCl.form !== 'declarative' || dCl.isQuestion || dCl.isFragment || dCl.verbLemma !== 'be' || !dCl.subjectNP || !dCl.complements?.length) {
+      continue
+    }
+    const c0 = dCl.complements[0]
+    const kinSpec = lookupKinshipTerm(c0.text)
+    const kinTarget = c0.possessorTokens?.length
+      ? c0.possessorTokens.join(' ').trim()
+      : c0.ofTokens?.length
+        ? c0.ofTokens.join(' ').trim()
+        : ''
+    const kinSubj = dCl.subjectNP.rawText.replace(/^(?:the|a|an)\s+/i, '').trim()
+    if (kinSpec && kinTarget && kinSubj) {
+      inlineKinshipPremises.push({
+        rel: 'rel.has_prop',
+        polarity: dCl.negated ? 'mod.neg' : 'mod.pos',
+        weight: 'wt.all',
+        subject: kinSubj,
+        object: kinTarget,
+        prop: kinSpec.word
+      })
+    }
+  }
+  for (const embK of extractEmbeddedKinshipRelations(reading)) {
+    inlineKinshipPremises.push({
+      rel: 'rel.has_prop',
+      polarity: 'mod.pos',
+      weight: 'wt.all',
+      subject: embK.subject,
+      object: embK.object,
+      prop: embK.kinTerm,
+      ...(embK.gender ? {fromGender: embK.gender} : {}),
+      ...(embK.objectGender ? {toGender: embK.objectGender} : {})
+    })
+  }
+  if (qCl && qCl.verbLemma === 'be' && qCl.complements?.length >= 1) {
+    const qc0 = qCl.complements[0]
+    const compKinRole = lookupKinshipTerm(qc0.text)
+    const compKinTarget = qc0.possessorTokens?.length
+      ? qc0.possessorTokens.join(' ').trim()
+      : qc0.ofTokens?.length
+        ? qc0.ofTokens.join(' ').trim()
+        : ''
+    const subjKinRole = qCl.subjectNP ? lookupKinshipTerm(qCl.subjectNP.rawText) : null
+    const subjKinTarget = qCl.subjectNP?.possessorTokens?.length
+      ? qCl.subjectNP.possessorTokens.join(' ').trim()
+      : qCl.subjectNP?.ofModifierTokens?.length
+        ? qCl.subjectNP.ofModifierTokens.join(' ').trim()
+        : ''
+    const qKinRole = compKinRole && compKinTarget ? compKinRole : subjKinRole && subjKinTarget ? subjKinRole : null
+    const qKinTarget = compKinRole && compKinTarget ? compKinTarget : subjKinRole && subjKinTarget ? subjKinTarget : ''
+    const otherSideRaw =
+      compKinRole && compKinTarget
+        ? String(qCl.subjectNP?.rawText ?? '').replace(/^(?:the|a|an)\s+/i, '').trim()
+        : String(qc0.text ?? '').replace(/^(?:the|a|an)\s+/i, '').trim()
+    if (qKinRole && qKinTarget) {
+      const qIsWhKin = !otherSideRaw || WH_WORDS.has(otherSideRaw.toLowerCase())
+      if (stripPrefixes(resolvedOp) !== 'check') {
+        resolutions.push({slot: 'op', from: resolvedOp, to: 'rop.check', evidence: 'strong:interrogative-kinship-op'})
+        resolvedOp = 'rop.check'
+      }
+      if (stripPrefixes(resolvedRel) !== 'has_prop') {
+        resolutions.push({slot: 'rel', from: resolvedRel, to: 'rel.has_prop', evidence: 'strong:interrogative-kinship-rel'})
+        resolvedRel = 'rel.has_prop'
+      }
+      const nextSubjKin = qIsWhKin ? '' : otherSideRaw
+      if (resolvedSubject !== nextSubjKin) {
+        resolutions.push({slot: 'subject', from: resolvedSubject, to: nextSubjKin, evidence: 'strong:interrogative-kinship-subject'})
+        resolvedSubject = nextSubjKin
+      }
+      if (!sameTerm(resolvedObject, qKinTarget, cs)) {
+        resolutions.push({slot: 'object', from: resolvedObject, to: qKinTarget, evidence: 'strong:interrogative-kinship-target'})
+        resolvedObject = qKinTarget
+      }
+      if (resolvedProp.toLowerCase() !== qKinRole.word) {
+        resolutions.push({slot: 'prop', from: resolvedProp, to: qKinRole.word, evidence: 'strong:interrogative-kinship-role'})
+        resolvedProp = qKinRole.word
+      }
+      if (inlineKinshipPremises.length > 0 && !extractKinshipSeedEdges(rsEnsure.premises).length) {
+        resolutions.push({
+          slot: 'inline_premises',
+          from: '0',
+          to: String(inlineKinshipPremises.length),
+          evidence: 'fallback:rest-of-request-inline-kinship-premises'
+        })
+      }
     }
   }
 
@@ -2942,6 +3132,7 @@ export async function resolveReasonQueryFromClause({
     prop: resolvedProp,
     ...(binaryQueryRel ? {binaryQueryRel} : {}),
     ...(existentialQueryObj ? {existentialQueryObj} : {}),
+    ...(inlineKinshipPremises.length ? {inlineKinshipPremises} : {}),
     ...(graphObjective ? {graphObjective} : {}),
     ...(explicitStepsUnit ? {explicitStepsUnit} : {}),
     nestedBeliefAgents: epistemicSubjects.length >= 2 ? epistemicSubjects.slice(0, 2) : null,
@@ -3481,6 +3672,9 @@ function normalizeCalcOperand(raw) {
       isStructured: false,
       wireId: '',
       value: frac.factor,
+      fracNum: frac.numerator,
+      fracDen: frac.denominator,
+      hadPartitiveOf: Boolean(frac.hadPartitiveOf),
       isFraction: true,
       unit: '',
       countNoun: '',
@@ -3961,6 +4155,45 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
     const pctFrac = (qb.percentValue ?? 0) / 100
     const factor = op === 'add' ? 1 + pctFrac : 1 - pctFrac
     const val = Math.round(qa.value * factor * 1e6) / 1e6
+    const outUnit = qa.unit || ''
+    const outScale = qa.scale || 'scalar'
+    const text = formatQuantityWithEntityUnit(val, outUnit, qa.countNoun)
+    return {
+      ok: true,
+      op,
+      value: val,
+      amount: val,
+      unit: outUnit,
+      scale: outScale,
+      subject: qa.subject || '',
+      citations,
+      sources,
+      text,
+      quantity: {
+        subject: qa.subject || '',
+        amount: val,
+        unit: outUnit,
+        scale: outScale,
+        source: citations[0] || sources[0] || 'calculator',
+        citations,
+        op
+      }
+    }
+  }
+
+  // Partitive rational fraction add/sub (`"Nell had 24 stamps and lost a third of them"` -> `24 - (24 * 1)/3 = 16`, NEVER `23.67`! — `Opus §2`)
+  if (
+    (op === 'add' || op === 'sub') &&
+    qb.isFraction &&
+    !qa.isFraction &&
+    Number.isFinite(qb.fracNum) &&
+    Number.isFinite(qb.fracDen) &&
+    qb.fracDen > 0 &&
+    (!qa.isScalar || Boolean(qa.countNoun) || Boolean(qb.hadPartitiveOf))
+  ) {
+    const fracDelta = (qa.value * qb.fracNum) / qb.fracDen
+    const rawOut = op === 'add' ? qa.value + fracDelta : qa.value - fracDelta
+    const val = Math.round(rawOut * 1e6) / 1e6
     const outUnit = qa.unit || ''
     const outScale = qa.scale || 'scalar'
     const text = formatQuantityWithEntityUnit(val, outUnit, qa.countNoun)

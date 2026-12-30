@@ -223,41 +223,51 @@ export function shortestGraphPath(adj, extraAdj, src, dst, blocked, nodes, weigh
   return null
 }
 
-export function candidateGraphPathArcs(adj, blocked, src, dst) {
-  const fwd = new Set([src])
-  const revAdj = new Map()
-  const q1 = [src]
-  while (q1.length) {
-    const u = q1.shift()
-    for (const a of adj.get(u) ?? []) {
-      if (blocked.has(`${u}|${a.to}`)) continue
-      if (!revAdj.has(a.to)) revAdj.set(a.to, [])
-      revAdj.get(a.to).push(u)
-      if (!fwd.has(a.to)) {
-        fwd.add(a.to)
-        q1.push(a.to)
+export function unweightedCouldAffectShortestCost(adj, blocked, nodes, src, dst, weightedRes) {
+  if (!hasAnyReachablePath(adj, blocked, src, dst)) return false
+  if (!weightedRes) return true
+  if (src === dst && nodes.has(src)) return false
+  const bestKey = (cost, usedUnw) => cost * 2 - (usedUnw ? 1e-4 : 0)
+  const dist = new Map([[src, 0]])
+  const pq = [{node: src, nodes: [src], cost: 0, usedUnweighted: false}]
+  while (pq.length) {
+    pq.sort((a, b) => bestKey(a.cost, a.usedUnweighted) - bestKey(b.cost, b.usedUnweighted))
+    const cur = pq.shift()
+    if (bestKey(cur.cost, cur.usedUnweighted) > (dist.get(cur.node) ?? Infinity) + 1e-7) continue
+    if (cur.node === dst && cur.nodes.length > 1) {
+      return Boolean(cur.usedUnweighted && cur.cost <= weightedRes.cost)
+    }
+    for (const {to, weight, hasWeight} of adj.get(cur.node) ?? []) {
+      if (blocked.has(`${cur.node}|${to}`) || cur.nodes.includes(to)) continue
+      if (hasWeight && (!Number.isFinite(weight) || weight < 0)) continue
+      const stepCost = hasWeight ? weight : 0
+      const nextCost = Math.round((cur.cost + stepCost) * 1e6) / 1e6
+      if (nextCost > weightedRes.cost) continue
+      const nextUnw = Boolean(cur.usedUnweighted || !hasWeight)
+      const nk = bestKey(nextCost, nextUnw)
+      if (nk < (dist.get(to) ?? Infinity) - 1e-7) {
+        dist.set(to, nk)
+        pq.push({node: to, nodes: [...cur.nodes, to], cost: nextCost, usedUnweighted: nextUnw})
       }
     }
   }
-  const bwd = new Set([dst])
-  const q2 = [dst]
-  while (q2.length) {
-    const v = q2.shift()
-    for (const u of revAdj.get(v) ?? []) {
-      if (!bwd.has(u)) {
-        bwd.add(u)
-        q2.push(u)
-      }
+  return false
+}
+
+function hasAnyReachablePath(adj, blocked, src, dst) {
+  if (src === dst) return true
+  const seen = new Set([src])
+  const q = [src]
+  while (q.length) {
+    const u = q.shift()
+    for (const {to} of adj.get(u) ?? []) {
+      if (blocked.has(`${u}|${to}`) || seen.has(to)) continue
+      if (to === dst) return true
+      seen.add(to)
+      q.push(to)
     }
   }
-  const out = []
-  for (const u of fwd) {
-    if (!bwd.has(u)) continue
-    for (const a of adj.get(u) ?? []) {
-      if (!blocked.has(`${u}|${a.to}`) && bwd.has(a.to)) out.push(a)
-    }
-  }
-  return out
+  return false
 }
 
 export function resolveComparativeExtremum({ax, wantHigh, allFacts, factMap, byId, dispOf, trace}) {
