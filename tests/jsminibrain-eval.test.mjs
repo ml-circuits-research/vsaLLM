@@ -104,22 +104,27 @@ test('Infinite self-recursion, exponential branching recursion, and infinite loo
 
 test('stageJsMiniBrainWebBundle stages standalone bundle without Node-only modules or external archives', async () => {
   const tmpTarget = resolve(ROOT, 'runs/staged-web/test-jsminibrain-stage')
-  const soupArchive = resolve(ROOT, 'runs/fits/jsminibrain-v1-soup.zip')
+  const v2Archive =
+    [
+      resolve(ROOT, 'runs/fits/jsminibrain-v2-soup.zip'),
+      resolve(ROOT, 'runs/fits/jsminibrain-v2-trial30.zip')
+    ].find(p => existsSync(p)) ?? null
   try {
     const {targetDir, manifest} = await stageJsMiniBrainWebBundle({
       targetDir: tmpTarget,
-      policyArchivePath: existsSync(soupArchive) ? soupArchive : null
+      policyArchivePath: v2Archive
     })
     assert.equal(manifest.application, 'jsMiniBrain')
     assert.equal(manifest.contractVersion, 'jsMiniBrain-v2')
     assert(existsSync(join(targetDir, 'index.html')))
     assert(existsSync(join(targetDir, 'worker.mjs')))
+    assert(existsSync(join(targetDir, 'standalone-runner-worker.mjs')))
     assert(existsSync(join(targetDir, 'app.mjs')))
     assert(existsSync(join(targetDir, 'assets/jsminibrain.zip')))
     assert(existsSync(join(targetDir, 'assets/chunker-i8.sc.gz')))
     assert(existsSync(join(targetDir, 'src/jsminibrain/schemas/k-js/catalog.sop')))
     assert(!existsSync(join(targetDir, 'src/kb/catalog-node.mjs')))
-    if (existsSync(soupArchive)) {
+    if (v2Archive) {
       assert.equal(manifest.policyUntrained, false)
     }
   } finally {

@@ -1,11 +1,12 @@
-// Static Web Bundle Stager for standalone `jsMiniBrain` (`scripts/stage-web-jsminibrain.mjs`) — jsMiniBrain.md §9.
-// Stages strictly into `runs/staged-web/jsMiniBrain` (git-ignored; never touches `nlu-demo`!).
+// Static Web Bundle Stager for standalone `/nlu-demo/jsMiniBrain/` (`scripts/stage-web-jsminibrain.mjs`) — jsMiniBrain.md §9 & Point C.
+// Default target is `runs/staged-web/jsMiniBrain` (git-ignored). Can also stage cleanly to `--target .../nlu-demo/jsMiniBrain`
+// when authorized, with hard safety assertions refusing to touch frozen `/nlu-demo` root or `/nlu-demo/vsaLLM`.
 // Verifies ZERO `vsaLLM` dialogue archives (`vsallm.zip`) and ZERO WebMeet archives (`starts162.zip`, `smalltalk.zip`, etc.).
 
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
-import {join, resolve} from 'node:path'
+import {basename, dirname, join, resolve} from 'node:path'
 import {resolveSopworldsRoot} from './workspace-root.mjs'
 import {compileJsMiniBrainMenu} from '../src/jsminibrain/menu.mjs'
 import {buildBootstrapArchive, unpack} from '../src/vsa/index.mjs'
@@ -13,6 +14,29 @@ import {buildBootstrapArchive, unpack} from '../src/vsa/index.mjs'
 const ROOT = resolve(import.meta.dirname, '..')
 const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 const sha256 = buf => createHash('sha256').update(buf).digest('hex')
+
+function assertSafeTargetDir(targetDir) {
+  const abs = resolve(targetDir)
+  const base = basename(abs)
+  const parentBase = basename(dirname(abs))
+  assert.notEqual(base, 'nlu-demo', `Refusing to stage into nlu-demo root (${abs}); target must be a /jsMiniBrain subfolder!`)
+  assert.notEqual(base, 'vsaLLM', `Refusing to stage into frozen /vsaLLM folder (${abs})!`)
+  if (parentBase === 'nlu-demo') {
+    assert.equal(base, 'jsMiniBrain', `Inside nlu-demo, only /nlu-demo/jsMiniBrain is permitted (got ${abs})`)
+  }
+}
+
+function resolveDefaultPolicyArchive() {
+  const candidates = [
+    resolve(ROOT, 'runs/fits/jsminibrain-v2-best.zip'),
+    resolve(ROOT, 'runs/fits/jsminibrain-v2-soup.zip'),
+    resolve(ROOT, 'runs/fits/jsminibrain-v2-trial30.zip')
+  ]
+  for (const p of candidates) {
+    if (existsSync(p)) return p
+  }
+  return null
+}
 
 function inventoryDir(dir) {
   const out = {}
@@ -37,10 +61,17 @@ export async function stageJsMiniBrainWebBundle({
   chunkerPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz'),
   wasmPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
 } = {}) {
+  assertSafeTargetDir(targetDir)
   rmSync(targetDir, {recursive: true, force: true})
   mkdirSync(join(targetDir, 'assets'), {recursive: true})
 
-  for (const file of ['index.html', 'styles.css', 'app.mjs', 'worker.mjs']) {
+  for (const file of [
+    'index.html',
+    'styles.css',
+    'app.mjs',
+    'worker.mjs',
+    'standalone-runner-worker.mjs'
+  ]) {
     cpSync(join(ROOT, 'web-jsminibrain', file), join(targetDir, file))
   }
 
@@ -51,9 +82,22 @@ export async function stageJsMiniBrainWebBundle({
   })
 
   const config = await compileJsMiniBrainMenu()
+  const chosenArchive = policyArchivePath ?? resolveDefaultPolicyArchive()
   let policyUntrained = false
-  if (policyArchivePath && existsSync(policyArchivePath)) {
-    cpSync(policyArchivePath, join(targetDir, 'assets/jsminibrain.zip'))
+  let usedArchiveSource = 'bootstrap'
+
+  if (chosenArchive && existsSync(chosenArchive)) {
+    const candidateBytes = readFileSync(chosenArchive)
+    const unpackedCand = await unpack(candidateBytes)
+    const candManifest = unpackedCand.get('manifest.json') ?? {}
+    if (candManifest.mode === 'jsMiniBrain' && candManifest.dataset === config.dataset) {
+      cpSync(chosenArchive, join(targetDir, 'assets/jsminibrain.zip'))
+      usedArchiveSource = chosenArchive
+    } else {
+      policyUntrained = true
+      const bootstrapBuf = await buildBootstrapArchive(config)
+      writeFileSync(join(targetDir, 'assets/jsminibrain.zip'), new Uint8Array(bootstrapBuf))
+    }
   } else {
     policyUntrained = true
     const bootstrapBuf = await buildBootstrapArchive(config)
@@ -62,6 +106,10 @@ export async function stageJsMiniBrainWebBundle({
 
   if (existsSync(chunkerPath)) cpSync(chunkerPath, join(targetDir, 'assets/chunker-i8.sc.gz'))
   if (existsSync(wasmPath)) cpSync(wasmPath, join(targetDir, 'assets/kernels.wasm'))
+
+  // Verify standalone-runner-worker.mjs has zero imports from `src/jsminibrain/`
+  const standaloneSrc = readFileSync(join(targetDir, 'standalone-runner-worker.mjs'), 'utf8')
+  assert(!standaloneSrc.includes('./src/'), 'standalone-runner-worker.mjs must remain 100% standalone with zero src/ imports')
 
   const files = inventoryDir(targetDir)
   for (const relPath of Object.keys(files)) {
@@ -86,9 +134,11 @@ export async function stageJsMiniBrainWebBundle({
 
   const manifest = {
     application: 'jsMiniBrain',
+    demoRoute: '/nlu-demo/jsMiniBrain/',
     contractVersion: config.contractVersion,
     datasetHash: config.dataset,
     archiveSha256: files['assets/jsminibrain.zip']?.sha256 ?? null,
+    archiveSource: usedArchiveSource === 'bootstrap' ? 'bootstrap' : basename(usedArchiveSource),
     policyUntrained,
     totalFiles: Object.keys(files).length,
     totalBytes: Object.values(files).reduce((s, f) => s + f.bytes, 0),
@@ -112,6 +162,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     JSON.stringify(
       {
         stagedTo: targetDir,
+        demoRoute: manifest.demoRoute,
+        contractVersion: manifest.contractVersion,
+        archiveSource: manifest.archiveSource,
         policyUntrained: manifest.policyUntrained,
         totalFiles: manifest.totalFiles,
         totalBytes: manifest.totalBytes,
