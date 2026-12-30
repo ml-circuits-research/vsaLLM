@@ -256,7 +256,7 @@ export async function executeKnowledgeGet(call, {kb, batchStore, reading = [], s
   // Relation Guard (`Opus §3.7` & `Opus §2.2` elliptical follow-up focus inheritance):
   const qCtx = readingQuestionContext(reading)
   const activeFocusField = findLastResolvedKnowledgeField(sessionState, history)
-  const {isElliptical} = extractEllipticalFollowUpInfo(qCtx.proj, [batch.query, batch.matched])
+  const {isElliptical, predicateLemmas} = extractEllipticalFollowUpInfo(qCtx.proj, [batch.query, batch.matched])
   let focusInherited = false
 
   if (isElliptical && activeFocusField) {
@@ -283,7 +283,9 @@ export async function executeKnowledgeGet(call, {kb, batchStore, reading = [], s
   const relationMatchesQuestion =
     !qCtx.proj ||
     focusMatchesField ||
-    (typeof kb?.questionMatchesKbField === 'function' ? await kb.questionMatchesKbField(field, qCtx.proj) : true)
+    (typeof kb?.questionMatchesKbField === 'function'
+      ? await kb.questionMatchesKbField(field, qCtx.proj, predicateLemmas)
+      : true)
 
   const guardBlocked = Boolean(batch.episodicBlocked || qCtx.isFirstPersonEpisodic || (qCtx.isQuestion && !relationMatchesQuestion))
   if (qCtx.isQuestion && typeof kb?.recordGuardCheck === 'function') {

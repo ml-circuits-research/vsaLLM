@@ -11,7 +11,7 @@ import {createKnowledgeBase, loadCommonsense} from '../src/kb/index.mjs'
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {executeSelectedTool} from '../src/tools/executor.mjs'
 import {farewellGuardStats} from '../src/tools/converse.mjs'
-import {replayConversation, createEpisodeFeatureExtractor} from '../training/replay-and-pack.mjs'
+import {replayConversation, verifyReplayedTurnOutcome, createEpisodeFeatureExtractor} from '../training/replay-and-pack.mjs'
 
 const SOPWORLDS = resolve(import.meta.dirname, '../..')
 const CHUNKER_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
@@ -380,4 +380,168 @@ test('Commit 2E-2 (3): `replayConversation` outcome & state-delta verification g
   const repUnk = await replayConversation(validUnknown, {config, reader, kb, featureHelper: helper})
   assert.equal(repUnk.ok, true)
   assert.equal(repUnk.steps[0].verificationKind, 'label_verified')
+})
+
+test('Commit 2E-3 (4): Adversarial auditor BLOCKER 1 + HIGH 1 + HIGH 2 + elliptical replay parity regression tests', async () => {
+  const {config, reader, kb} = await getEnv()
+  const helper = createEpisodeFeatureExtractor(config)
+
+  // BLOCKER 1 — Repro 1: Possession story with distractor item ("5 liters of milk" vs "2 liters of water") -> 5 (NEVER 3!)
+  const wmRepro1 = await solveMessageWm(
+    'Ana had 5 liters of milk. Ana bought 2 liters of water. How many liters of milk are left?',
+    reader,
+    kb
+  )
+  assert.equal(wmRepro1.conclusions[0]?.diff, 5, `Repro 1 expected 5, got ${wmRepro1.conclusions[0]?.answer}`)
+
+  // BLOCKER 1 — Repro 2: Two owners ("Ana had 10 apples. Dan had 3 apples. How many apples are left for Ana?") -> 10 (NEVER 7!)
+  const wmRepro2 = await solveMessageWm(
+    'Ana had 10 apples. Dan had 3 apples. How many apples are left for Ana?',
+    reader,
+    kb
+  )
+  assert.equal(wmRepro2.conclusions[0]?.diff, 10, `Repro 2 expected 10, got ${wmRepro2.conclusions[0]?.answer}`)
+
+  // BLOCKER 1 — Repro 3: WH + unit subject ("How many liters of milk are left?") -> 2 (NEVER null / "liters" owner!)
+  const wmRepro3 = await solveMessageWm(
+    'Ana had 3 liters of milk and 5 liters of water. She drank 1 liter of milk. How many liters of milk are left?',
+    reader,
+    kb
+  )
+  assert.equal(wmRepro3.conclusions[0]?.diff, 2, `Repro 3 expected 2, got ${wmRepro3.conclusions[0]?.answer}`)
+
+  // HIGH 1 — Repro 4: Synonym-bridged inverse comparatives ("harder" <-> "difficult" <-> "easier") with incomparable minima -> unknown (NEVER "Arithmetic"!)
+  const repro4Msg = 'Algebra is harder than Calculus. Arithmetic is easier than Algebra. Who is easier?'
+  const wmRepro4 = await solveMessageWm(repro4Msg, reader, kb)
+  assert.equal(
+    wmRepro4.conclusions.filter(c => c.kind === 'qualitative-comparative').length,
+    0,
+    `Repro 4 must abstain (incomparable minima), got ${JSON.stringify(wmRepro4.conclusions)}`
+  )
+  const r4Parts = readVisitorMessage(repro4Msg, reader)
+  let rs4 = createEmptySessionState().reasonState
+  const r4Assert = await executeSelectedTool(
+    {type: 'tool.reason-assert', args: {rel: 'rel.more_than', polarity: 'mod.pos', weight: 'wt.all', subject: 'Algebra', object: 'Calculus', prop: 'harder'}},
+    {stepNumber: 1, reasonState: rs4, inputWires: buildPartInputWires(r4Parts.parts[0]).wires, reading: r4Parts.parts[0], kb}
+  )
+  rs4 = r4Assert.reasonState
+  const r4Query = await executeSelectedTool(
+    {type: 'tool.reason-query', args: {op: 'rop.check', rel: 'rel.more_than', subject: 'arg.none', object: 'arg.none', prop: 'easier'}},
+    {stepNumber: 2, reasonState: rs4, workingMemory: wmRepro4, inputWires: buildPartInputWires(r4Parts.parts.at(-1)).wires, reading: r4Parts.parts.at(-1), kb}
+  )
+  assert.equal(r4Query.outcome.status, 'miss', 'Repro 4 tool.reason-query WH extremum must return miss/unknown')
+  assert.equal(r4Query.reasonState.verdicts['verdict.2'].verdict, 'unknown')
+
+  // HIGH 1 — Repro 5: Transitive synonym-bridged chain ("Calculus > Algebra" & "Arithmetic < Algebra") -> Is Calculus harder than Arithmetic? -> yes!
+  const repro5Msg = 'Calculus is harder than Algebra. Arithmetic is easier than Algebra. Is Calculus harder than Arithmetic?'
+  const wmRepro5 = await solveMessageWm(repro5Msg, reader, kb)
+  assert.equal(wmRepro5.conclusions[0]?.verdict, 'yes', `Repro 5 expected yes, got ${JSON.stringify(wmRepro5.conclusions)}`)
+
+  // HIGH 2 — Reject ALL `miss` outcomes when `!expectsAbstainOrUnknown && !scriptedAbstentionCall`
+  const recallMissConv = {
+    id: 'pack-recall-miss',
+    turns: [
+      {
+        say: 'Where do I live?',
+        drawn: 'nothing',
+        calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.city', role: 'arg.none'}}]
+      }
+    ]
+  }
+  const repRecallMiss = await replayConversation(recallMissConv, {config, reader, kb, featureHelper: helper})
+  assert.equal(repRecallMiss.ok, false)
+  assert.equal(repRecallMiss.droppedReasons['outcome-mismatch:session-recall-miss'], 1)
+
+  const findMissCheck = verifyReplayedTurnOutcome({
+    conv: {id: 'c-find-miss'},
+    turn: {say: 'What is Xyzzyplugh?'},
+    turnIndex: 0,
+    isFinalTurn: true,
+    prevState: createEmptySessionState(),
+    nextState: createEmptySessionState(),
+    calls: [{type: 'tool.knowledge-find', args: {query: 'literal.Xyzzyplugh', source: 'knowledge.general'}}],
+    outcomes: [{status: 'miss', reply: "I don't know."}]
+  })
+  assert.equal(findMissCheck.ok, false)
+  assert.equal(findMissCheck.reason, 'outcome-mismatch:knowledge-find-miss')
+
+  const renderMissCheck = verifyReplayedTurnOutcome({
+    conv: {id: 'c-render-miss', expectedVerdict: 'yes'},
+    turn: {say: 'Is Zorla a frib?'},
+    turnIndex: 0,
+    isFinalTurn: true,
+    prevState: createEmptySessionState(),
+    nextState: createEmptySessionState(),
+    calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: 'verdict.1'}}],
+    outcomes: [{status: 'miss', reply: "I don't know — I don't have enough evidence."}]
+  })
+  assert.equal(renderMissCheck.ok, false)
+  assert.equal(renderMissCheck.reason, 'outcome-mismatch:reason-render-miss')
+
+  // HIGH 2 — Opposite-polarity rendered reply MUST NOT be masked by an intermediate `queryVerdicts` entry!
+  const maskedYesCheck = verifyReplayedTurnOutcome({
+    conv: {id: 'c-masked-yes', expectedVerdict: 'yes'},
+    turn: {say: 'Is A B?'},
+    turnIndex: 0,
+    isFinalTurn: true,
+    prevState: createEmptySessionState(),
+    nextState: createEmptySessionState(),
+    calls: [
+      {type: 'tool.reason-query', args: {}},
+      {type: 'tool.reason-render', args: {}}
+    ],
+    outcomes: [
+      {status: 'found', verdict: 'yes'},
+      {status: 'found', reply: 'No, A is not B.'}
+    ]
+  })
+  assert.equal(maskedYesCheck.ok, false)
+  assert.equal(maskedYesCheck.reason, 'outcome-mismatch:expected-yes')
+
+  const maskedNoCheck = verifyReplayedTurnOutcome({
+    conv: {id: 'c-masked-no', expectedVerdict: 'no'},
+    turn: {say: 'Is A B?'},
+    turnIndex: 0,
+    isFinalTurn: true,
+    prevState: createEmptySessionState(),
+    nextState: createEmptySessionState(),
+    calls: [
+      {type: 'tool.reason-query', args: {}},
+      {type: 'tool.reason-render', args: {}}
+    ],
+    outcomes: [
+      {status: 'found', verdict: 'no'},
+      {status: 'found', reply: 'Yes, A is B.'}
+    ]
+  })
+  assert.equal(maskedNoCheck.ok, false)
+  assert.equal(maskedNoCheck.reason, 'outcome-mismatch:expected-no')
+
+  // Turn-2 elliptical KB follow-up (`history: partHistory` parity in `replayConversation`)
+  const ellipticalConv = {
+    id: 'pack-elliptical-kb',
+    turns: [
+      {
+        say: 'What is the capital of Chile?',
+        drawn: 'nothing',
+        expectedAnswer: 'Santiago',
+        calls: [
+          {type: 'tool.knowledge-find', args: {query: 'literal.Chile', source: 'knowledge.places'}},
+          {type: 'tool.knowledge-get', args: {batch: 'batch.t1', field: 'kb.capital', direction: 'direction.out'}}
+        ]
+      },
+      {
+        say: 'And of Mongolia?',
+        drawn: 'nothing',
+        expectedAnswer: 'Ulaanbaatar',
+        calls: [
+          {type: 'tool.knowledge-find', args: {query: 'literal.Mongolia', source: 'knowledge.places'}},
+          {type: 'tool.knowledge-get', args: {batch: 'batch.t1', field: 'kb.other', direction: 'direction.out'}}
+        ]
+      }
+    ]
+  }
+  const repElliptical = await replayConversation(ellipticalConv, {config, reader, kb, featureHelper: helper})
+  assert.equal(repElliptical.ok, true, `Elliptical KB replay failed: ${JSON.stringify(repElliptical.droppedReasons)}`)
+  assert.equal(repElliptical.steps.at(-1).verificationKind, 'label_verified')
 })

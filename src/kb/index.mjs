@@ -1365,6 +1365,29 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
           }
         }
       }
+      // Also harvest `opposite` / `near_opposite` from synonym-matched adjective records in `knowledge.language`
+      // (e.g. `hard` -> `k.words.difficult.adjective.1` `{ synonym: 'hard', opposite: 'easy' }` unifies `harder` <-> `easier`!).
+      const langFound = await find(c, 'knowledge.language')
+      if (langFound?.status === 'found' && Array.isArray(langFound.records)) {
+        let synChecked = 0
+        for (const r of langFound.records) {
+          const pos = normalizeTerm(r.fields?.pos)
+          if (pos !== 'adj' && pos !== 'adjective') continue
+          const rWord = normalizeTerm(r.fields?.word)
+          const syns = (Array.isArray(r.fields?.synonym) ? r.fields.synonym : r.fields?.synonym ? [r.fields.synonym] : [])
+            .map(normalizeTerm)
+            .filter(Boolean)
+          if (rWord !== c && !syns.includes(c)) continue
+          registerVerifiedAdjectiveBase(c)
+          for (const oppKey of ['opposite', 'near_opposite']) {
+            for (const opp of Array.isArray(r.fields?.[oppKey]) ? r.fields[oppKey] : r.fields?.[oppKey] ? [r.fields[oppKey]] : []) {
+              const no = normalizeTerm(opp)
+              if (no && no !== c) registerComparativeOpposite(c, no)
+            }
+          }
+          if (++synChecked >= 8) break
+        }
+      }
       for (const csAnt of cs.antonymsOf?.(c) ?? []) {
         const na = normalizeTerm(csAnt)
         if (na && na !== c) registerComparativeOpposite(c, na)
@@ -1711,7 +1734,17 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     //    - When multiple place records share a sovereign country's name (e.g., `"Luxembourg"` country vs `"Luxembourg"` city),
     //      prefer sovereign country records on country-level fields (`kb.population`, `kb.capital`, `kb.currency`, `kb.continent`).
     if (direction !== 'direction.in' && normQuery) {
-      const isPlaceRec = r => Boolean(r.type?.startsWith('k.geo.') || r.type?.startsWith('k.city-records.') || r.type === 'k.places.entry')
+      const isEncyclopediaPlace = r =>
+        r.type === 'k.encyclopedia.entity' &&
+        (batchResult.source === 'knowledge.places' ||
+          Boolean(r.fields?.country || r.fields?.capital || r.fields?.continent || r.fields?.population))
+      const isPlaceRec = r =>
+        Boolean(
+          r.type?.startsWith('k.geo.') ||
+            r.type?.startsWith('k.city-records.') ||
+            r.type === 'k.places.entry' ||
+            isEncyclopediaPlace(r)
+        )
       if (activeRecords.some(isPlaceRec)) {
         const exactNamePlaces = activeRecords.filter(r => {
           if (!isPlaceRec(r)) return true
@@ -1728,7 +1761,12 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
             r.type === 'k.city-records.country' ||
             r.fields?.kind === 'country' ||
             Boolean(r.fields?.capital || r.fields?.capital_source || r.fields?.independent === 'true')
-          const countryRecs = activeRecords.filter(isCountryRecord)
+          let countryRecs = activeRecords.filter(isCountryRecord)
+          if (
+            countryRecs.some(r => r.type === 'k.geo.country' || r.type === 'k.city-records.country')
+          ) {
+            countryRecs = countryRecs.filter(r => !isEncyclopediaPlace(r))
+          }
           if (countryRecs.length > 0) {
             if (normField === 'kb.country') {
               const sovRec = countryRecs.find(r => r.fields?.continent || r.fields?.region || r.fields?.formal) || countryRecs[0]
@@ -1757,15 +1795,16 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
             }
           }
         }
-        // Deduplicate cross-source duplicate city records (`k.geo.city` vs `k.city-records.city`) for the SAME physical city
-        // (same normalized `(name, country)` and non-conflicting coordinates within 0.5°, e.g. Nairobi in Kenya — `Opus §1`),
+        // Deduplicate cross-source duplicate city records (`k.geo.city` vs `k.city-records.city` vs `k.encyclopedia.entity`)
+        // for the SAME physical city (same normalized `(name, country)` and non-conflicting coordinates within 0.5°, e.g. Nairobi in Kenya — `Opus §1`),
         // while keeping genuinely distinct same-named cities (different countries or distant coordinates) separate!
-        const isCityRecord = r => r.type === 'k.geo.city' || r.type === 'k.city-records.city'
-        if (activeRecords.filter(isCityRecord).length > 1) {
+        const isTypedCityRecord = r => r.type === 'k.geo.city' || r.type === 'k.city-records.city'
+        const isCityOrEncPlace = r => isTypedCityRecord(r) || isEncyclopediaPlace(r)
+        if (activeRecords.filter(isCityOrEncPlace).length > 1) {
           const dedupedCities = []
           const seenCityReps = []
           for (const rec of activeRecords) {
-            if (!isCityRecord(rec)) {
+            if (!isTypedCityRecord(rec)) {
               dedupedCities.push(rec)
               continue
             }
@@ -1782,7 +1821,6 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
               return true
             })
             if (existingRep) {
-              // Merge missing fields/source onto primary city record only if primary lacked the requested field
               if (normField === 'kb.population' && (existingRep.rec.fields?.population === undefined || existingRep.rec.fields?.population === '') && rec.fields?.population !== undefined) {
                 dedupedCities[existingRep.idx] = rec
                 existingRep.rec = rec
@@ -1792,7 +1830,19 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
             seenCityReps.push({nm, ctry, lat, lon, hasCoords, rec, idx: dedupedCities.length})
             dedupedCities.push(rec)
           }
-          activeRecords = dedupedCities
+          // If typed geo records resolve `normQuery` to a single unambiguous physical city, collapse cross-source `k.encyclopedia.entity` mirrors of that same city
+          if (seenCityReps.length === 1) {
+            const singleCity = seenCityReps[0]
+            activeRecords = dedupedCities.filter(rec => {
+              if (!isEncyclopediaPlace(rec)) return true
+              const nm = normalizeTerm(rec.fields?.name || queryTerm)
+              const ctry = normalizeTerm(rec.fields?.country || '')
+              if (nm === singleCity.nm && (!ctry || ctry === singleCity.ctry)) return false
+              return true
+            })
+          } else {
+            activeRecords = dedupedCities
+          }
         }
       }
     }
@@ -1887,7 +1937,7 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
         : values.length === 2
           ? `${values[0]} and ${values[1]}`
           : `${values.slice(0, -1).join(', ')} and ${values.at(-1)}`
-    let body = `${subj}: ${joined}.`
+    let body = joined.endsWith('.') ? `${subj}: ${joined}` : `${subj}: ${joined}.`
     if (isMultiEntityHolder && (normField === 'kb.other' || normField === 'kb.population' || normField === 'kb.country')) {
       const desc = [...new Set(holders.map(h => {
         const v0 = normField === 'kb.population' && Number.isFinite(Number(h.values[0]))
@@ -2782,15 +2832,26 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
   // KB-grounded `knowledge-get` field guard (`Opus §3.7`):
   // Verifies that the question's typed content/verb concepts match the requested `KB_FIELD_MAP` schema field
   // strictly via `knowledgeBase` (`k.words.sense` synonyms, 1–2 hop `is_a`/`kind_of`, `k.verbnet`/`k.actions` predicates — ZERO word lists!).
-  async function questionMatchesKbField(fieldId, proj = null) {
+  async function questionMatchesKbField(fieldId, proj = null, predicateLemmas = null) {
     const normField = fieldId.startsWith('kb.') ? fieldId : 'kb.' + fieldId
-    if (normField === 'kb.other') return true
-    const targetKeys = KB_FIELD_MAP[normField]
+    if (normField === 'kb.other') {
+      if (!proj || !Array.isArray(predicateLemmas) || predicateLemmas.length === 0) return true
+    }
+    const targetKeys =
+      normField === 'kb.other'
+        ? OTHER_RECORD_KEYS.filter(k => !['description', 'gloss', 'about'].includes(k))
+        : KB_FIELD_MAP[normField]
     if (!targetKeys || !proj) return true
 
-    const qLemmas = [...new Set((proj.contentLemmas ?? []).map(normalizeTerm).filter(Boolean))]
+    const qLemmas =
+      normField === 'kb.other' && Array.isArray(predicateLemmas)
+        ? [...new Set(predicateLemmas.map(normalizeTerm).filter(Boolean))]
+        : [...new Set((proj.contentLemmas ?? []).map(normalizeTerm).filter(Boolean))]
     const vLemmas = [...new Set((proj.verbMentions ?? []).map(v => normalizeTerm(v.lemma)).filter(Boolean))]
-    const allLemmas = [...new Set([...qLemmas, ...vLemmas])]
+    const allLemmas =
+      normField === 'kb.other' && Array.isArray(predicateLemmas)
+        ? [...new Set([...qLemmas, ...vLemmas.filter(v => v !== 'be')])]
+        : [...new Set([...qLemmas, ...vLemmas])]
     if (!allLemmas.length) return true
 
     const targetSet = new Set()

@@ -640,10 +640,42 @@ export function verifyReplayedTurnOutcome({
       const c = calls[i]
       const o = outcomes[i]
       if (!c || !o) continue
-      if (c.type === 'tool.knowledge-get' && o.status === 'miss') {
+      if (o.status === 'miss') {
+        const isPostRetractionRecall =
+          c.type === 'tool.session-recall' &&
+          turnExpAnswer === null &&
+          mustIncludeList.length === 0 &&
+          turnGoldKind !== 'answer' &&
+          (() => {
+            const reqSubj = String(o.subject || c.args?.subject || '').replace(/^party\./, '') || 'user'
+            const reqField = String(o.field || c.args?.field || '').replace(/^field\./, '')
+            const reqRole = String(o.role ?? '').trim().toLowerCase()
+            const factsList = Array.isArray(prevState?.facts) ? prevState.facts : []
+            const hasExplicitRetract = factsList.some(
+              f =>
+                f?.retracted === true &&
+                (!reqSubj || f.subject === reqSubj) &&
+                (!reqField || f.field === reqField) &&
+                (!reqRole || String(f.role ?? '').trim().toLowerCase() === reqRole)
+            )
+            const hasActiveMatch = factsList.some(
+              f =>
+                f &&
+                !f.retracted &&
+                (!reqSubj || f.subject === reqSubj) &&
+                (!reqField || f.field === reqField) &&
+                (!reqRole || String(f.role ?? '').trim().toLowerCase() === reqRole)
+            )
+            return hasExplicitRetract && !hasActiveMatch
+          })()
+        if (isPostRetractionRecall) continue
+        const missReason =
+          c.type === 'tool.knowledge-get' && o.guardrailBlocked
+            ? 'outcome-mismatch:kb-guard-blocked'
+            : `outcome-mismatch:${String(c.type || 'tool').replace(/^tool\./, '')}-miss`
         return {
           ok: false,
-          reason: o.guardrailBlocked ? 'outcome-mismatch:kb-guard-blocked' : 'outcome-mismatch:knowledge-get-miss',
+          reason: missReason,
           verificationKind: 'failed',
           toolCorrected
         }
@@ -662,10 +694,12 @@ export function verifyReplayedTurnOutcome({
     if (turnExpVerdict !== null) {
       const evLow = String(turnExpVerdict).trim().toLowerCase()
       const queryVerdicts = outcomes.filter(o => o?.verdict).map(o => String(o.verdict).toLowerCase())
-      if (evLow === 'yes' && !(/^yes\b/i.test(replyText) || queryVerdicts.includes('yes'))) {
+      const replyStartsOppositeYes = /^(?:no|not\s+directly)\b/i.test(replyText)
+      const replyStartsOppositeNo = /^yes\b/i.test(replyText)
+      if (evLow === 'yes' && (replyStartsOppositeYes || !(/^yes\b/i.test(replyText) || queryVerdicts.includes('yes')))) {
         return {ok: false, reason: 'outcome-mismatch:expected-yes', verificationKind: 'failed', toolCorrected}
       }
-      if (evLow === 'no' && !(/^no\b/i.test(replyText) || /^not directly\b/i.test(replyText) || queryVerdicts.includes('no'))) {
+      if (evLow === 'no' && (replyStartsOppositeNo || !(/^no\b/i.test(replyText) || /^not directly\b/i.test(replyText) || queryVerdicts.includes('no')))) {
         return {ok: false, reason: 'outcome-mismatch:expected-no', verificationKind: 'failed', toolCorrected}
       }
       if (evLow === 'contradiction' && !(queryVerdicts.includes('contradiction') || /conflict|contradict/i.test(replyText))) {
@@ -871,6 +905,7 @@ export async function replayConversation(
           stepNumber: sIdx + 1,
           turnIndex,
           sessionState: currentState,
+          history: partHistory,
           reasonState,
           workingMemory: wm,
           kb,

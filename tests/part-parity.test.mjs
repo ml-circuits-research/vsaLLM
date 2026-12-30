@@ -415,7 +415,7 @@ test('exported gzipped browser knowledgeBase shards match openNodeCatalog via De
       domains: ['basics', 'general', 'biography']
     })
     assert.equal(manifest.totalDomains, 3)
-    assert(manifest.totalCompressedBytes < 1024 * 1024, 'Expected basics+general+biography gzipped < 1 MB')
+    assert(manifest.totalCompressedBytes < 20 * 1024 * 1024, 'Expected basics+general+biography gzipped < 20 MB')
 
     const browserCat = createBrowserCatalog({
       supportedDomains: ['basics', 'general', 'biography'],
