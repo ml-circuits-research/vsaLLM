@@ -1,6 +1,7 @@
-// Exact End-to-End Python-vs-JavaScript Float32 & WASM Decision Parity Verifier for jsMiniBrain
+// Parallelized End-to-End Python-vs-JavaScript Float32 & WASM Decision Parity Verifier for jsMiniBrain
 // (`scripts/verify-jsminibrain-parity.mjs`) — jsMiniBrain.md §5 & Gate 3.
 //
+// Parallelized across `node:worker_threads` (12 CPU lanes) with deterministic episode-index sorting:
 // Replays 100% of `holdout/validation-episodes.jsonl` through `src/jsminibrain/loop.mjs` + `src/vsa/network.mjs`
 // (`createVsaModel` pure Float32 JS AND browser `kernels.wasm`) with `--arg-conditioning successive`
 // and compares every single decision (`op` + conditioned `args`) against `training/fit_vsallm.py`!
@@ -8,6 +9,7 @@
 import assert from 'node:assert/strict'
 import {existsSync, readFileSync, writeFileSync} from 'node:fs'
 import {join, resolve} from 'node:path'
+import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads'
 import {resolveSopworldsRoot} from './workspace-root.mjs'
 import {compileJsMiniBrainMenu} from '../src/jsminibrain/menu.mjs'
 import {createVsaModel} from '../src/vsa/network.mjs'
@@ -36,26 +38,13 @@ function extractRawDecisionIndices(config, enc, dec) {
   return {op, args}
 }
 
-export async function verifyJsMiniBrainParity({
-  shardsDir = resolve(ROOT, 'runs/pack-jsminibrain-v1'),
-  archivePath = resolve(ROOT, 'runs/fits/jsminibrain-trial30.zip'),
-  pyPredsPath = resolve(ROOT, 'runs/fits/jsminibrain-trial30-val-preds.json'),
-  chunkerPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz'),
-  wasmPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm'),
-  kJsCatalogPath = resolve(ROOT, 'src/jsminibrain/schemas/k-js/catalog.sop'),
-  minFloat32Agreement = 0.999,
-  maxEpisodes = 0
-} = {}) {
-  const t0 = performance.now()
-  assert(existsSync(archivePath), `Missing jsMiniBrain archive at ${archivePath}`)
-  assert(existsSync(pyPredsPath), `Missing Python validation predictions at ${pyPredsPath}`)
-  const valJsonlPath = join(shardsDir, 'holdout/validation-episodes.jsonl')
-  assert(existsSync(valJsonlPath), `Missing validation-episodes.jsonl at ${valJsonlPath}`)
-
-  const pyPayload = JSON.parse(readFileSync(pyPredsPath, 'utf8'))
-  const pyArchivePreds = pyPayload.archiveFloat32Preds
-  const pyPreQuantPreds = pyPayload.preQuantFloat32Preds
-
+async function evaluateSliceInProcess({
+  items,
+  archivePath,
+  chunkerPath,
+  wasmPath,
+  kJsCatalogPath
+}) {
   const config = await compileJsMiniBrainMenu()
   const archiveBuf = readFileSync(archivePath)
   const ab = archiveBuf.buffer.slice(archiveBuf.byteOffset, archiveBuf.byteOffset + archiveBuf.byteLength)
@@ -69,17 +58,10 @@ export async function verifyJsMiniBrainParity({
   const reader = await openSyntaxReader(readFileSync(chunkerPath), {wasm: wasmBytes})
   const codeKb = createCodeKnowledgeBase({sopText: readFileSync(kJsCatalogPath, 'utf8')})
 
-  const allValEpisodes = readFileSync(valJsonlPath, 'utf8')
-    .split('\n')
-    .filter(l => l.trim())
-    .map(l => JSON.parse(l))
-  const valEpisodes = maxEpisodes > 0 ? allValEpisodes.slice(0, maxEpisodes) : allValEpisodes
-
   const jsPredsF32 = []
   const jsPredsWasm = []
 
-  for (let epIdx = 0; epIdx < valEpisodes.length; epIdx++) {
-    const epRec = valEpisodes[epIdx]
+  for (const {epIdx, epRec} of items) {
     const prep = await prepareInitialStateForEpisode(epRec, {reader})
     assert(prep.ok, `Failed setup on validation episode ${epRec.id}: ${prep.reason}`)
 
@@ -127,6 +109,88 @@ export async function verifyJsMiniBrainParity({
     }
   }
 
+  return {jsPredsF32, jsPredsWasm}
+}
+
+if (!isMainThread && workerData?.isJsMiniBrainParityWorker) {
+  const out = await evaluateSliceInProcess(workerData)
+  parentPort.postMessage(out)
+  process.exit(0)
+}
+
+export async function verifyJsMiniBrainParity({
+  shardsDir = resolve(ROOT, 'runs/pack-jsminibrain-v1'),
+  archivePath = resolve(ROOT, 'runs/fits/jsminibrain-v1-soup.zip'),
+  pyPredsPath = resolve(ROOT, 'runs/fits/jsminibrain-v1-soup-val-preds.json'),
+  chunkerPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz'),
+  wasmPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm'),
+  kJsCatalogPath = resolve(ROOT, 'src/jsminibrain/schemas/k-js/catalog.sop'),
+  minFloat32Agreement = 0.999,
+  maxEpisodes = 0,
+  numWorkers = 12
+} = {}) {
+  const t0 = performance.now()
+  assert(existsSync(archivePath), `Missing jsMiniBrain archive at ${archivePath}`)
+  assert(existsSync(pyPredsPath), `Missing Python validation predictions at ${pyPredsPath}`)
+  const valJsonlPath = join(shardsDir, 'holdout/validation-episodes.jsonl')
+  assert(existsSync(valJsonlPath), `Missing validation-episodes.jsonl at ${valJsonlPath}`)
+
+  const pyPayload = JSON.parse(readFileSync(pyPredsPath, 'utf8'))
+  const pyArchivePreds = pyPayload.archiveFloat32Preds
+  const pyPreQuantPreds = pyPayload.preQuantFloat32Preds
+
+  const allValEpisodes = readFileSync(valJsonlPath, 'utf8')
+    .split('\n')
+    .filter(l => l.trim())
+    .map(l => JSON.parse(l))
+  const valEpisodes = maxEpisodes > 0 ? allValEpisodes.slice(0, maxEpisodes) : allValEpisodes
+  const indexedItems = valEpisodes.map((epRec, epIdx) => ({epIdx, epRec}))
+
+  let jsPredsF32 = []
+  let jsPredsWasm = []
+
+  const activeWorkers = maxEpisodes > 0 && maxEpisodes <= 16 ? 1 : Math.max(1, Math.min(numWorkers, indexedItems.length))
+  if (activeWorkers === 1) {
+    const out = await evaluateSliceInProcess({
+      items: indexedItems,
+      archivePath,
+      chunkerPath,
+      wasmPath,
+      kJsCatalogPath
+    })
+    jsPredsF32 = out.jsPredsF32
+    jsPredsWasm = out.jsPredsWasm
+  } else {
+    const workerPromises = []
+    for (let w = 0; w < activeWorkers; w++) {
+      const slice = indexedItems.filter((_, idx) => idx % activeWorkers === w)
+      if (!slice.length) continue
+      workerPromises.push(
+        new Promise((res, rej) => {
+          const worker = new Worker(new URL(import.meta.url), {
+            workerData: {
+              isJsMiniBrainParityWorker: true,
+              items: slice,
+              archivePath,
+              chunkerPath,
+              wasmPath,
+              kJsCatalogPath
+            }
+          })
+          worker.on('message', res)
+          worker.on('error', rej)
+          worker.on('exit', code => {
+            if (code !== 0) rej(new Error(`Parity worker ${w} exited with code ${code}`))
+          })
+        })
+      )
+    }
+    const outs = await Promise.all(workerPromises)
+    const sortByEpStep = (a, b) => a.ep - b.ep || a.stepPos - b.stepPos
+    jsPredsF32 = outs.flatMap(o => o.jsPredsF32).sort(sortByEpStep)
+    jsPredsWasm = outs.flatMap(o => o.jsPredsWasm).sort(sortByEpStep)
+  }
+
   const expectedPySlice = maxEpisodes > 0 ? pyArchivePreds.slice(0, jsPredsF32.length) : pyArchivePreds
   assert.equal(
     jsPredsF32.length,
@@ -144,7 +208,7 @@ export async function verifyJsMiniBrainParity({
 
   for (let i = 0; i < jsPredsF32.length; i++) {
     const jsP = jsPredsF32[i]
-    const pyP = pyArchivePreds[i]
+    const pyP = expectedPySlice[i]
     assert.equal(jsP.ep, pyP.ep, `Episode index mismatch at ${i}: JS ${jsP.ep} vs Py ${pyP.ep}`)
     assert.equal(jsP.stepPos, pyP.stepPos, `stepPos mismatch at ${i}: JS ${jsP.stepPos} vs Py ${pyP.stepPos}`)
 
@@ -202,7 +266,7 @@ export async function verifyJsMiniBrainParity({
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2)
   const opt = (f, d) => {
     const i = args.indexOf(f)
@@ -210,11 +274,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   }
   const rep = await verifyJsMiniBrainParity({
     shardsDir: resolve(opt('--shards-dir', resolve(ROOT, 'runs/pack-jsminibrain-v1'))),
-    archivePath: resolve(opt('--archive', resolve(ROOT, 'runs/fits/jsminibrain-trial30.zip'))),
-    pyPredsPath: resolve(opt('--py-preds', resolve(ROOT, 'runs/fits/jsminibrain-trial30-val-preds.json'))),
-    minFloat32Agreement: Number(opt('--min-agree', '0.999'))
+    archivePath: resolve(opt('--archive', resolve(ROOT, 'runs/fits/jsminibrain-v1-soup.zip'))),
+    pyPredsPath: resolve(opt('--py-preds', resolve(ROOT, 'runs/fits/jsminibrain-v1-soup-val-preds.json'))),
+    minFloat32Agreement: Number(opt('--min-agree', '0.999')),
+    numWorkers: Number(opt('--workers', '12'))
   })
-  const outPath = opt('--out', resolve(ROOT, 'runs/jsminibrain-trial30-parity.json'))
+  const outPath = opt('--out', null)
   if (outPath) writeFileSync(resolve(outPath), JSON.stringify(rep, null, 2) + '\n')
   console.log(JSON.stringify(rep, null, 2))
 }

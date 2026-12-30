@@ -51,7 +51,7 @@ function buildRuntimeHelpersJs(usedOps, instrumented) {
 
   if (needsAsArr) {
     lines.push(
-      `const __arr = v => { if (Array.isArray(v)) return v; if (typeof v === 'string') return [...v]; throw new TypeError('expected_list'); };`
+      `const __arr = v => { ${tickCall}if (Array.isArray(v)) return v; if (typeof v === 'string') return [...v]; throw new TypeError('expected_list'); };`
     )
   }
   if (needsEq) {
@@ -61,12 +61,12 @@ function buildRuntimeHelpersJs(usedOps, instrumented) {
   }
   if (needsKey) {
     lines.push(
-      `function __key(v) { if (v === null) return 'null'; if (typeof v === 'bigint') return 'bi:' + v; if (typeof v !== 'object') return typeof v + ':' + String(v); if (Array.isArray(v)) return '[' + v.map(__key).join(',') + ']'; return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + __key(v[k])).join(',') + '}'; }`
+      `function __key(v) { ${tickCall}if (v === null) return 'null'; if (typeof v === 'bigint') return 'bi:' + v; if (typeof v !== 'object') return typeof v + ':' + String(v); if (Array.isArray(v)) return '[' + v.map(__key).join(',') + ']'; return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + __key(v[k])).join(',') + '}'; }`
     )
   }
   if (needsCmp) {
     lines.push(
-      `function __cmp(a, b) { if ((typeof a === 'number' || typeof a === 'bigint') && (typeof b === 'number' || typeof b === 'bigint')) { const na = Number(a), nb = Number(b); return na < nb ? -1 : na > nb ? 1 : 0; } if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0; if (Array.isArray(a) && Array.isArray(b)) { const n = Math.min(a.length, b.length); for (let i = 0; i < n; i++) { const c = __cmp(a[i], b[i]); if (c !== 0) return c; } return a.length - b.length; } const sa = JSON.stringify(a) ?? '', sb = JSON.stringify(b) ?? ''; return sa < sb ? -1 : sa > sb ? 1 : 0; }`
+      `function __cmp(a, b) { ${tickCall}if ((typeof a === 'number' || typeof a === 'bigint') && (typeof b === 'number' || typeof b === 'bigint')) { const na = Number(a), nb = Number(b); return na < nb ? -1 : na > nb ? 1 : 0; } if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0; if (Array.isArray(a) && Array.isArray(b)) { const n = Math.min(a.length, b.length); for (let i = 0; i < n; i++) { ${tickCall}const c = __cmp(a[i], b[i]); if (c !== 0) return c; } return a.length - b.length; } const sa = JSON.stringify(a) ?? '', sb = JSON.stringify(b) ?? ''; return sa < sb ? -1 : sa > sb ? 1 : 0; }`
     )
   }
   if (needsGcd) {
@@ -81,7 +81,7 @@ function buildRuntimeHelpersJs(usedOps, instrumented) {
   }
   if (needsStep) {
     lines.push(
-      `function __step(seq, rawStep) { const isStr = typeof seq === 'string', arr = __arr(seq), step = Math.trunc(Number(rawStep)); if (step === 0) throw new Error('slice_step_zero'); const out = []; if (step > 0) { for (let i = 0; i < arr.length; i += step) out.push(arr[i]); } else { for (let i = arr.length - 1; i >= 0; i += step) out.push(arr[i]); } return isStr ? out.join('') : out; }`
+      `function __step(seq, rawStep) { const isStr = typeof seq === 'string', arr = __arr(seq), step = Math.trunc(Number(rawStep)); if (step === 0) throw new Error('slice_step_zero'); const out = []; if (step > 0) { for (let i = 0; i < arr.length; i += step) { ${tickCall}out.push(arr[i]); } } else { for (let i = arr.length - 1; i >= 0; i += step) { ${tickCall}out.push(arr[i]); } } return isStr ? out.join('') : out; }`
     )
   }
   return lines
@@ -192,12 +192,13 @@ export function exportProgramToJavaScript(
     for (const node of reachable) {
       if (node.id === retNode.id) continue
       const expr = node.isNative
-        ? emitNativeNodeExpr(node, refExpr)
+        ? emitNativeNodeExpr(node, refExpr, instrumented)
         : emitNodeExpr(node, refExpr, instrumented)
       const vName = varIdent(node.id)
+      const thunkTick = instrumented ? '__tick(), ' : ''
       if (hasLazyOp) {
         bodyLines.push(`  let _h_${vName} = false, _m_${vName};`)
-        bodyLines.push(`  const ${vName} = () => (_h_${vName} ? _m_${vName} : (_h_${vName} = true, (_m_${vName} = ${expr})));`)
+        bodyLines.push(`  const ${vName} = () => (_h_${vName} ? _m_${vName} : (_h_${vName} = true, (${thunkTick}_m_${vName} = ${expr})));`)
       } else {
         bodyLines.push(`  const ${vName} = ${expr};`)
       }
@@ -225,12 +226,149 @@ export function exportProgramToJavaScript(
   }
 }
 
-function emitNativeNodeExpr(node, refExpr) {
+// Lexer-aware JS block-entry instrumenter for `js.native` expressions and raw JS strings in `runner.mjs`.
+// Injects `__tick();` immediately after the opening `{` of every `function`, `=> {`, `while`, `for`, and `do`
+// block while skipping string/template literals and comments.
+export function instrumentRawJsCode(source) {
+  const src = String(source ?? '')
+  if (!src) return ''
+  const n = src.length
+  let out = ''
+  let i = 0
+  let awaitParenThenBrace = false
+  let awaitDirectBrace = false
+  let parenDepth = 0
+  let seenParen = false
+
+  const isIdentStart = c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_' || c === '$'
+  const isIdentPart = c => isIdentStart(c) || (c >= '0' && c <= '9')
+
+  while (i < n) {
+    const ch = src[i]
+    const next = src[i + 1] ?? ''
+
+    // Line comment
+    if (ch === '/' && next === '/') {
+      const start = i
+      i += 2
+      while (i < n && src[i] !== '\n') i++
+      out += src.slice(start, i)
+      continue
+    }
+    // Block comment
+    if (ch === '/' && next === '*') {
+      const start = i
+      i += 2
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i++
+      if (i < n) i += 2
+      out += src.slice(start, i)
+      continue
+    }
+    // String or template literal
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch
+      const start = i
+      i++
+      while (i < n) {
+        if (src[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (src[i] === q) {
+          i++
+          break
+        }
+        i++
+      }
+      out += src.slice(start, i)
+      continue
+    }
+
+    // Arrow block `=> {`
+    if (ch === '=' && next === '>') {
+      out += '=>'
+      i += 2
+      let k = i
+      while (k < n && /\s/.test(src[k])) k++
+      if (src[k] === '{') {
+        awaitDirectBrace = true
+      }
+      continue
+    }
+
+    if (awaitParenThenBrace) {
+      if (ch === '(') {
+        parenDepth++
+        seenParen = true
+        out += ch
+        i++
+        continue
+      }
+      if (ch === ')' && parenDepth > 0) {
+        parenDepth--
+        out += ch
+        i++
+        if (seenParen && parenDepth === 0) {
+          awaitParenThenBrace = false
+          seenParen = false
+          let k = i
+          while (k < n && /\s/.test(src[k])) k++
+          if (src[k] === '{') awaitDirectBrace = true
+        }
+        continue
+      }
+    }
+
+    if (ch === '{') {
+      if (awaitDirectBrace) {
+        out += '{ __tick(); '
+        awaitDirectBrace = false
+      } else {
+        out += '{'
+      }
+      i++
+      continue
+    }
+
+    if (awaitDirectBrace && !/\s/.test(ch)) {
+      awaitDirectBrace = false
+    }
+
+    if (isIdentStart(ch)) {
+      const prev = i > 0 ? src[i - 1] : ''
+      const start = i
+      i++
+      while (i < n && isIdentPart(src[i])) i++
+      const word = src.slice(start, i)
+      out += word
+      if (prev !== '.' && parenDepth === 0) {
+        if (word === 'function' || word === 'while' || word === 'for') {
+          awaitParenThenBrace = true
+          parenDepth = 0
+          seenParen = false
+        } else if (word === 'do') {
+          let k = i
+          while (k < n && /\s/.test(src[k])) k++
+          if (src[k] === '{') awaitDirectBrace = true
+        }
+      }
+      continue
+    }
+
+    out += ch
+    i++
+  }
+  return out
+}
+
+function emitNativeNodeExpr(node, refExpr, instrumented = false) {
   const hasA = node.args.a && node.args.a !== 'arg.none'
   const hasB = node.args.b && node.args.b !== 'arg.none'
   const argA = hasA ? refExpr(node.args.a) : 'undefined'
   const argB = hasB ? refExpr(node.args.b) : 'undefined'
-  return `((($a, $b) => (${node.sourceCode}))(${argA}, ${argB}))`
+  const bodySrc = instrumented ? instrumentRawJsCode(node.sourceCode) : node.sourceCode
+  const tickPrefix = instrumented ? '__tick(), ' : ''
+  return `((($a, $b) => (${tickPrefix}(${bodySrc})))(${argA}, ${argB}))`
 }
 
 function emitNodeExpr(node, refExpr, instrumented) {
@@ -357,7 +495,7 @@ function emitNodeExpr(node, refExpr, instrumented) {
     }
     case 'op.agg_avg': {
       const emp = hasB ? B() : 'null'
-      return `(arr => arr.length === 0 ? ${emp} : arr.reduce((s, x) => s + Number(x), 0) / arr.length)(__arr(${A()}))`
+      return `(arr => arr.length === 0 ? ${emp} : arr.reduce((s, x) => (${tickExpr}s + Number(x)), 0) / arr.length)(__arr(${A()}))`
     }
     case 'op.agg_min':
     case 'op.agg_max': {
@@ -418,17 +556,17 @@ function emitNodeExpr(node, refExpr, instrumented) {
       return `(((a, b) => { const l1 = __arr(a), l2 = __arr(b), n = Math.min(l1.length, l2.length), out = []; for (let i = 0; i < n; i++) { ${tickStmt}out.push(${pairExpr}); } return out; })(${A()}, ${B()}))`
     }
     case 'op.combine_intersect':
-      return `(((a, b) => { const s2 = new Set(__arr(b).map(__key)), seen = new Set(), out = []; for (const x of __arr(a)) { const k = __key(x); if (s2.has(k) && !seen.has(k)) { seen.add(k); out.push(x); } } return out; })(${A()}, ${B()}))`
+      return `(((a, b) => { const s2 = new Set(__arr(b).map(__key)), seen = new Set(), out = []; for (const x of __arr(a)) { ${tickStmt}const k = __key(x); if (s2.has(k) && !seen.has(k)) { seen.add(k); out.push(x); } } return out; })(${A()}, ${B()}))`
     case 'op.combine_union':
-      return `(((a, b) => { const seen = new Set(), out = []; for (const x of [...__arr(a), ...__arr(b)]) { const k = __key(x); if (!seen.has(k)) { seen.add(k); out.push(x); } } return out; })(${A()}, ${B()}))`
+      return `(((a, b) => { const seen = new Set(), out = []; for (const x of [...__arr(a), ...__arr(b)]) { ${tickStmt}const k = __key(x); if (!seen.has(k)) { seen.add(k); out.push(x); } } return out; })(${A()}, ${B()}))`
     case 'op.combine_diff':
-      return `(((a, b) => { const s2 = new Set(__arr(b).map(__key)); return __arr(a).filter(x => !s2.has(__key(x))); })(${A()}, ${B()}))`
+      return `(((a, b) => { const s2 = new Set(__arr(b).map(__key)); return __arr(a).filter(x => (${tickExpr}!s2.has(__key(x)))); })(${A()}, ${B()}))`
     case 'op.combine_contains':
       return `(((s, v) => typeof s === 'string' ? s.includes(String(v ?? '')) : Array.isArray(s) ? s.some(x => __eq(x, v)) : Boolean(s && typeof s === 'object' && Object.hasOwn(s, String(v))))(${A()}, ${B()}))`
     case 'op.combine_index_of':
       return `(((s, v) => typeof s === 'string' ? s.indexOf(String(v ?? '')) : Array.isArray(s) ? s.findIndex(x => __eq(x, v)) : -1)(${A()}, ${B()}))`
     case 'op.combine_count_val':
-      return `(((s, v) => { if (typeof s === 'string') { const nd = String(v ?? ''); if (!nd) return 0; let c = 0, p = 0; while ((p = s.indexOf(nd, p)) !== -1) { c++; p += nd.length; } return c; } let c = 0; for (const x of __arr(s)) if (__eq(x, v)) c++; return c; })(${A()}, ${B()}))`
+      return `(((s, v) => { if (typeof s === 'string') { const nd = String(v ?? ''); if (!nd) return 0; let c = 0, p = 0; while ((p = s.indexOf(nd, p)) !== -1) { ${tickStmt}c++; p += nd.length; } return c; } let c = 0; for (const x of __arr(s)) { ${tickStmt}if (__eq(x, v)) c++; } return c; })(${A()}, ${B()}))`
 
     // 8. Compute
     case 'op.arith_add':
@@ -502,7 +640,7 @@ function emitNodeExpr(node, refExpr, instrumented) {
     case 'op.bit_shr':
       return `(Math.trunc(Number(${A()})) >> Math.trunc(Number(${B()})))`
     case 'op.bit_popcount':
-      return `(v => { let x = Math.abs(Math.trunc(Number(v))), c = 0; while (x > 0) { c += x & 1; x = Math.floor(x / 2); } return c; })(${A()})`
+      return `(v => { let x = Math.abs(Math.trunc(Number(v))), c = 0; while (x > 0) { ${tickStmt}c += x & 1; x = Math.floor(x / 2); } return c; })(${A()})`
 
     case 'op.cmp_eq':
       return `__eq(${A()}, ${B()})`

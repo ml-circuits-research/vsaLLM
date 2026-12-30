@@ -36,7 +36,9 @@ export function createEmptyJsSessionState({modulePath = 'src/solution.mjs', expo
     examples: [],
     openQuestion: null,
     submittedFnId: null,
+    submittedProgram: null,
     submittedCode: '',
+    submittedInstrumentedCode: '',
     submittedSop: ''
   }
 }
@@ -492,6 +494,7 @@ export async function executeJsMiniBrainTool(
       }
     }
     const exported = exportProgramToJavaScript(prog, {esModule: true, instrumented: false})
+    const exportedInst = exportProgramToJavaScript(prog, {esModule: false, instrumented: true})
     const sopText = serializeProgramToSop(prog, {reading})
     const resWire = wire(
       `res.${stepTag}`,
@@ -510,7 +513,9 @@ export async function executeJsMiniBrainTool(
       nextSessionState: {
         ...sessionState,
         submittedFnId: fnId,
+        submittedProgram: cloneProgramGraph(prog),
         submittedCode: exported.code,
+        submittedInstrumentedCode: exportedInst.code,
         submittedSop: sopText,
         openQuestion: null
       },
@@ -592,6 +597,8 @@ export async function runJsMiniBrainTurn({
   const decisions = []
   const outcomes = []
   let firstCompleteCode = null
+  let firstCompleteInstrumentedCode = null
+  let firstCompleteProgram = null
   let stopReason = 'host_limit'
   let consecutiveRejections = 0
 
@@ -637,8 +644,13 @@ export async function runJsMiniBrainTurn({
     appendJsStepResultWires(encoded, execRes.wires)
 
     if (!firstCompleteCode && findUnfilledHoles(currentState.program).length === 0 && currentState.program.functions.length > 0) {
-      const exp = exportProgramToJavaScript(currentState.program)
-      if (exp.ok) firstCompleteCode = exp.code
+      const exp = exportProgramToJavaScript(currentState.program, {esModule: true, instrumented: false})
+      const expInst = exportProgramToJavaScript(currentState.program, {esModule: false, instrumented: true})
+      if (exp.ok) {
+        firstCompleteCode = exp.code
+        firstCompleteInstrumentedCode = expInst.code
+        firstCompleteProgram = cloneProgramGraph(currentState.program)
+      }
     }
 
     if (execRes.outcome.status === 'rejected') {
@@ -652,7 +664,8 @@ export async function runJsMiniBrainTurn({
     }
   }
 
-  const finalExport = exportProgramToJavaScript(currentState.program)
+  const finalExport = exportProgramToJavaScript(currentState.program, {esModule: true, instrumented: false})
+  const finalExportInst = exportProgramToJavaScript(currentState.program, {esModule: false, instrumented: true})
   const finalSop = serializeProgramToSop(currentState.program, {reading})
   const replyOutput =
     outcomes.findLast(o => o.reply)?.reply ||
@@ -676,7 +689,13 @@ export async function runJsMiniBrainTurn({
     outcomes,
     stopReason,
     firstCompleteCode,
+    firstCompleteInstrumentedCode,
+    firstCompleteProgram,
     finalCode: currentState.submittedCode || (finalExport.ok ? finalExport.code : ''),
+    finalInstrumentedCode:
+      currentState.submittedInstrumentedCode || (finalExportInst.ok ? finalExportInst.code : ''),
+    finalProgram:
+      currentState.submittedProgram || (finalExport.ok ? cloneProgramGraph(currentState.program) : null),
     sopCircuit: currentState.submittedSop || finalSop,
     lastCheck: currentState.program.lastCheck,
     replyText: replyOutput,

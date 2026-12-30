@@ -20,3 +20,12 @@ export function resolveSopworldsRoot(startDir = import.meta.dirname) {
   }
   return resolve(startDir, '../..')
 }
+
+export function resolveSharedSyntaxAssetPaths(startDir = import.meta.dirname) {
+  const sopworlds = resolveSopworldsRoot(startDir)
+  return {
+    sopworldsRoot: sopworlds,
+    chunkerPath: resolve(sopworlds, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz'),
+    wasmPath: resolve(sopworlds, 'wireVM-webmeet/models/common/assets/kernels.wasm')
+  }
+}

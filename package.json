@@ -12,7 +12,10 @@
     "audit": "node scripts/audit.mjs",
     "inventory": "node training/inventory-batches.mjs",
     "replay": "node training/replay-and-pack.mjs",
+    "replay-jsminibrain": "node training/replay-jsminibrain.mjs",
     "eval": "node eval/harness.mjs",
-    "stage-web": "node scripts/stage-web.mjs"
+    "eval-jsminibrain": "node eval/evaluate-jsminibrain.mjs",
+    "stage-web": "node scripts/stage-web.mjs",
+    "stage-web-jsminibrain": "node scripts/stage-web-jsminibrain.mjs"
   }
 }

@@ -8,7 +8,7 @@
 //   - Explicit `runProgramChecks` comparing Typed Preview (`preview.mjs`) vs Native JavaScript (`exporter.mjs`)
 //     and recording disagreements separately from task failures (`jsMiniBrain.md §4`).
 
-import {exportProgramToJavaScript} from './exporter.mjs'
+import {exportProgramToJavaScript, instrumentRawJsCode} from './exporter.mjs'
 import {
   previewProgramOnInput,
   deepCloneValue,
@@ -33,7 +33,8 @@ export function runNativeExportOnInput(
   let resolvedEntry = entryName || 'solve'
 
   if (typeof progOrSource === 'string') {
-    code = progOrSource.replace(/\bexport\s+function\s+/g, 'function ')
+    const stripped = progOrSource.replace(/\bexport\s+function\s+/g, 'function ')
+    code = stripped.includes('__tick(') ? stripped : instrumentRawJsCode(stripped)
   } else {
     const exported = exportProgramToJavaScript(progOrSource, {
       esModule: false,
@@ -107,11 +108,12 @@ export function runNativeExportOnInput(
     }
   } catch (err) {
     const elapsedMs = Number((performance.now() - t0).toFixed(3))
+    const isStackOverflow = err instanceof RangeError && /call stack/i.test(String(err.message ?? ''))
     const interrupted =
-      err.code === 'step_budget_exceeded' || err.code === 'time_budget_exceeded'
+      isStackOverflow || err.code === 'step_budget_exceeded' || err.code === 'time_budget_exceeded'
     return {
       status: interrupted ? 'interrupted' : 'runtime_error',
-      errorCode: err.code || 'runtime_error',
+      errorCode: isStackOverflow ? 'call_depth_exceeded' : err.code || 'runtime_error',
       errorMessage: err.message || String(err),
       output: undefined,
       stepsUsed,
