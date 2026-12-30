@@ -28,6 +28,7 @@ import {
   GRAPH_OBJECTIVE_SENSE_IDS,
   RELATION_CONCEPT_SENSE_IDS,
   ARITHMETIC_QUERY_SENSE_IDS,
+  BOOKING_SUBSLOT_SENSE_IDS,
   createKnowledgeBase,
   createBrowserCatalog,
   loadCommonsense
@@ -140,9 +141,10 @@ test('Commit 2D-1 (2): Automated WordNet 3.1 gloss & supersense audit on EVERY c
     ...Object.values(PRICE_POLE_IDS),
     ...Object.values(GRAPH_OBJECTIVE_SENSE_IDS).flat(),
     ...Object.values(RELATION_CONCEPT_SENSE_IDS).flatMap(x => x.ids),
-    ...Object.values(ARITHMETIC_QUERY_SENSE_IDS).flat()
+    ...Object.values(ARITHMETIC_QUERY_SENSE_IDS).flat(),
+    ...Object.values(BOOKING_SUBSLOT_SENSE_IDS).flat()
   ])
-  assert.ok(allConfiguredIds.size >= 105)
+  assert.ok(allConfiguredIds.size >= 107)
 
   const recordById = new Map()
   for (const wireId of allConfiguredIds) {
@@ -192,11 +194,16 @@ test('Commit 2D-1 (2): Automated WordNet 3.1 gloss & supersense audit on EVERY c
   const gasRec = recordById.get('k.words.gas.noun.2')
   assert.equal(gasRec.fields.supersense, 'noun.substance')
 
-  // 6. Additional sense fixes verified by gloss audit:
+  // 6. Additional sense fixes verified by gloss audit (`2D-1` + `2D-3` Blocker 3):
   const creatorRec = recordById.get('k.words.creator.noun.2')
   assert.match(String(creatorRec.fields.gloss), /person who grows or makes or invents/i)
-  const estRec = recordById.get('k.words.establishment.noun.2')
-  assert.notEqual(estRec.fields.supersense, 'noun.act')
+  const facRec = recordById.get('k.words.facility.noun.1')
+  assert.equal(facRec.fields.supersense, 'noun.artifact')
+  const mercRec = recordById.get('k.words.mercantile_establishment.noun.1')
+  assert.equal(mercRec.fields.supersense, 'noun.artifact')
+  const remDiffRec = recordById.get('k.words.remainder.noun.3')
+  assert.equal(remDiffRec.fields.supersense, 'noun.quantity')
+  assert.match(String(remDiffRec.fields.gloss), /remains after subtraction|subtrahend/i)
   const munRec = recordById.get('k.words.municipality.noun.2')
   assert.notEqual(munRec.fields.supersense, 'noun.act')
 })
@@ -418,4 +425,114 @@ test('Commit 2D-2 (5): Per-owner arithmetic ledgers, per-clause `N containers of
     assert.doesNotMatch(rEth.replyText, /goodbye/i)
     assert.ok(rEth.exchange.outcomes.some(o => o.resolutions?.some(r => r.evidence === 'strong:non-farewell-request-clause')))
   }
+})
+
+test('Commit 2D-3 (6): Polysemous comparative axis coverage, non-elliptical copular `"What is X?"` & intervening-turn focus expiry, `bakery`/`charity` & arithmetic `difference`, `kb.country` sovereign preference, and base-only syllogism proof steps', async () => {
+  const {config, reader, kb, v4Model} = await getEnv()
+
+  // 1. Blocker 1 — Polysemous `shorter` (`long:short` vs `short:tall`) selects axis by max `canonicalPremiseId` coverage:
+  //    (a) Incomparable branch: "Iorwerth is taller than Mabli. Gwilym is shorter than Iorwerth. Who is shorter?" -> MUST be `unknown`!
+  await kb.warmComparativeTerm('taller')
+  await kb.warmComparativeTerm('shorter')
+  let rsIncomp = emptyReasonState()
+  rsIncomp = applyReasonAssert(rsIncomp, {rel: 'rel.more_than', polarity: 'mod.pos', weight: 'wt.all', subject: 'Iorwerth', object: 'Mabli', prop: 'taller'}).reason
+  rsIncomp = applyReasonAssert(rsIncomp, {rel: 'rel.more_than', polarity: 'mod.pos', weight: 'wt.all', subject: 'Gwilym', object: 'Iorwerth', prop: 'shorter'}).reason
+  const qIncomp = solveReasonQuery(rsIncomp, {op: 'rop.check', rel: 'rel.more_than', subject: '', object: '', prop: 'shorter'}, {isWhQuestion: true})
+  assert.equal(qIncomp.verdict, 'unknown', `Incomparable "Who is shorter?" must be unknown, got ${JSON.stringify(qIncomp)}`)
+
+  //    (b) Mixed `taller` + `shorter` transitive chain: "Mabli is taller than Iorwerth. Gwilym is shorter than Iorwerth. Is Gwilym shorter than Mabli?" -> `yes`!
+  let rsMixed = emptyReasonState()
+  rsMixed = applyReasonAssert(rsMixed, {rel: 'rel.more_than', polarity: 'mod.pos', weight: 'wt.all', subject: 'Mabli', object: 'Iorwerth', prop: 'taller'}).reason
+  rsMixed = applyReasonAssert(rsMixed, {rel: 'rel.more_than', polarity: 'mod.pos', weight: 'wt.all', subject: 'Gwilym', object: 'Iorwerth', prop: 'shorter'}).reason
+  const qMixedYes = solveReasonQuery(rsMixed, {op: 'rop.check', rel: 'rel.more_than', subject: 'Gwilym', object: 'Mabli', prop: 'shorter'}, {isWhQuestion: false})
+  assert.equal(qMixedYes.verdict, 'yes')
+  const qMixedNo = solveReasonQuery(rsMixed, {op: 'rop.check', rel: 'rel.more_than', subject: 'Mabli', object: 'Gwilym', prop: 'shorter'}, {isWhQuestion: false})
+  assert.equal(qMixedNo.verdict, 'no')
+
+  if (v4Model) {
+    const sInc = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    await sInc.send('Iorwerth is taller than Mabli. Gwilym is shorter than Iorwerth.')
+    const rInc = await sInc.send('Who is shorter?')
+    assert.doesNotMatch(rInc.replyText, /^Gwilym\.?$/i)
+    assert.match(rInc.replyText, /don't know|enough evidence/i)
+
+    const sMix = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    await sMix.send('Mabli is taller than Iorwerth. Gwilym is shorter than Iorwerth.')
+    const rMix = await sMix.send('Is Gwilym shorter than Mabli?')
+    assert.match(rMix.replyText, /^Yes\b/i)
+  }
+
+  // 2. Blocker 2 — Non-elliptical finite copular `"What is X?"` & intervening non-knowledge turn MUST NOT inherit stale `knowledgeFocus`:
+  if (v4Model) {
+    const sLob = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const rSp = await sLob.send('How many legs does a spider have?')
+    assert.match(rSp.replyText, /\b8\b/)
+    const rWhatLob = await sLob.send('What is a lobster?')
+    assert.doesNotMatch(rWhatLob.replyText, /\b10 legs\b/i, `"What is a lobster?" must never inherit kb.legs: ${rWhatLob.replyText}`)
+
+    const sTea = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const rCh = await sTea.send('What is the capital of Chile?')
+    assert.match(rCh.replyText, /Santiago/i)
+    await sTea.send('I like tea.')
+    const rMon = await sTea.send('What is Mongolia?')
+    assert.doesNotMatch(rMon.replyText, /capital of Mongolia is Ulaanbaatar/i, `"What is Mongolia?" after "I like tea." must never inherit kb.capital: ${rMon.replyText}`)
+    const rEllipAfterTea = await sTea.send('And of Mongolia?')
+    assert.doesNotMatch(rEllipAfterTea.replyText, /capital of Mongolia is Ulaanbaatar/i, `Stale focus must expire after non-knowledge turn`)
+  }
+
+  // 3. Blocker 3 — `establishment_or_transport` (`bakery === true`, `charity === false`) & `ARITHMETIC_QUERY_SENSE_IDS.difference`:
+  assert.equal(await kb.isKindOf('bakery', 'establishment_or_transport'), true)
+  assert.equal(await kb.isKindOf('restaurant', 'establishment_or_transport'), true)
+  assert.equal(await kb.isKindOf('airport', 'establishment_or_transport'), true)
+  assert.equal(await kb.isKindOf('charity', 'establishment_or_transport'), false)
+  assert.equal(await kb.isKindOf('committee', 'establishment_or_transport'), false)
+
+  assert.equal((await kb.arithmeticQueryConceptsOf(['difference'])).has('difference'), true)
+  assert.equal((await kb.arithmeticQueryConceptsOf(['remainder'])).has('difference'), true)
+  assert.equal((await kb.arithmeticQueryConceptsOf(['departure'])).has('difference'), false)
+  assert.equal((await kb.arithmeticQueryConceptsOf(['variation'])).has('difference'), false)
+
+  // 4. Minor 1 — `kb.country` sovereign preference (`Luxembourg` vs `Mexico City` / `Panama City`):
+  const luxBatch = await kb.find('Luxembourg', 'knowledge.places')
+  const luxCountry = kb.get({...luxBatch, query: 'Luxembourg'}, 'kb.country')
+  assert.equal(luxCountry.status, 'found')
+  assert.doesNotMatch(luxCountry.body, /Luxembourg is in Luxembourg\./i)
+  assert.match(luxCountry.body, /sovereign country/i)
+
+  const mexBatch = await kb.find('Mexico City', 'knowledge.places')
+  const mexCountry = kb.get({...mexBatch, query: 'Mexico City'}, 'kb.country')
+  assert.equal(mexCountry.status, 'found')
+  assert.equal(mexCountry.body, 'Mexico City is in Mexico.')
+
+  const panBatch = await kb.find('Panama City', 'knowledge.places')
+  const panCountry = kb.get({...panBatch, query: 'Panama City'}, 'kb.country')
+  assert.equal(panCountry.status, 'found')
+  assert.match(panCountry.body, /Panama/)
+
+  // 5. Minor 2 — Datalog multi-hop syllogism renders ONLY base premises (`st.status !== 'derived'`):
+  let rsSyl = emptyReasonState()
+  rsSyl = applyReasonAssert(rsSyl, {rel: 'rel.is_a', polarity: 'mod.pos', weight: 'wt.all', subject: 'drell', object: 'plonk', ruleQuantifier: 'all'}).reason
+  rsSyl = applyReasonAssert(rsSyl, {rel: 'rel.is_a', polarity: 'mod.pos', weight: 'wt.all', subject: 'plonk', object: 'yarrick', ruleQuantifier: 'all'}).reason
+  rsSyl = applyReasonAssert(rsSyl, {rel: 'rel.is_a', polarity: 'mod.neg', weight: 'wt.never', subject: 'yarrick', object: 'mirsh', ruleQuantifier: 'no'}).reason
+  rsSyl = applyReasonAssert(rsSyl, {rel: 'rel.is_a', polarity: 'mod.pos', weight: 'wt.all', subject: 'Ysolde', object: 'drell'}).reason
+  const qSyl = solveReasonQuery(rsSyl, {op: 'rop.check', rel: 'rel.is_a', subject: 'Ysolde', object: 'mirsh'})
+  assert.equal(qSyl.verdict, 'no')
+  assert.equal(qSyl.steps.some(st => /drell is yarrick|Ysolde is yarrick|Ysolde is not mirsh/i.test(st)), false, `Intermediate derived steps leaked: ${JSON.stringify(qSyl.steps)}`)
+  assert.equal(qSyl.steps.length, 4)
+
+  // 6. Minor 3 — `executeDialogSay` forwards `resolutions` on `aboutRef` early returns when `act.farewell` was rewritten:
+  const qNonFarewell = readVisitorMessage('Where does my sister work?', reader).parts[0]
+  const sayAboutNothing = await executeSelectedTool(
+    {type: 'tool.dialog-say', args: {act: 'act.farewell', topic: 'topic.other', tone: 'tone.neutral', move: 'move.close', field: 'arg.none', kind: 'kind.none', about: '@wm.n1'}},
+    {
+      stepNumber: 1,
+      sessionState: createEmptySessionState(),
+      workingMemory: {doubts: [], offers: [], nothings: [{id: 'wm.n1', detail: "I don't know — you haven't told me that yet."}]},
+      inputWires: buildPartInputWires(qNonFarewell).wires,
+      reading: qNonFarewell,
+      kb
+    }
+  )
+  assert.equal(sayAboutNothing.outcome.status, 'miss')
+  assert.ok(sayAboutNothing.outcome.resolutions?.some(r => r.evidence === 'strong:non-farewell-request-clause'))
 })

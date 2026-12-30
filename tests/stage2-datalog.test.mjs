@@ -302,7 +302,7 @@ test('Commit 2A (4): Graph schema — symmetric non-transitive `connected_to`, `
 
   // Explicit direct edge question (`Astra §3`):
   //   - Open world (`stateK` without `!connected_to` and without `closedWorld: true`) -> `unknown`!
-  //   - Closed world (`strictRuleWorld: true`) or explicit `!connected_to` -> `'no'`!
+  //   - Closed world (`closedWorld: true`) or explicit `!connected_to` -> `'no'`!
   const qDir = readVisitorMessage('Is Kessel directly connected to Ostrow?', reader).parts[0]
   const wmDir = await buildWorkingMemory({sessionState: stateK, partReading: qDir, kb, enableDeduction: true})
   assert.equal(wmDir.conclusions.length, 1)

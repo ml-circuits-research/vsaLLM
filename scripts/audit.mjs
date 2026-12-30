@@ -214,7 +214,7 @@ const STRUCTURAL_CODE_TOKENS = new Set([
   'contradiction', 'conflict', 'tie', 'yes', 'no', 'unknown', 'true', 'false', 'none', 'null', 'all', 'alt',
   'prior', 'latest', 'asked', 'setup', 'distractor', 'target', 'targets', 'options', 'chosen', 'winner', 'runnerUp',
   'user', 'visitor', 'assistant', 'self', 'world', 'public', 'told', 'said', 'derived', 'kb', 'session', 'commonsense',
-  'calculator', 'solver', 'booking', 'reservation', 'request', 'cuisine', 'destination', 'departure',
+  'calculator', 'solver', 'booking', 'reservation', 'request',
   'personal', 'story', 'rule', 'entities',
   'noun', 'verb', 'adj', 'adjective', 'adverb', 'singular', 'plural', 'cardinal', 'ordinal', 'declarative',
   'interrogative', 'imperative', 'nonfinite', 'fragment', 'nominal', 'modifier', 'marker', 'auxiliary', 'negation',
