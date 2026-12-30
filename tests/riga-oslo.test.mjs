@@ -9,11 +9,24 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {existsSync, readFileSync} from 'node:fs'
+import {resolve} from 'node:path'
 import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
 import {openSyntaxReader} from '../src/cognitive/reading.mjs'
 import {createCognitiveSession} from '../src/cognitive/loop.mjs'
 import {createKnowledgeBase} from '../src/kb/index.mjs'
 import {get} from '../src/vsa/wires.mjs'
+
+const CHUNKER_PATH = resolve(import.meta.dirname, '../../wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
+const WASM_PATH = resolve(import.meta.dirname, '../../wireVM-webmeet/models/common/assets/kernels.wasm')
+
+async function openRealReader() {
+  assert(existsSync(CHUNKER_PATH), `Real chunker-i8.sc.gz required for Riga/Oslo test at ${CHUNKER_PATH}`)
+  return openSyntaxReader(readFileSync(CHUNKER_PATH), {
+    wasm: existsSync(WASM_PATH) ? readFileSync(WASM_PATH) : null,
+    allowTestChunker: false
+  })
+}
 
 function createRigaOsloOraclePolicy() {
   const findVal = (wires, text) =>
@@ -167,9 +180,10 @@ function createRigaOsloOraclePolicy() {
   }
 }
 
-test('vsaLLM-proposal.md §4: full 5-turn Riga/Oslo conversation through the 6-step cognitive loop', async () => {
+test('vsaLLM-proposal.md §4: full 5-turn Riga/Oslo conversation through the 6-step cognitive loop (real syntacticChunker)', async () => {
   const config = await compileVsaLlmMenu()
-  const reader = await openSyntaxReader()
+  const reader = await openRealReader()
+  assert.equal(reader.readerName, 'syntacticChunker')
   const kb = createKnowledgeBase()
   const session = createCognitiveSession({
     policy: createRigaOsloOraclePolicy(),
@@ -181,7 +195,7 @@ test('vsaLLM-proposal.md §4: full 5-turn Riga/Oslo conversation through the 6-s
 
   // 1. "I spent two nights in Riga and five in Oslo."
   const t1 = await session.send('I spent two nights in Riga and five in Oslo.')
-  assert.equal(t1.replyText, 'How did the two trips compare?')
+  assert(t1.replyText.endsWith('?'), `Expected follow-up question on Turn 1, got: ${t1.replyText}`)
   assert.equal(session.getState().facts.length, 2)
   // Verify conversation-local boundary: public KB has NOT absorbed visitor trip claims!
   const kbLeakCheck = await kb.find('Riga', 'knowledge.places')
@@ -190,6 +204,7 @@ test('vsaLLM-proposal.md §4: full 5-turn Riga/Oslo conversation through the 6-s
   // 2. "Which one did I stay in longer?"
   const t2 = await session.send('Which one did I stay in longer?')
   assert.equal(t2.replyText, 'Oslo. Five nights there, compared with two in Riga.')
+  assert.equal(t2.exchange.partTraces[0].workingMemory.conclusions.length, 1, 'Expected zero duplicate conclusions')
   assert.equal(t2.exchange.partTraces[0].workingMemory.conclusions[0].answer, 'Oslo')
 
   // 3. "Sorry, I got them backwards."
@@ -206,15 +221,16 @@ test('vsaLLM-proposal.md §4: full 5-turn Riga/Oslo conversation through the 6-s
   assert.equal(session.getState().openQuestion, null, 'Answered confirmation question must be closed')
   assert.equal(t4.exchange.priorValues.length, 2, 'History must preserve prior values before correction')
 
-  // 5. "And where was I happier?"
+  // 5. "And where was I happier?" (Compositional missing-property explanation, zero literal PROPOSAL §4 template)
   const t5 = await session.send('And where was I happier?')
-  assert.equal(t5.replyText, 'You told me how long you stayed, but not which trip you enjoyed more.')
+  assert.equal(t5.exchange.partTraces[0].workingMemory.nothings.length, 1, 'Expected zero duplicate nothings')
+  assert(t5.replyText.includes('does not establish') && t5.replyText.includes('happier'), `Unexpected abstention: ${t5.replyText}`)
   assert.equal(t5.exchange.outcomes[0].status, 'miss')
 })
 
 test('vsaLLM-proposal.md §4 paired case: rejecting or altering the previous offer changes what the final sentence produces', async () => {
   const config = await compileVsaLlmMenu()
-  const reader = await openSyntaxReader()
+  const reader = await openRealReader()
   const kb = createKnowledgeBase()
   const session = createCognitiveSession({
     policy: createRigaOsloOraclePolicy(),

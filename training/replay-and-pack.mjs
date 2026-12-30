@@ -37,17 +37,32 @@ import {executeSelectedTool} from '../src/tools/executor.mjs'
 import {vsaTarget} from '../src/vsa/contract.mjs'
 import {get} from '../src/vsa/wires.mjs'
 import {seed, constantFeatures, space, wireKeys, holes} from '../src/vsa/encoder.mjs'
-import {spans, takenOut, pieces as wordPieces} from '../src/vsa/words.mjs'
+import {spans, takenOut, weightedWordPieces, MAX_WORD_PIECES} from '../src/vsa/words.mjs'
 import {byDependency} from '../src/vsa/propagation.mjs'
 import {buildWireKeyList} from '../src/vsa/network.mjs'
 import {createKnowledgeBase, loadCommonsense} from '../src/kb/index.mjs'
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {COURTESY_PARTICLES, WH_WORDS} from '../src/kb/grammar.mjs'
+import {lemmatiseWord} from '../src/vendor/nlu/morph.mjs'
 import {TARGET_BATCHES, classifyConversation} from './inventory-batches.mjs'
 import mentionTokensList from '../src/vsa/mention-tokens.json' with {type: 'json'}
 
 const lower = s => String(s ?? '').trim().toLowerCase()
-const MAX_PIECES_PER_CELL = 16
+const MAX_PIECES_PER_CELL = MAX_WORD_PIECES
+
+function normLemmaPhrase(raw) {
+  return lower(raw)
+    .replace(/(?:'s|’s)\b/gu, '')
+    .replace(/^(?:the|a|an)\s+/u, '')
+    .replace(/[^a-z0-9\s:.-]/gu, ' ')
+    .split(/\s+/u)
+    .filter(Boolean)
+    .map(w => {
+      const forms = lemmatiseWord(w)
+      return forms.length > 1 ? forms[1] : forms[0] ?? w
+    })
+    .join(' ')
+}
 
 function findValueWireId(wires, rawText) {
   const target = String(rawText ?? '').trim()
@@ -66,6 +81,45 @@ function findValueWireId(wires, rawText) {
     const tight = fold.replace(/\s+/g, '')
     const tg = pool.find(w => lower(get(w, 'text')).replace(/\s+/g, '') === tight)
     if (tg) return tg.id
+  }
+
+  // Morphological singular/plural & possessive span binding (e.g. spoken "lions" <-> label "lion", "Peru's" <-> "Peru")
+  const targetLem = normLemmaPhrase(target)
+  if (targetLem) {
+    for (const pool of [spoken, registers]) {
+      const morphHit = pool.find(w => normLemmaPhrase(get(w, 'text')) === targetLem)
+      if (morphHit) return morphHit.id
+    }
+  }
+  return null
+}
+
+function resolveSemanticWmSelector(selector, visibleWires) {
+  // Format: `wm.c@token1|token2` or `wm.n@token1` or `wm.offer@token1`
+  const atIdx = selector.indexOf('@')
+  if (atIdx < 0) return null
+  const prefix = selector.slice(0, atIdx) // e.g. 'wm.c', 'wm.n', 'wm.offer', 'wm.f', 'wm.d'
+  const mustTokens = selector
+    .slice(atIdx + 1)
+    .split('|')
+    .map(t => lower(t))
+    .filter(Boolean)
+  const candidates = visibleWires.filter(w => typeof w.id === 'string' && w.id.startsWith(prefix))
+  for (const w of candidates) {
+    const textBlob = lower(
+      [
+        get(w, 'summary'),
+        get(w, 'subject'),
+        get(w, 'answer'),
+        get(w, 'spanLabel'),
+        get(w, 'value'),
+        get(w, 'relation'),
+        get(w, 'rel')
+      ]
+        .filter(Boolean)
+        .join(' ')
+    )
+    if (mustTokens.every(tok => textBlob.includes(tok))) return w.id
   }
   return null
 }
@@ -150,35 +204,59 @@ function bindCallArgumentsToHandles(call, visibleWires, lastVerdictId, lastBatch
 
   for (const slot of config.slots[op]) {
     const raw = call.args?.[slot]
-    if (raw === undefined || raw === null || raw === '' || raw === 'arg.none') {
+    const strVal = raw === undefined || raw === null ? '' : String(raw)
+
+    // Check implicit execution handles (`batch`, `verdict`) BEFORE missing-required check so omitted `batch`
+    // after `tool.knowledge-find` binds cleanly to `lastBatchId` (restoring the 768 dropped `knowledge-get` calls!).
+    if (slot === 'batch') {
+      if (strVal && visibleWires.some(w => w.id === strVal)) {
+        boundArgs[slot] = strVal
+        continue
+      }
+      if (lastBatchId) {
+        boundArgs[slot] = lastBatchId
+        continue
+      }
+      return {ok: false, reason: 'missing-batch-handle'}
+    }
+    if (slot === 'verdict') {
+      if (strVal.includes('@') && strVal.startsWith('wm.')) {
+        const resolvedWm = resolveSemanticWmSelector(strVal, visibleWires)
+        if (resolvedWm) {
+          boundArgs[slot] = resolvedWm
+          continue
+        }
+        return {ok: false, reason: 'unmatched-wm-selector:' + strVal}
+      }
+      if (strVal.startsWith('wm.') && visibleWires.some(w => w.id === strVal)) {
+        boundArgs[slot] = strVal
+        continue
+      }
+      if (lastVerdictId && (!strVal || strVal === 'arg.none' || strVal.startsWith('verdict.'))) {
+        boundArgs[slot] = lastVerdictId
+        continue
+      }
+      return {ok: false, reason: 'missing-verdict-handle'}
+    }
+
+    if (raw === undefined || raw === null || strVal === '' || strVal === 'arg.none') {
       if (optSlots.has(slot)) {
         boundArgs[slot] = 'arg.none'
         continue
       }
       return {ok: false, reason: `missing-required:${call.type}.${slot}`}
     }
-    const strVal = String(raw)
     if (publicIds.has(strVal)) {
       boundArgs[slot] = strVal
       continue
     }
-    if (slot === 'verdict') {
-      if (strVal.startsWith('wm.') && visibleWires.some(w => w.id === strVal)) {
-        boundArgs[slot] = strVal
+    if (strVal.includes('@') && strVal.startsWith('wm.')) {
+      const resolvedWm = resolveSemanticWmSelector(strVal, visibleWires)
+      if (resolvedWm) {
+        boundArgs[slot] = resolvedWm
         continue
       }
-      if (lastVerdictId) {
-        boundArgs[slot] = lastVerdictId
-        continue
-      }
-      return {ok: false, reason: 'missing-verdict-handle'}
-    }
-    if (slot === 'batch') {
-      if (lastBatchId) {
-        boundArgs[slot] = lastBatchId
-        continue
-      }
-      return {ok: false, reason: 'missing-batch-handle'}
+      return {ok: false, reason: 'unmatched-wm-selector:' + strVal}
     }
     if (visibleWires.some(w => w.id === strVal)) {
       boundArgs[slot] = strVal
@@ -470,12 +548,8 @@ export async function replayConversation(
         }
 
         const targetVec = vsaTarget(config, encoded.enc, bound.call)
-        decisionTargets.push({
-          stepNumber: sIdx + 1,
-          call: bound.call,
-          target: targetVec
-        })
 
+        // Execute BEFORE committing the training target (Astra §2): NEVER teach the policy a rejected call!
         const execRes = await executeSelectedTool(bound.call, {
           stepNumber: sIdx + 1,
           turnIndex,
@@ -487,6 +561,31 @@ export async function replayConversation(
           reading: partReading,
           batchStore
         })
+        if (execRes.outcome.status === 'rejected') {
+          const rejReason = `rejected:${bound.call.type}:${execRes.outcome.reason || 'invalid'}`
+          droppedReasons[rejReason] = (droppedReasons[rejReason] ?? 0) + 1
+          return {
+            ok: false,
+            steps: [],
+            droppedReasons,
+            rejectedDetail: {
+              convId: conv.id ?? 'conv',
+              turnIndex,
+              partIndex: pIdx,
+              stepNumber: sIdx + 1,
+              say: turn.say,
+              call: bound.call,
+              reason: execRes.outcome.reason || 'invalid'
+            }
+          }
+        }
+
+        decisionTargets.push({
+          stepNumber: sIdx + 1,
+          call: bound.call,
+          target: targetVec
+        })
+
         reasonState = execRes.reasonState
         if (execRes.outcome.verdictId) lastVerdictId = execRes.outcome.verdictId
         if (execRes.outcome.batchId) lastBatchId = execRes.outcome.batchId
@@ -663,9 +762,23 @@ export function createEpisodeFeatureExtractor(config) {
   }
 }
 
-export async function replayConversationsAndAudit(conversations, {config, reader, kb, dropContradictions = true} = {}) {
+export async function replayConversationsAndAudit(
+  conversations,
+  {config, reader, kb, dropContradictions = true, allowTestChunker = false} = {}
+) {
   const activeConfig = config ?? (await compileVsaLlmMenu())
-  const activeReader = reader ?? (await openSyntaxReader())
+  let activeReader = reader
+  if (!activeReader) {
+    const defaultChunker = resolve(import.meta.dirname, '../../wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
+    const defaultWasm = resolve(import.meta.dirname, '../../wireVM-webmeet/models/common/assets/kernels.wasm')
+    activeReader = await openSyntaxReader(
+      existsSync(defaultChunker) ? readFileSync(defaultChunker) : null,
+      {
+        wasm: existsSync(defaultWasm) ? readFileSync(defaultWasm) : null,
+        allowTestChunker
+      }
+    )
+  }
   const activeKb = kb ?? createKnowledgeBase()
   const featureHelper = createEpisodeFeatureExtractor(activeConfig)
 
@@ -976,32 +1089,27 @@ export function buildStandaloneVocabFromTexts(textCountsMap, maxVocab = 16384) {
   return vocab
 }
 
-// Tokenize every unique cell text using `src/vsa/words.mjs` `pieces()` directly for 100.0% JS/PyTorch parity!
+// Tokenize every unique cell text using `src/vsa/words.mjs` `weightedWordPieces()` directly for 100.0% JS/PyTorch parity!
 export function encodeUniqueTextsToPieces(uniqueTexts, vocabList, maxPieces = MAX_PIECES_PER_CELL) {
   const vocabMap = new Map(vocabList.map((w, i) => [w, i]))
   const n = uniqueTexts.length
   const pieceIds = new Int32Array(n * maxPieces)
   const pieceWts = new Float32Array(n * maxPieces)
+  let incompleteWordpieceSums = 0
 
   for (let ti = 0; ti < n; ti++) {
-    const own = String(uniqueTexts[ti] ?? '').split(/\s+/u).filter(Boolean)
-    if (!own.length) continue
-    let slot = 0
+    const pairs = weightedWordPieces(uniqueTexts[ti], vocabMap, maxPieces)
+    if (!pairs.length) continue
     const base = ti * maxPieces
-    for (const word of own) {
-      const cut = wordPieces(word, vocabMap)
-      if (!cut.length) continue
-      const share = 1 / (cut.length * own.length)
-      for (const id of cut) {
-        if (slot < maxPieces) {
-          pieceIds[base + slot] = id
-          pieceWts[base + slot] = share
-          slot++
-        }
-      }
+    let rowSum = 0
+    for (let slot = 0; slot < pairs.length; slot++) {
+      pieceIds[base + slot] = pairs[slot][0]
+      pieceWts[base + slot] = pairs[slot][1]
+      rowSum += pairs[slot][1]
     }
+    if (Math.abs(rowSum - 1.0) > 1e-4) incompleteWordpieceSums++
   }
-  return {pieceIds, pieceWts, maxPieces}
+  return {pieceIds, pieceWts, maxPieces, incompleteWordpieceSums}
 }
 
 function align8(offset) {
@@ -1047,10 +1155,14 @@ async function runWorkerShard({
   csPath,
   catalogDir
 }) {
+  if (!chunkerPath || !existsSync(chunkerPath)) {
+    throw Error(`Missing required syntacticChunker file at ${chunkerPath} — refusing fallback chunker during packing`)
+  }
   const config = await compileVsaLlmMenu()
   const wasmBytes = existsSync(wasmPath) ? readFileSync(wasmPath) : null
-  const reader = await openSyntaxReader(existsSync(chunkerPath) ? readFileSync(chunkerPath) : null, {
-    wasm: wasmBytes
+  const reader = await openSyntaxReader(readFileSync(chunkerPath), {
+    wasm: wasmBytes,
+    allowTestChunker: false
   })
   const cs = existsSync(csPath) ? await loadCommonsense(readFileSync(csPath)) : null
   const catalog = openNodeCatalog(catalogDir)
@@ -1324,11 +1436,15 @@ export async function packConversationsToBinaryShards(
   const vocab = existingVocab ?? buildStandaloneVocabFromTexts(globalTextFreq, maxVocab)
   writeFileSync(join(outDir, 'vocab.json'), JSON.stringify(vocab) + '\n')
 
-  const {pieceIds, pieceWts, maxPieces} = encodeUniqueTextsToPieces(globalTexts, vocab, MAX_PIECES_PER_CELL)
+  const {pieceIds, pieceWts, maxPieces, incompleteWordpieceSums} = encodeUniqueTextsToPieces(
+    globalTexts,
+    vocab,
+    MAX_PIECES_PER_CELL
+  )
   writeAlignedSections(
     join(outDir, 'texts.bin'),
     join(outDir, 'texts.meta.json'),
-    {uniqueTexts: globalTexts.length, maxPieces, vocabSize: vocab.length},
+    {uniqueTexts: globalTexts.length, maxPieces, vocabSize: vocab.length, incompleteWordpieceSums},
     [
       ['piece_ids', 'int32', pieceIds],
       ['piece_wts', 'float32', pieceWts]
@@ -1516,9 +1632,130 @@ export async function packConversationsToBinaryShards(
   }
   writeFileSync(join(outDir, 'menu.json'), JSON.stringify(menuSpec) + '\n')
 
+  // Compute actual post-pack diagnostics directly over packed binary shards (`packDataSha256`, per-op decision counts,
+  // `@wm.*` target position shares, `hostRejectionTargets`, and `duplicateWmConclusions`/`duplicateWmNothings`)!
+  const packHasher = createHash('sha256')
+  packHasher.update(readFileSync(join(outDir, 'vocab.json')))
+  packHasher.update(readFileSync(join(outDir, 'texts.bin')))
+
+  const postPackOpCounts = Object.fromEntries(
+    config.ops.map((opName, idx) => [idx === 0 ? 'STOP' : opName, 0])
+  )
+  const nConst = config.constants
+  const clsHostRej = config.classes.indexOf('host.rejection')
+  const clsWmConc = config.classes.indexOf('wm.conclusion')
+  const clsWmNothing = config.classes.indexOf('wm.nothing')
+  const clsWmOffer = config.classes.indexOf('wm.offer')
+  const clsWmFact = config.classes.indexOf('wm.fact')
+  const clsWmDoubt = config.classes.indexOf('wm.doubt')
+  const wmTypeSet = new Set([clsWmConc, clsWmNothing, clsWmOffer, clsWmFact, clsWmDoubt].filter(x => x > 0))
+
+  let hostRejectionCells = 0
+  let hostRejectionTargets = 0
+  let duplicateWmConclusions = 0
+  let duplicateWmNothings = 0
+  const wmPosCounts = {pos1: 0, pos2: 0, pos3Plus: 0, total: 0}
+  const wmPosByType = {}
+
+  for (const sm of shardManifests) {
+    const binBytes = readFileSync(join(outDir, sm.binFile))
+    packHasher.update(binBytes)
+    const metaJson = JSON.parse(readFileSync(join(outDir, sm.metaFile), 'utf8'))
+    const sec = metaJson.sections
+    const epStarts = readTypedSection(binBytes, sec.ep_cell_starts)
+    const cGone = readTypedSection(binBytes, sec.cell_gone)
+    const cTypes = readTypedSection(binBytes, sec.cell_types)
+    const cTextIds = readTypedSection(binBytes, sec.cell_text_ids)
+    const decs = readTypedSection(binBytes, sec.decisions)
+
+    // Check every episode for host.rejection cells and duplicate wm.conclusion / wm.nothing texts
+    for (let ei = 0; ei < sm.episodes; ei++) {
+      const c0 = epStarts[ei]
+      const c1 = epStarts[ei + 1]
+      const seenConcText = new Set()
+      const seenNothingText = new Set()
+      let epHadRej = false
+      for (let ci = c0; ci < c1; ci++) {
+        if (cGone[ci]) continue
+        const t = cTypes[ci]
+        if (t === clsHostRej) {
+          hostRejectionCells++
+          epHadRej = true
+        } else if (t === clsWmConc) {
+          const tid = cTextIds[ci]
+          if (tid >= 0 && seenConcText.has(tid)) duplicateWmConclusions++
+          if (tid >= 0) seenConcText.add(tid)
+        } else if (t === clsWmNothing) {
+          const tid = cTextIds[ci]
+          if (tid >= 0 && seenNothingText.has(tid)) duplicateWmNothings++
+          if (tid >= 0) seenNothingText.add(tid)
+        }
+      }
+      if (epHadRej) hostRejectionTargets++
+    }
+
+    // Count post-pack operations and `@wm.*` target candidate positions (1-indexed within same `wm.*` class in the episode!)
+    for (let di = 0; di < sm.decisions; di++) {
+      const base = di * decStride
+      const epIdx = decs[base]
+      const opIdx = decs[base + 2]
+      const opLabel = opIdx === 0 ? 'STOP' : config.ops[opIdx] ?? `op_${opIdx}`
+      postPackOpCounts[opLabel] = (postPackOpCounts[opLabel] ?? 0) + 1
+
+      const c0 = epStarts[epIdx]
+      const c1 = epStarts[epIdx + 1]
+      for (let a = 0; a < arity; a++) {
+        const argAddr = decs[base + 3 + a]
+        if (argAddr < nConst) continue
+        const locCell = argAddr - nConst
+        const absCell = c0 + locCell
+        if (absCell < c0 || absCell >= c1) continue
+        const argType = cTypes[absCell]
+        if (!wmTypeSet.has(argType)) continue
+
+        // Compute 1-based rank among selectable `@wm.*` wires of the SAME class in this episode
+        let rankInClass = 0
+        for (let ci = c0; ci <= absCell; ci++) {
+          if (!cGone[ci] && cTypes[ci] === argType) rankInClass++
+        }
+        wmPosCounts.total++
+        if (rankInClass === 1) wmPosCounts.pos1++
+        else if (rankInClass === 2) wmPosCounts.pos2++
+        else wmPosCounts.pos3Plus++
+
+        const clsName = config.classes[argType] ?? `cls_${argType}`
+        if (!wmPosByType[clsName]) wmPosByType[clsName] = {pos1: 0, pos2: 0, pos3Plus: 0, total: 0}
+        wmPosByType[clsName].total++
+        if (rankInClass === 1) wmPosByType[clsName].pos1++
+        else if (rankInClass === 2) wmPosByType[clsName].pos2++
+        else wmPosByType[clsName].pos3Plus++
+      }
+    }
+  }
+
+  const packDataSha256 = packHasher.digest('hex')
+  const pos1Share = wmPosCounts.total > 0 ? Number((wmPosCounts.pos1 / wmPosCounts.total).toFixed(4)) : 0
+  const item2PlusShare =
+    wmPosCounts.total > 0
+      ? Number(((wmPosCounts.pos2 + wmPosCounts.pos3Plus) / wmPosCounts.total).toFixed(4))
+      : 0
+
   return {
     config,
     vocab,
+    packDataSha256,
+    incompleteWordpieceSums,
+    hostRejectionCells,
+    hostRejectionTargets,
+    duplicateWmConclusions,
+    duplicateWmNothings,
+    postPackOpCounts,
+    wmTargetPositions: {
+      ...wmPosCounts,
+      pos1Share,
+      item2PlusShare,
+      byClass: wmPosByType
+    },
     conversationsInput: conversations.length,
     conversationsPacked: conversationsOk,
     episodesPacked: totalEpisodesPacked,
@@ -1529,6 +1766,28 @@ export async function packConversationsToBinaryShards(
     dropped,
     shards: shardManifests
   }
+}
+
+function slidingFiveGrams(normStr) {
+  const toks = normStr.split(' ').filter(Boolean)
+  const out = []
+  for (let i = 0; i + 5 <= toks.length; i++) {
+    out.push(toks.slice(i, i + 5).join(' '))
+  }
+  return out
+}
+
+function convOpsSet(conv) {
+  const ops = new Set()
+  for (const t of conv?.turns ?? []) {
+    if (Array.isArray(t?.facts) && t.facts.length > 0) ops.add('tool.session-remember')
+    if (t?.act) ops.add('tool.dialog-say')
+    for (const rc of [...(t?.reason ?? []), ...(t?.calls ?? [])]) {
+      const m = mapLegacyBatchCall(rc)
+      if (m.supported && m.call?.type) ops.add(m.call.type)
+    }
+  }
+  return ops
 }
 
 // CLI entry point: `node training/replay-and-pack.mjs --run A|B [--workers 10] [--limit N] [--out runs/pack-runA]`
@@ -1559,11 +1818,13 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
   const catalogDir = join(datasetRoot, 'worlds/common/catalog')
   const batchesDir = join(datasetRoot, 'datasets/common/simulation/batches')
 
-  // 1. Load sealed holdout conversations AND benchmark utterances (>= 5 words) to enforce 0 evaluation leaks!
-  const holdoutConvs = []
-  const holdoutIds = new Set()
-  const holdoutFiveWordUtterances = new Set()
-  const benchmarkFiveWordUtterances = new Set()
+  if (!existsSync(chunkerPath)) {
+    throw Error(`Missing required syntacticChunker file at ${chunkerPath} — refusing to pack without chunker-i8.sc.gz`)
+  }
+
+  // 1. Build benchmark & PROPOSAL §4 forbidden utterances + sliding 5-grams FIRST!
+  const benchmarkUtterances = new Set()
+  const benchmarkFiveGrams = new Set()
   const proposal4FiveGrams = new Set()
   const normUtt = s =>
     String(s ?? '')
@@ -1575,14 +1836,19 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
 
   for (const p4 of [
     'I spent two nights in Riga and five in Oslo.',
+    'How did the two trips compare?',
     'Which one did I stay in longer?',
+    'Oslo. Five nights there, compared with two in Riga.',
     'Sorry, I got them backwards.',
+    'Do you mean five nights in Riga and two in Oslo?',
     'Yes. So which was longer?',
     'No. So which was longer?',
-    'And where was I happier?'
+    'Riga, by three nights.',
+    'Oslo, by three nights.',
+    'And where was I happier?',
+    'You told me how long you stayed, but not which trip you enjoyed more.'
   ]) {
-    const toks = normUtt(p4).split(' ').filter(Boolean)
-    for (let i = 0; i + 5 <= toks.length; i++) proposal4FiveGrams.add(toks.slice(i, i + 5).join(' '))
+    for (const g of slidingFiveGrams(normUtt(p4))) proposal4FiveGrams.add(g)
   }
 
   if (existsSync(benchmarksRoot)) {
@@ -1608,7 +1874,8 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
               ]) {
                 if (typeof msg === 'string') {
                   const n = normUtt(msg)
-                  if (n.split(' ').length >= 5) benchmarkFiveWordUtterances.add(n)
+                  if (n.split(' ').filter(Boolean).length >= 4) benchmarkUtterances.add(n)
+                  for (const g of slidingFiveGrams(n)) benchmarkFiveGrams.add(g)
                 }
               }
             }
@@ -1619,7 +1886,46 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
     walkBench(benchmarksRoot)
   }
 
+  const hasBenchmarkOrProposalLeak = conv => {
+    for (const t of conv?.turns ?? []) {
+      const n = normUtt(t?.say)
+      const toks = n.split(' ').filter(Boolean)
+      if (toks.length >= 4 && benchmarkUtterances.has(n)) return 'benchmark'
+      for (let gi = 0; gi + 5 <= toks.length; gi++) {
+        const g = toks.slice(gi, gi + 5).join(' ')
+        if (proposal4FiveGrams.has(g)) return 'proposal4'
+        if (benchmarkFiveGrams.has(g)) return 'benchmark'
+      }
+    }
+    return null
+  }
+
+  // 2. Build Stratified Whole-Conversation Validation Split (`~1,200` conversations covering ALL 13 / 13 ops!)
+  //    Identical across Run A and Run B!
+  const holdoutConvs = []
+  const holdoutIds = new Set()
+  const holdoutSeenT0 = new Set()
+  const valOpConvCounts = {}
+
+  const addValidationConv = (conv, keyId) => {
+    if (hasTurn0SingleKnownRecallShortcut(conv)) return false
+    if (hasBenchmarkOrProposalLeak(conv)) return false
+    const t0Sig = turn0CollisionSignature(conv.turns?.[0])
+    if (holdoutSeenT0.has(t0Sig)) return false
+    holdoutSeenT0.add(t0Sig)
+    if (keyId) holdoutIds.add(keyId)
+    holdoutConvs.push(conv)
+    for (const op of convOpsSet(conv)) {
+      valOpConvCounts[op] = (valOpConvCounts[op] ?? 0) + 1
+    }
+    return true
+  }
+
+  // 2a. Explicit holdout files (`vsallm-core-v1/authored/val.jsonl`, `reasoning185/fit/holdout-r185.jsonl`,
+  //     and up to 220 diverse conversations from `smalltalk181/fit/holdout.jsonl.gz`)
   for (const spec of TARGET_BATCHES) {
+    let addedFromSpec = 0
+    const capForSpec = spec.name === 'smalltalk181' ? 220 : Infinity
     for (const hf of spec.holdoutFiles) {
       const p = join(batchesDir, spec.name, hf)
       if (!existsSync(p)) continue
@@ -1627,18 +1933,65 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
       for (const line of raw.split('\n')) {
         if (!line.trim()) continue
         const conv = JSON.parse(line)
-        if (conv.id) holdoutIds.add(`${spec.name}:${conv.id}`)
-        for (const t of conv.turns ?? []) {
-          const n = normUtt(t?.say)
-          if (n.split(' ').length >= 5) holdoutFiveWordUtterances.add(n)
-        }
+        const keyId = conv.id ? `${spec.name}:${conv.id}` : null
+        if (keyId) holdoutIds.add(keyId)
         const cls = classifyConversation(conv, {batchName: spec.name, relFile: hf})
-        if (cls.usable) holdoutConvs.push(conv)
+        if (!cls.usable) continue
+        if (addedFromSpec < capForSpec) {
+          if (addValidationConv(conv, keyId)) addedFromSpec++
+        }
       }
     }
   }
 
-  // 2. Collect eligible training conversations for Run A or Run B (filtering holdout & benchmark leaks!)
+  // 2b. Deterministic stratified carve-out for any under-represented operations (e.g. `reason-scope`, `moved-objects`,
+  //     `smalltalk-coherence186` KB/calc/memory/deductive) so EVERY one of the 13 operations has >= 45 validation examples!
+  //     Whole-conversation carve-out happens BEFORE building `holdoutFiveGrams`, so any 5-gram siblings are excluded from train!
+  const CARVE_TARGETS = [
+    {batch: 'moved-objects-v53', file: 'authored/train.jsonl', cap: 70, mod: 19},
+    {batch: 'reasoning-v9-188', file: 'authored/train.jsonl', cap: 80, mod: 23, preferOp: 'tool.reason-scope'},
+    {batch: 'reasoning185', file: 'authored/slice2-solver-skills.jsonl', cap: 60, mod: 17, preferOp: 'tool.reason-scope'},
+    {batch: 'smalltalk-coherence186', file: 'authored/type-e-property-contrast.jsonl', cap: 50, mod: 19},
+    {batch: 'smalltalk-coherence186', file: 'authored/type-f-calc-time-compare.jsonl', cap: 50, mod: 19},
+    {batch: 'smalltalk-coherence186', file: 'authored/type-b-followon-register.jsonl', cap: 40, mod: 23}
+  ]
+
+  for (const ct of CARVE_TARGETS) {
+    const p = join(batchesDir, ct.batch, ct.file)
+    if (!existsSync(p)) continue
+    const raw = p.endsWith('.gz') ? gunzipSync(readFileSync(p)).toString('utf8') : readFileSync(p, 'utf8')
+    let taken = 0
+    let rowIdx = 0
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue
+      rowIdx++
+      if (taken >= ct.cap) break
+      const conv = JSON.parse(line)
+      const cls = classifyConversation(conv, {batchName: ct.batch, relFile: ct.file})
+      if (!cls.usable || !cls.inRunA) continue
+      const ops = convOpsSet(conv)
+      const keyId = `${ct.batch}:${conv.id ?? rowIdx}`
+      const h = seed(keyId)
+      const pick =
+        (ct.preferOp && ops.has(ct.preferOp) && (valOpConvCounts[ct.preferOp] ?? 0) < 55 && h % 5 === 0) ||
+        h % ct.mod === 0
+      if (!pick) continue
+      if (addValidationConv(conv, keyId)) taken++
+    }
+  }
+
+  // Index ALL utterances (>= 4 words) and ALL sliding 5-grams of the complete validation split!
+  const holdoutUtterances = new Set()
+  const holdoutFiveGrams = new Set()
+  for (const conv of holdoutConvs) {
+    for (const t of conv.turns ?? []) {
+      const n = normUtt(t?.say)
+      if (n.split(' ').filter(Boolean).length >= 4) holdoutUtterances.add(n)
+      for (const g of slidingFiveGrams(n)) holdoutFiveGrams.add(g)
+    }
+  }
+
+  // 3. Collect eligible training conversations for Run A or Run B (enforcing TRUE SLIDING 5-GRAM LEAK FILTERING across ALL batches!)
   const rawCandidates = []
   let holdoutLeaksExcluded = 0
   let benchmarkLeaksExcluded = 0
@@ -1649,30 +2002,29 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
       const p = join(batchesDir, spec.name, relFile)
       if (!existsSync(p)) continue
       const raw = p.endsWith('.gz') ? gunzipSync(readFileSync(p)).toString('utf8') : readFileSync(p, 'utf8')
+      let rowIdx = 0
       for (const line of raw.split('\n')) {
         if (rawCandidates.length >= limit) break
         if (!line.trim()) continue
+        rowIdx++
         const conv = JSON.parse(line)
-        if (conv.id && holdoutIds.has(`${spec.name}:${conv.id}`)) {
+        const keyId = `${spec.name}:${conv.id ?? rowIdx}`
+        if (holdoutIds.has(keyId)) {
           holdoutLeaksExcluded++
           continue
         }
-        let leakKind = null
-        for (const t of conv.turns ?? []) {
-          const n = normUtt(t?.say)
-          const toks = n.split(' ').filter(Boolean)
-          if (toks.length >= 5) {
-            if (holdoutFiveWordUtterances.has(n)) {
+        let leakKind = hasBenchmarkOrProposalLeak(conv)
+        if (!leakKind) {
+          for (const t of conv.turns ?? []) {
+            const n = normUtt(t?.say)
+            const toks = n.split(' ').filter(Boolean)
+            if (toks.length >= 4 && holdoutUtterances.has(n)) {
               leakKind = 'holdout'
               break
             }
-            if (benchmarkFiveWordUtterances.has(n)) {
-              leakKind = 'benchmark'
-              break
-            }
             for (let gi = 0; gi + 5 <= toks.length; gi++) {
-              if (proposal4FiveGrams.has(toks.slice(gi, gi + 5).join(' '))) {
-                leakKind = 'proposal4'
+              if (holdoutFiveGrams.has(toks.slice(gi, gi + 5).join(' '))) {
+                leakKind = 'holdout'
                 break
               }
             }
@@ -1699,7 +2051,7 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
     }
   }
 
-  // 3. Apply corpus diet hygiene (<= 15 max repeat, 0 Turn-0 collisions, ~10-12% KB turn balance, 0% single-known recall shortcuts)
+  // 4. Apply corpus diet hygiene (<= 15 max repeat, 0 Turn-0 collisions, ~10-12% KB turn balance, 0% single-known recall shortcuts)
   const {
     kept: filteredTrain,
     keptByBatch,
@@ -1710,7 +2062,7 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
     maxObservedKbFollowupRepeat
   } = filterCorpusForRun(rawCandidates)
 
-  // Post-filter verification of 0 Turn-0 collisions, 0 single-known recall shortcuts, and 0 eval leaks!
+  // Post-filter verification of 0 Turn-0 collisions, 0 single-known recall shortcuts, and 0 sliding 5-gram leaks!
   const verifyT0 = new Set()
   let verifyTurn0Collisions = 0
   let verifySingleKnownShortcuts = 0
@@ -1722,8 +2074,15 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
     if (hasTurn0SingleKnownRecallShortcut(conv)) verifySingleKnownShortcuts++
     for (const t of conv.turns ?? []) {
       const n = normUtt(t?.say)
-      if (n.split(' ').length >= 5 && (holdoutFiveWordUtterances.has(n) || benchmarkFiveWordUtterances.has(n))) {
+      const toks = n.split(' ').filter(Boolean)
+      if (toks.length >= 4 && (holdoutUtterances.has(n) || benchmarkUtterances.has(n))) {
         verifyEvalLeaks++
+      }
+      for (let gi = 0; gi + 5 <= toks.length; gi++) {
+        const g = toks.slice(gi, gi + 5).join(' ')
+        if (holdoutFiveGrams.has(g) || benchmarkFiveGrams.has(g) || proposal4FiveGrams.has(g)) {
+          verifyEvalLeaks++
+        }
       }
     }
   }
@@ -1741,21 +2100,36 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
   let holdoutSummary = null
   if (withHoldout && holdoutConvs.length > 0) {
     const holdoutDir = join(outDir, 'holdout')
+    // Pack validation with 1 deterministic worker so `holdout/shard-00.bin` episodes align 1-to-1
+    // in exact sequential order with `validation-conversations.jsonl` for Python-vs-JS Parity verification!
     const hPacked = await packConversationsToBinaryShards(holdoutConvs, {
       outDir: holdoutDir,
-      numWorkers: Math.min(4, numWorkers),
+      numWorkers: 1,
       existingVocab: trainPacked.vocab,
       chunkerPath,
       wasmPath,
       csPath,
       catalogDir
     })
+    writeFileSync(
+      join(holdoutDir, 'validation-conversations.jsonl'),
+      holdoutConvs.map(c => JSON.stringify(c)).join('\n') + '\n'
+    )
     holdoutSummary = {
+      packDataSha256: hPacked.packDataSha256,
+      incompleteWordpieceSums: hPacked.incompleteWordpieceSums,
+      hostRejectionCells: hPacked.hostRejectionCells,
+      hostRejectionTargets: hPacked.hostRejectionTargets,
+      duplicateWmConclusions: hPacked.duplicateWmConclusions,
+      duplicateWmNothings: hPacked.duplicateWmNothings,
+      postPackOpCounts: hPacked.postPackOpCounts,
+      wmTargetPositions: hPacked.wmTargetPositions,
       conversationsInput: hPacked.conversationsInput,
       conversationsPacked: hPacked.conversationsPacked,
       episodesPacked: hPacked.episodesPacked,
       decisionsPacked: hPacked.decisionsPacked,
       contradictoryTargets: hPacked.contradictoryTargets,
+      contradictionsDropped: hPacked.contradictionsDropped,
       dropped: hPacked.dropped,
       shards: hPacked.shards
     }
@@ -1770,10 +2144,17 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
     format: 'vsallm-binary-shards-v1',
     run: runKind,
     contractVersion: trainPacked.config.contractVersion,
+    menuHash: trainPacked.config.dataset,
     datasetHash: trainPacked.config.dataset,
-    readerName: existsSync(chunkerPath) ? 'syntacticChunker' : 'closed-class-test-chunker',
+    packDataSha256: trainPacked.packDataSha256,
+    readerName: 'syntacticChunker',
     vocabSize: trainPacked.vocab.length,
     uniqueTexts: trainPacked.uniqueTexts,
+    incompleteWordpieceSums: trainPacked.incompleteWordpieceSums,
+    hostRejectionCells: trainPacked.hostRejectionCells,
+    hostRejectionTargets: trainPacked.hostRejectionTargets,
+    duplicateWmConclusions: trainPacked.duplicateWmConclusions,
+    duplicateWmNothings: trainPacked.duplicateWmNothings,
     rawEligibleConversations: rawCandidates.length,
     keptConversationsByBatch: keptByBatch,
     dietDrops,
@@ -1789,13 +2170,19 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
       maxExactSentenceRepeat: maxObservedSentenceRepeat,
       maxKbFollowupSentenceRepeat: maxObservedKbFollowupRepeat,
       contradictoryTargets: trainPacked.contradictoryTargets,
-      evalLeaks: verifyEvalLeaks
+      sliding5GramEvalLeaks: verifyEvalLeaks,
+      hostRejectionTargets: trainPacked.hostRejectionTargets,
+      incompleteWordpieceSums: trainPacked.incompleteWordpieceSums,
+      duplicateWmConclusions: trainPacked.duplicateWmConclusions,
+      duplicateWmNothings: trainPacked.duplicateWmNothings
     },
     conversationsInput: trainPacked.conversationsInput,
     conversationsPacked: trainPacked.conversationsPacked,
     turnsInput: totalTurns,
     turnCategoryCounts: turnMix,
     turnCategoryMix: turnMixPct,
+    postPackOpCounts: trainPacked.postPackOpCounts,
+    wmTargetPositions: trainPacked.wmTargetPositions,
     episodesPacked: trainPacked.episodesPacked,
     decisionsPacked: trainPacked.decisionsPacked,
     contradictoryTargets: trainPacked.contradictoryTargets,

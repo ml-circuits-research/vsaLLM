@@ -16,6 +16,8 @@ import {replayConversationsAndAudit} from '../training/replay-and-pack.mjs'
 import {evaluateConversationSuite, createVsaLlmEvalAdapter} from '../eval/harness.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
+const CHUNKER_PATH = resolve(ROOT, '../wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
+const WASM_PATH = resolve(ROOT, '../wireVM-webmeet/models/common/assets/kernels.wasm')
 
 test('classifyConversation filters out diagram, story-sketch, proof_graph, and profiling-only turns', () => {
   assert.equal(
@@ -141,8 +143,24 @@ test('PyTorch trainer (fit_vsallm.py --smoke-cpu) exports a standalone archive l
     assert.equal(model.mode, 'vsaLLM')
     assert.equal(model.vocabSize, 12)
 
-    const adapterOn = await createVsaLlmEvalAdapter({policy: model, config, enableDeduction: true})
-    const adapterOff = await createVsaLlmEvalAdapter({policy: model, config, enableDeduction: false})
+    const chunkerBytes = existsSync(CHUNKER_PATH) ? readFileSync(CHUNKER_PATH) : null
+    const wasmBytes = existsSync(WASM_PATH) ? readFileSync(WASM_PATH) : null
+    const adapterOn = await createVsaLlmEvalAdapter({
+      policy: model,
+      chunkerBytes,
+      wasmBytes,
+      allowTestChunker: !chunkerBytes,
+      config,
+      enableDeduction: true
+    })
+    const adapterOff = await createVsaLlmEvalAdapter({
+      policy: model,
+      chunkerBytes,
+      wasmBytes,
+      allowTestChunker: !chunkerBytes,
+      config,
+      enableDeduction: false
+    })
     const suite = [{id: 'smoke-1', turns: [{visitor: 'Hello'}]}]
 
     const repOn = await evaluateConversationSuite({suite, systemName: 'vsaLLM (deduction=on)', createAdapter: adapterOn})

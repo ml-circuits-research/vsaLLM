@@ -140,19 +140,71 @@ async function main() {
     const eagerKbShards = coldStartRequests.filter(u => u.includes('/assets/knowledge/'))
     assert.equal(eagerKbShards.length, 0, `KB shards must be lazy-loaded, not eager: ${eagerKbShards.join(', ')}`)
 
-    // Send a multi-part message in the UI and verify reply bubble + "How did you get that?" drawer
-    await page.fill('#message-input', 'I spent three nights in Bergen and six in Cork.')
-    await page.click('#send-btn')
-    await page.waitForSelector('article.turn.assistant .bubble', {timeout: 15000})
+    const expectTrained = args.includes('--expect-trained')
+    if (expectTrained) {
+      assert.equal(
+        (initialBadge ?? '').trim(),
+        'Local model ready',
+        `Expected trained badge "Local model ready", got "${initialBadge}"`
+      )
+    }
 
-    const replyText = await page.textContent('article.turn.assistant .bubble')
-    assert(replyText && !replyText.includes('Local worker error'), `Unexpected worker error reply: ${replyText}`)
+    async function sendChatTurn(visitorMsg) {
+      const beforeCount = (await page.$$('article.turn.assistant .bubble')).length
+      await page.fill('#message-input', visitorMsg)
+      await page.click('#send-btn')
+      await page.waitForFunction(
+        prev => document.querySelectorAll('article.turn.assistant .bubble').length > prev,
+        beforeCount,
+        {timeout: 15000}
+      )
+      const bubbles = await page.$$('article.turn.assistant .bubble')
+      const reply = (await bubbles.at(-1).textContent()) ?? ''
+      assert(reply && !reply.includes('Local worker error'), `Unexpected worker error reply on "${visitorMsg}": ${reply}`)
+      return reply.trim()
+    }
 
-    // Toggle "How did you get that?" drawer
-    await page.click('article.turn.assistant details.how-drawer summary')
-    const howText = await page.textContent('article.turn.assistant details.how-drawer .how-panel')
+    // Exercise real multi-turn conversation in headless Chromium:
+    //   1) Quantities -> 2) Comparison -> 3) Reversal ("Sorry, I got them backwards.") -> 4) Confirmation ("Yes. So which was longer?")
+    //   -> 5) Public KB question after told quantities ("What is the capital of Peru?") -> 6) Justified abstention ("And where did I have better food?")
+    const transcriptTrace = []
+    const r1 = await sendChatTurn('I spent three nights in Bergen and six in Cork.')
+    transcriptTrace.push({say: 'I spent three nights in Bergen and six in Cork.', reply: r1})
+
+    if (expectTrained) {
+      const r2 = await sendChatTurn('Which one did I stay in longer?')
+      transcriptTrace.push({say: 'Which one did I stay in longer?', reply: r2})
+      assert(/cork/i.test(r2), `Expected "Cork" before reversal, got: ${r2}`)
+
+      const r3 = await sendChatTurn('Sorry, I got them backwards.')
+      transcriptTrace.push({say: 'Sorry, I got them backwards.', reply: r3})
+      assert(/do you mean/i.test(r3), `Expected confirmation offer on reversal, got: ${r3}`)
+
+      const r4 = await sendChatTurn('Yes. So which was longer?')
+      transcriptTrace.push({say: 'Yes. So which was longer?', reply: r4})
+      assert(/bergen/i.test(r4), `Expected "Bergen" after accepting reversal, got: ${r4}`)
+
+      const r5 = await sendChatTurn('What is the capital of Peru?')
+      transcriptTrace.push({say: 'What is the capital of Peru?', reply: r5})
+      assert(/lima/i.test(r5), `Expected "Lima" on public KB question after told quantities, got: ${r5}`)
+
+      const r6 = await sendChatTurn('And between Bergen and Cork, where did I feel happier?')
+      transcriptTrace.push({say: 'And between Bergen and Cork, where did I feel happier?', reply: r6})
+      assert(
+        /does not establish/i.test(r6) && /bergen/i.test(r6) && /cork/i.test(r6),
+        `Expected justified compositional abstention on unestablished trip question, got: ${r6}`
+      )
+    }
+
+    const replyText = transcriptTrace.at(-1)?.reply ?? r1
+
+    // Toggle "How did you get that?" drawer on the latest reply
+    const drawers = await page.$$('article.turn.assistant details.how-drawer summary')
+    await drawers.at(-1).click()
+    const panels = await page.$$('article.turn.assistant details.how-drawer .how-panel')
+    const howText = (await panels.at(-1).textContent()) ?? ''
     assert(howText.includes('reader=syntacticChunker'), `Expected real syntacticChunker in provenance: ${howText}`)
-    assert(howText.includes('ppl='), `Expected VSA perplexity diagnostics in drawer: ${howText}`)
+    assert(howText.includes('op_ppl=') && howText.includes('slot_ppl='), `Expected separated op_ppl/slot_ppl VSA perplexity diagnostics in drawer: ${howText}`)
 
     // Click "New chat" and verify transcript resets to empty state
     await page.click('#new-chat-btn')
@@ -176,7 +228,8 @@ async function main() {
       stagedDir,
       statusBadge: initialBadge,
       sampleReply: replyText,
-      sampleDrawerProvenance: howText.slice(0, 240),
+      transcriptTrace,
+      sampleDrawerProvenance: howText.slice(0, 320),
       totalNetworkRequests: networkRequests.length,
       downloadedAssets: networkRequests
         .filter(u => u.includes('/assets/'))

@@ -15,7 +15,7 @@ export const TARGET_BATCHES = Object.freeze([
     name: 'vsallm-core-v1',
     tier: 'core',
     trainFiles: ['authored/train.jsonl'],
-    holdoutFiles: []
+    holdoutFiles: ['authored/val.jsonl']
   },
   {
     name: 'reasoning185',

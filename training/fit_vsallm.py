@@ -336,7 +336,7 @@ class VsaLlmPolicy(nn.Module):
             beta = math.sqrt(self.dim)
             probs = F.softmax(tool_cos * beta, dim=-1)
             entropy = -(probs * probs.clamp_min(1e-12).log()).sum(dim=-1)
-            vsa_ppl = entropy.exp().mean().item()
+            op_vsa_ppl = entropy.exp().mean().item()
             top2_op = torch.topk(tool_cos, k=min(2, tool_cos.shape[-1]), dim=-1).values
             op_margin = (top2_op[:, 0] - top2_op[:, 1]).mean().item() if top2_op.shape[-1] > 1 else 1.0
 
@@ -350,22 +350,30 @@ class VsaLlmPolicy(nn.Module):
                 arg_acc = (pred_args_tf[given] == gold_args[given]).float().mean().item()
                 full_step_acc = (op_match & arg_hits.all(dim=-1)).float().mean().item()
 
-                # Role cosine resonance margin (top1 - top2 among allowed candidates)
+                # Role cosine resonance margin (top1 - top2 among allowed candidates) & discrete slot VSA perplexity
                 active_rc = role_cos[given]
                 valid_cnt = (active_rc > -9e3).sum(dim=-1)
                 multi = valid_cnt >= 2
                 if multi.any():
                     top2_r = torch.topk(active_rc[multi], k=2, dim=-1).values
                     role_margin = (top2_r[:, 0] - top2_r[:, 1]).mean().item()
+                    rc_multi = active_rc[multi]
+                    r_probs = F.softmax(torch.where(rc_multi > -9e3, rc_multi * beta, torch.full_like(rc_multi, -1e9)), dim=-1)
+                    r_ent = -(r_probs * r_probs.clamp_min(1e-12).log()).sum(dim=-1)
+                    slot_vsa_ppl = r_ent.exp().mean().item()
                 else:
                     role_margin = 1.0
+                    slot_vsa_ppl = 1.0
             else:
                 arg_acc = 1.0
                 full_step_acc = op_acc
                 role_margin = 1.0
+                slot_vsa_ppl = 1.0
 
         return loss, {
-            'vsa_ppl': vsa_ppl,
+            'vsa_ppl': op_vsa_ppl,
+            'op_vsa_ppl': op_vsa_ppl,
+            'slot_vsa_ppl': slot_vsa_ppl,
             'op_margin': op_margin,
             'role_margin': role_margin,
             'op_acc': op_acc,
@@ -740,6 +748,8 @@ def evaluate_dataset(
     totals = {
         'loss': 0.0,
         'vsa_ppl': 0.0,
+        'op_vsa_ppl': 0.0,
+        'slot_vsa_ppl': 0.0,
         'op_margin': 0.0,
         'role_margin': 0.0,
         'op_acc': 0.0,
@@ -784,6 +794,7 @@ def fit_from_shards(
     best_out: Path | None = None,
     ckpt_dir: Path | None = None,
     clean_ckpts: bool = True,
+    dump_val_preds_path: Path | None = None,
 ):
     enforce_gpu_mem_fraction()
     torch.set_num_threads(2)
@@ -878,6 +889,8 @@ def fit_from_shards(
         totals = {
             'loss': 0.0,
             'vsa_ppl': 0.0,
+            'op_vsa_ppl': 0.0,
+            'slot_vsa_ppl': 0.0,
             'op_margin': 0.0,
             'role_margin': 0.0,
             'op_acc': 0.0,
@@ -923,6 +936,8 @@ def fit_from_shards(
                     'of': max_steps,
                     'loss': round(loss_val, 4),
                     'vsa_ppl': round(m['vsa_ppl'], 4),
+                    'op_vsa_ppl': round(m['op_vsa_ppl'], 4),
+                    'slot_vsa_ppl': round(m['slot_vsa_ppl'], 4),
                     'op_margin': round(m['op_margin'], 4),
                     'role_margin': round(m['role_margin'], 4),
                     'op_acc': round(m['op_acc'], 4),
@@ -1071,6 +1086,20 @@ def fit_from_shards(
         except OSError:
             pass
 
+    # Optional numerical parity prediction dump on sealed validation (`--dump-val-preds`)!
+    if dump_val_preds_path is not None and val_ds is not None:
+        dump_validation_predictions_for_parity(
+            prequant_model=model,
+            archive_path=out_zip,
+            menu=menu,
+            roles=roles,
+            val_ds=val_ds,
+            const_bundles_gpu=const_bundles_gpu,
+            batch_size=batch_size,
+            device=device,
+            out_json_path=dump_val_preds_path,
+        )
+
     peak_gib = round(torch.cuda.max_memory_allocated() / (2 ** 30), 3) if use_cuda else 0.0
     return {
         'device': str(device),
@@ -1087,6 +1116,176 @@ def fit_from_shards(
         'exported': exported_final,
         'soup': soup_report,
     }
+
+
+def load_dequantized_archive_model(
+    archive_path: Path,
+    menu: dict,
+    roles: list[int],
+    device: torch.device,
+) -> VsaLlmPolicy:
+    """Load an exported `.zip` archive back into float32 PyTorch (`q * scale`) for exact JS-vs-Python numerical parity check."""
+    with zipfile.ZipFile(archive_path, 'r') as zf:
+        manifest = json.loads(zf.read('manifest.json').decode('utf-8'))
+        weights_bytes = zf.read('weights')
+        said_bytes = zf.read('said')
+        vocab = json.loads(zf.read('vocab.json').decode('utf-8'))
+
+    width = int(manifest['said']['width'])
+    pieces_cnt = int(manifest['said']['pieces'])
+    tensors_meta = manifest['tensors']
+    layers = sum(1 for k in tensors_meta if k.endswith('.attn.weight'))
+    ff_width = int(tensors_meta['write.0.weight']['shape'][0])
+
+    mod = VsaLlmPolicy(
+        menu,
+        roles,
+        vocab_size=pieces_cnt,
+        width=width,
+        layers=layers,
+        ff_width=ff_width,
+        word_embed_dim=width,
+    ).to(device)
+
+    sd = mod.state_dict()
+    for key, info in tensors_meta.items():
+        offset = int(info['offset'])
+        shape = info['shape']
+        if len(shape) == 1:
+            n = int(shape[0])
+            arr = np.frombuffer(weights_bytes, dtype='<f4', count=n, offset=offset).copy()
+        else:
+            n, d = int(shape[0]), int(shape[1])
+            scales = np.frombuffer(weights_bytes, dtype='<f4', count=n, offset=offset)
+            q = np.frombuffer(weights_bytes, dtype='i1', count=n * d, offset=offset + 4 * n).reshape(n, d)
+            arr = (q.astype(np.float32) * scales[:, None]).copy()
+        sd[key] = torch.from_numpy(arr).to(device)
+
+    w_scales = np.frombuffer(said_bytes, dtype='<f4', count=pieces_cnt, offset=0)
+    w_q = np.frombuffer(said_bytes, dtype='i1', count=pieces_cnt * width, offset=4 * pieces_cnt).reshape(pieces_cnt, width)
+    said_f32 = (w_q.astype(np.float32) * w_scales[:, None]).copy()
+
+    mod.load_state_dict(sd, strict=True)
+    with torch.no_grad():
+        mod.word_pieces = nn.Embedding.from_pretrained(torch.from_numpy(said_f32).to(device), freeze=True)
+        mod.meaning = nn.Linear(width, width, bias=False).to(device)
+        nn.init.eye_(mod.meaning.weight)
+    mod.eval()
+    return mod
+
+
+def predict_dataset_decisions_f32(
+    model: VsaLlmPolicy,
+    dataset: BinaryShardDataset,
+    const_bundles_gpu: torch.Tensor,
+    batch_size: int,
+    device: torch.device,
+) -> list[dict]:
+    """Predict `[pred_op, pred_args_in_original_circuit_coords]` in pure float32 (no teacher forcing, no bfloat16)
+    for every decision `0 .. len(dataset) - 1` in canonical shard/decision order."""
+    model.eval()
+    n_const = dataset.n_const
+    out = []
+    indices_all = np.arange(len(dataset), dtype=np.int64)
+
+    with torch.no_grad():
+        for s in range(0, len(indices_all), batch_size):
+            b_idx = indices_all[s:s + batch_size]
+            batch = dataset.collate_batch(b_idx, const_bundles_gpu, device)
+            # Reconstruct snapshot -> original circuit coordinate map per sample
+            new_to_old_list = []
+            meta_list = []
+            for idx in b_idx:
+                s_idx, d_i, _ = dataset.index[idx]
+                sh = dataset.shards[int(s_idx)]
+                dec = sh['decisions'][int(d_i)]
+                ep_i = int(dec[0])
+                step_pos = int(dec[1])
+                c0_o = int(sh['ep_order_starts'][ep_i])
+                c1_o = int(sh['ep_order_starts'][ep_i + 1])
+                ep_order = sh['dep_orders'][c0_o:c1_o]
+                active_local = ep_order[ep_order <= step_pos]
+                new_to_old = list(range(n_const)) + [n_const + int(lc) for lc in active_local]
+                new_to_old_list.append(new_to_old)
+                meta_list.append((int(s_idx), int(ep_i), int(step_pos)))
+
+            _, _, tool_cos, role_cos_masked, allowed = model.forward_sequence(
+                batch['wire_bundles'],
+                batch['piece_ids'],
+                batch['piece_mask'],
+                batch['decision_steps'],
+                batch['wire_types'],
+                target_ops=None,
+                edge_src=batch['edge_src'],
+                edge_dst=batch['edge_dst'],
+                edge_role=batch['edge_role'],
+                valid_cell_mask=batch['valid_cell_mask'],
+            )
+            pred_ops = tool_cos.argmax(dim=-1).cpu().numpy()
+            pred_args = role_cos_masked.argmax(dim=-1).cpu().numpy()
+            has_allowed = allowed.any(dim=-1).cpu().numpy()
+            max_op_cos = tool_cos.max(dim=-1).values.cpu().numpy()
+
+            for bi in range(len(b_idx)):
+                op = int(pred_ops[bi])
+                n_slots = model.slot_counts[op]
+                n2o = new_to_old_list[bi]
+                args_orig = []
+                for si in range(n_slots):
+                    if not has_allowed[bi, si]:
+                        args_orig.append(-1)
+                    else:
+                        snap_pos = int(pred_args[bi, si])
+                        args_orig.append(int(n2o[snap_pos]) if 0 <= snap_pos < len(n2o) else -1)
+                s_idx, ep_i, step_pos = meta_list[bi]
+                out.append({
+                    'shard': s_idx,
+                    'ep': ep_i,
+                    'stepPos': step_pos,
+                    'op': op,
+                    'args': args_orig,
+                    'opCos': round(float(max_op_cos[bi]), 6),
+                })
+    return out
+
+
+def dump_validation_predictions_for_parity(
+    prequant_model: VsaLlmPolicy | None,
+    archive_path: Path,
+    menu: dict,
+    roles: list[int],
+    val_ds: BinaryShardDataset,
+    const_bundles_gpu: torch.Tensor,
+    batch_size: int,
+    device: torch.device,
+    out_json_path: Path,
+) -> dict:
+    archive_f32_model = load_dequantized_archive_model(archive_path, menu, roles, device)
+    archive_preds = predict_dataset_decisions_f32(archive_f32_model, val_ds, const_bundles_gpu, batch_size, device)
+    prequant_preds = (
+        predict_dataset_decisions_f32(prequant_model, val_ds, const_bundles_gpu, batch_size, device)
+        if prequant_model is not None
+        else None
+    )
+
+    py_int8_vs_f32_agree = None
+    if prequant_preds is not None:
+        matches = sum(
+            1 for a, b in zip(prequant_preds, archive_preds)
+            if a['op'] == b['op'] and a['args'] == b['args']
+        )
+        py_int8_vs_f32_agree = round(matches / max(1, len(archive_preds)), 6)
+
+    payload = {
+        'archive': str(archive_path),
+        'decisions': len(archive_preds),
+        'pyPreQuantVsDequantArchiveAgreement': py_int8_vs_f32_agree,
+        'archiveFloat32Preds': archive_preds,
+        'preQuantFloat32Preds': prequant_preds,
+    }
+    out_json_path.parent.mkdir(parents=True, exist_ok=True)
+    out_json_path.write_text(json.dumps(payload) + '\n')
+    return {'decisions': len(archive_preds), 'pyPreQuantVsDequantArchiveAgreement': py_int8_vs_f32_agree}
 
 
 def run_cpu_smoke_check(menu_json_path: Path, out_zip: Path):
@@ -1437,8 +1636,41 @@ def main():
     parser.add_argument('--device', type=str, default='auto')
     parser.add_argument('--seed', type=int, default=731)
     parser.add_argument('--max-steps', type=int, default=0, help='Cap steps (e.g. 30 for a GPU trial)')
+    parser.add_argument('--dump-val-preds', type=Path, default=None, help='Dump float32 & archive validation predictions JSON for JS parity check')
+    parser.add_argument('--eval-archive-only', type=Path, default=None, help='Evaluate an existing .zip archive on --shards-dir/holdout and dump predictions')
     parser.add_argument('--smoke-cpu', action='store_true', help='Run fast <3s CPU verification check')
     args = parser.parse_args()
+
+    if args.eval_archive_only is not None:
+        assert args.shards_dir is not None and args.dump_val_preds is not None, '--eval-archive-only requires --shards-dir and --dump-val-preds'
+        enforce_gpu_mem_fraction()
+        device = torch.device('cuda' if (args.device == 'auto' and torch.cuda.is_available()) else ('cpu' if args.device == 'auto' else args.device))
+        meta = json.loads((args.shards_dir / 'menu.json').read_text())
+        menu = meta['menu']
+        wires = meta['wires']
+        const_cells = meta.get('constCells', [])
+        roles = [seed_of('r' + json.dumps([*w, 0], separators=(',', ':'))) for w in wires]
+        val_ds = BinaryShardDataset(args.shards_dir / 'holdout', menu, const_cells)
+        const_bundles_gpu = bundle_pairs_on_device(
+            int(menu['constants']),
+            torch.from_numpy(val_ds.const_pair_cell_idx).to(device),
+            torch.from_numpy(val_ds.const_pair_seeds).to(device),
+            torch.from_numpy(val_ds.const_pair_counts).to(device),
+            int(menu['dim']),
+        )
+        rep = dump_validation_predictions_for_parity(
+            prequant_model=None,
+            archive_path=args.eval_archive_only,
+            menu=menu,
+            roles=roles,
+            val_ds=val_ds,
+            const_bundles_gpu=const_bundles_gpu,
+            batch_size=args.batch_size,
+            device=device,
+            out_json_path=args.dump_val_preds,
+        )
+        print(json.dumps(rep, indent=2), flush=True)
+        return
 
     if args.smoke_cpu:
         assert args.menu_json is not None, '--smoke-cpu requires --menu-json'
@@ -1446,6 +1678,11 @@ def main():
         print(json.dumps(res, indent=2))
         return
 
+    dump_preds_arg = (
+        None
+        if args.dump_val_preds is None or str(args.dump_val_preds) in ('', 'none', 'null')
+        else args.dump_val_preds
+    )
     if args.shards_dir is not None:
         res = fit_from_shards(
             shards_dir=args.shards_dir,
@@ -1464,6 +1701,7 @@ def main():
             best_out=args.best_out,
             ckpt_dir=args.ckpt_dir,
             clean_ckpts=not args.keep_ckpts,
+            dump_val_preds_path=dump_preds_arg,
         )
         print(json.dumps(res, indent=2), flush=True)
         return

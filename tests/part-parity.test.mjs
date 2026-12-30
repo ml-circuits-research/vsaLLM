@@ -381,7 +381,9 @@ test('parallel binary shard packing -> fit_vsallm.py --shards-dir on-device HRR 
     const reader = await openSyntaxReader(existsSync(chunkerPath) ? readFileSync(chunkerPath) : null, {
       wasm: existsSync(wasmPath) ? readFileSync(wasmPath) : null
     })
-    const kb = createKnowledgeBase()
+    const {loadCommonsense: loadCs} = await import('../src/kb/index.mjs')
+    const cs = existsSync(csPath) ? await loadCs(readFileSync(csPath)) : null
+    const kb = createKnowledgeBase({commonsense: cs})
 
     let st = createEmptySessionState()
     let hist = createEmptyHistory()

@@ -1,13 +1,22 @@
-// Deterministic Generator & 100% Real-Loop Oracle Verifier for `vsallm-core-v1` (`training/gen-vsallm-core-v1.mjs`).
-// Authors 2,400 multi-turn conversations into:
-//   `sop-llm-dataset/datasets/common/simulation/batches/vsallm-core-v1/`
-// Enforces:
-//   1. >= 20 distinct phrasing patterns in EVERY slice (verified programmatically).
-//   2. Strictly ZERO mention of Riga or Oslo, and ZERO 5-gram overlap with `PROPOSAL.md` §4.
-//   3. Strictly ZERO 5-gram or exact-utterance overlap with `nlu-demo/benchmarks/webmeet/cases/**`
-//      or sealed holdouts (`reasoning185/fit/holdout-r185.jsonl`, `smalltalk181/fit/holdout.jsonl.gz`).
-//   4. 100% clean 6-step replay verification (`0` dropped conversations) through `replayConversation`
-//      with real WASM-accelerated `syntacticChunker` (`chunker-i8.sc.gz`).
+// Deterministic Generator & Independent Ground-Truth Verifier for `vsallm-core-v1` (`training/gen-vsallm-core-v1.mjs`).
+// Authors:
+//   - `sop-llm-dataset/datasets/common/simulation/batches/vsallm-core-v1/authored/train.jsonl` (2,600 conversations)
+//   - `sop-llm-dataset/datasets/common/simulation/batches/vsallm-core-v1/authored/val.jsonl`   (400 scenario- & wording-isolated validation conversations)
+//
+// Enforces ALL Opus Review 12 (§1.1–§1.5) & Astra Review 12 (§1–§3) requirements:
+//   1. Domain plausibility & natural everyday English:
+//      - Month-scoped stays fit inside a single month (`<= 21` days total, never "8 weeks in July").
+//      - Strict kinship-gender agreement (`aunt` + female name, `uncle` + male name, never "aunt Ruben").
+//      - Natural everyday English noun phrases ("the black cord", "the cedar crate"), ZERO invented Capitalized-Noun+Modifier names.
+//      - Past lived-stay & current-job tense fidelity (zero "planned"/"booked" as lived stays; zero "trained as" as current job).
+//      - All 8/8 incompatible physical-dimension pairs (`liters vs km`, `hours vs kg`, etc.) with realistic nouns.
+//   2. Multi-candidate `workingMemory` & shuffled `@wm.*` references (`pos1Share <= 0.48`, `item >= 2` share `>= 0.52`).
+//   3. All 3 Opus §1.5 comparative question forms: polar ("Is the box heavier than the bag?"), difference WH ("How much farther..."),
+//      and alternative counted comparisons ("Do I have more apples or pears?"), plus 3-item A/B/C entity-scoped comparisons.
+//   4. Mixed `told quantities -> public knowledgeBase question (asserting 0 @wm.n* marks!) -> told question/correction` slice.
+//   5. Varied turn length (1–7 turns), interleaved remarks, two kinds per conversation, uniform "not established" turn distribution.
+//   6. Independent ground-truth reply, unit, difference, polar verdict, and final `sessionState` fact verification (`0` rejections).
+//   7. Zero Riga/Oslo, zero 5-gram overlap between `train.jsonl` and `val.jsonl`, and zero 5-gram overlap with benchmarks or holdouts.
 
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
@@ -16,8 +25,9 @@ import {gunzipSync} from 'node:zlib'
 import {join, resolve} from 'node:path'
 import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
 import {openSyntaxReader} from '../src/cognitive/reading.mjs'
-import {createKnowledgeBase, loadCommonsense} from '../src/kb/index.mjs'
+import {createKnowledgeBase, loadCommonsense, convertQuantity, humanizeQuantity} from '../src/kb/index.mjs'
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
+import {activeSessionFacts} from '../src/tools/session-facts.mjs'
 import {replayConversation, createEpisodeFeatureExtractor} from './replay-and-pack.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
@@ -26,7 +36,7 @@ const DATASET_ROOT = resolve(SOPWORLDS, 'sop-llm-dataset')
 const BENCHMARKS_ROOT = resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/cases')
 const BATCH_DIR = join(DATASET_ROOT, 'datasets/common/simulation/batches/vsallm-core-v1')
 
-function createRng(seedNum = 20261230) {
+function createRng(seedNum = 20261231) {
   let a = seedNum >>> 0
   return {
     next() {
@@ -47,6 +57,14 @@ function createRng(seedNum = 20261230) {
       let j = Math.floor(this.next() * (arr.length - 1))
       if (j >= i) j++
       return [arr[i], arr[j]]
+    },
+    pickDistinctTriple(arr) {
+      const copy = [...arr]
+      for (let i = 0; i < 3; i++) {
+        const j = i + Math.floor(this.next() * (copy.length - i))
+        ;[copy[i], copy[j]] = [copy[j], copy[i]]
+      }
+      return [copy[0], copy[1], copy[2]]
     }
   }
 }
@@ -93,7 +111,7 @@ function buildForbiddenIndex() {
     for (const g of fiveGramsOf(s)) forbidden5Grams.add(g)
   }
 
-  const proposalSection4Sentences = [
+  for (const s of [
     'I spent two nights in Riga and five in Oslo.',
     'How did the two trips compare?',
     'Which one did I stay in longer?',
@@ -106,8 +124,9 @@ function buildForbiddenIndex() {
     'Oslo, by three nights.',
     'And where was I happier?',
     'You told me how long you stayed, but not which trip you enjoyed more.'
-  ]
-  for (const s of proposalSection4Sentences) addSentence(s)
+  ]) {
+    addSentence(s)
+  }
 
   function walkCases(dir) {
     if (!existsSync(dir)) return
@@ -155,13 +174,18 @@ function buildForbiddenIndex() {
     }
   }
 
-  return {forbidden5Grams, forbiddenUtterances}
+  return {forbidden5Grams, forbiddenUtterances, addSentence}
 }
 
-function isCleanConversation(conv, forbiddenIndex) {
+const INVENTED_TWO_WORD_NAME_RE =
+  /\b(?:Cord|Wire|Cable|Note|Parcel|Box|Crate|Pitcher|Jug|Carafe|Plank|Rod|Ribbon|Entry|Record|Item|Reading|Label|Flask|Pot|Bowl|Kettle|Tin|Sack|Course|Camp|Stint|Workshop|Film|Session|Episode|Chapter)\s+[A-Z][a-z]+\b/
+
+function isCleanAndPlausibleConversation(conv, forbiddenIndex) {
   for (const t of conv.turns ?? []) {
     const s = String(t?.say ?? '')
     if (/\briga\b/i.test(s) || /\boslo\b/i.test(s)) return false
+    if (INVENTED_TWO_WORD_NAME_RE.test(s)) return false
+    if (/\b(?:planned|booked|trained as)\b/i.test(s)) return false
     const norm = normTokens(s).join(' ')
     if (normTokens(s).length >= 4 && forbiddenIndex.forbiddenUtterances.has(norm)) return false
     for (const g of fiveGramsOf(s)) {
@@ -171,48 +195,100 @@ function isCleanConversation(conv, forbiddenIndex) {
   return true
 }
 
-const PLACES = [
+// Disjoint Train vs Validation entity pools (zero Riga/Oslo!)
+const TRAIN_PLACES = [
   'Bergen', 'Malaga', 'Gdansk', 'Cork', 'Split', 'Granada', 'Verona', 'Salzburg',
   'Ghent', 'Bruges', 'Ljubljana', 'Tallinn', 'Tartu', 'Turku', 'Tampere', 'Aarhus',
   'Odense', 'Uppsala', 'Lund', 'Trondheim', 'Stavanger', 'Innsbruck', 'Graz', 'Linz',
   'Trieste', 'Bologna', 'Siena', 'Lucca', 'Parma', 'Ravenna', 'Coimbra', 'Braga',
   'Faro', 'Evora', 'Oviedo', 'Bilbao', 'Burgos', 'Toledo', 'Nantes', 'Rennes',
-  'Dijon', 'Annecy', 'Colmar', 'Metz', 'Freiburg', 'Heidelberg', 'Lubeck', 'Rostock',
+  'Dijon', 'Annecy', 'Colmar', 'Metz', 'Freiburg', 'Heidelberg', 'Lubeck', 'Rostock'
+]
+const VAL_PLACES = [
   'Weimar', 'Erfurt', 'Krakow', 'Wroclaw', 'Poznan', 'Torun', 'Kosice', 'Zadar',
   'Sibiu', 'Brasov', 'Oradea', 'Plovdiv', 'Nafplio', 'Chania', 'Corfu', 'Valletta'
 ]
 
+// Strictly gender-partitioned given names for kinship agreement (Opus §1.4)
+const TRAIN_FEMALE_NAMES = [
+  'Greta', 'Clara', 'Priya', 'Nadia', 'Mirela', 'Farah', 'Camila', 'Celine',
+  'Sabine', 'Astrid', 'Leila', 'Noemi', 'Petra', 'Selma', 'Vera', 'Zora'
+]
+const VAL_FEMALE_NAMES = ['Alina', 'Elena', 'Marta', 'Linnea', 'Ingrid', 'Sonia']
+
+const TRAIN_MALE_NAMES = [
+  'Mateo', 'Henrik', 'Tomas', 'Soren', 'Julian', 'Lukas', 'Darius', 'Elias',
+  'Bram', 'Rami', 'Gideon', 'Milan', 'Ruben', 'Tarek', 'Yannis', 'Anton'
+]
+const VAL_MALE_NAMES = ['Oskar', 'Felix', 'Milo', 'Jonas', 'Pietro', 'Tariq']
+
+const KINSHIP_SPECS = [
+  {rel: 'aunt', gender: 'F'},
+  {rel: 'sister', gender: 'F'},
+  {rel: 'niece', gender: 'F'},
+  {rel: 'mother', gender: 'F'},
+  {rel: 'grandmother', gender: 'F'},
+  {rel: 'uncle', gender: 'M'},
+  {rel: 'brother', gender: 'M'},
+  {rel: 'nephew', gender: 'M'},
+  {rel: 'father', gender: 'M'},
+  {rel: 'grandfather', gender: 'M'},
+  {rel: 'cousin', gender: 'ANY'},
+  {rel: 'neighbour', gender: 'ANY'},
+  {rel: 'colleague', gender: 'ANY'},
+  {rel: 'mentor', gender: 'ANY'},
+  {rel: 'roommate', gender: 'ANY'},
+  {rel: 'coach', gender: 'ANY'},
+  {rel: 'friend', gender: 'ANY'}
+]
+
+const OCCUPATIONS = [
+  'pharmacist', 'carpenter', 'librarian', 'geologist', 'optician', 'florist',
+  'paramedic', 'violinist', 'surveyor', 'beekeeper', 'archivist', 'ceramist',
+  'locksmith', 'midwife', 'translator', 'botanist', 'tailor', 'electrician',
+  'watchmaker', 'agronomist', 'bookbinder', 'dietitian', 'cartographer'
+]
+const HOBBIES = [
+  'pottery', 'birdwatching', 'origami', 'kayaking', 'calligraphy', 'archery',
+  'gardening', 'embroidery', 'watercolor', 'astronomy', 'backgammon', 'fencing'
+]
+
 const PROSE_NUMS = [
-  [1, 'one'], [3, 'three'], [4, 'four'], [5, 'five'], [6, 'six'],
+  [1, 'one'], [2, 'two'], [3, 'three'], [4, 'four'], [5, 'five'], [6, 'six'],
   [7, 'seven'], [8, 'eight'], [9, 'nine'], [10, 'ten'], [11, 'eleven'], [12, 'twelve']
 ]
 
-const STAY_OPENERS = [
-  (vA, pA, vB, pB) => `I spent ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `I stayed ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `Last spring I had ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `On my holiday I booked ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `During autumn I passed ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `My trip included ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `We stayed for ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `In June I took ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `Earlier this year I spent ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `Our itinerary had ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `Back in May I rested ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `Over summer I lived ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `For my break I planned ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `Last month I visited for ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `That tour gave me ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `In winter I stopped ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `Along the coast I stayed ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `Between trains I spent ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `During April I camped ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `On that rail pass I had ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `This season I lodged ${vA} in ${pA} and ${vB} in ${pB}.`,
-  (vA, pA, vB, pB) => `Before returning home I took ${vA} in ${pA} and ${vB} in ${pB}.`
+// Month-scoped openers carry `maxTotalDays: 21` (never "8 weeks in July"!); general past openers carry `maxTotalDays: 35`.
+// Zero "planned" or "booked" (lived stays only — Astra §2)!
+const TRAIN_STAY_OPENERS = [
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `I spent ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `I stayed ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `Last spring I spent ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `During autumn I passed ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `My trip included ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `We stayed for ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 21, fn: (vA, pA, vB, pB) => `In June I spent ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `Earlier this year I stayed ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 21, fn: (vA, pA, vB, pB) => `Back in May I rested ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `Over summer I lodged ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 21, fn: (vA, pA, vB, pB) => `Last month I visited for ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `That tour gave me ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `In winter I stopped ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `Along the coast I stayed ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 21, fn: (vA, pA, vB, pB) => `During April I camped ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `On that rail journey I had ${vA} in ${pA} and ${vB} in ${pB}.`}
+]
+// >= 5 held-out wordings reserved exclusively for `val.jsonl` (Opus §1.4)!
+const VAL_STAY_OPENERS = [
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `On my coastal holiday I stayed ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 21, fn: (vA, pA, vB, pB) => `During September I lodged ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `Last autumn our tour spent ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 21, fn: (vA, pA, vB, pB) => `In October I passed ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `Before heading home we stayed ${vA} in ${pA} and ${vB} in ${pB}.`},
+  {maxDays: 35, fn: (vA, pA, vB, pB) => `Across those two stops I spent ${vA} in ${pA} and ${vB} in ${pB}.`}
 ]
 
-const SWAP_PHRASINGS = [
+const TRAIN_SWAP_PHRASINGS = [
   'Sorry, I had those backwards.',
   'Sorry, I mixed them up.',
   'Wait, swap those two.',
@@ -228,7 +304,9 @@ const SWAP_PHRASINGS = [
   'Pardon me, switch those two values around.',
   'Oh, I put the numbers on the wrong ones.',
   'Sorry, reverse those last two details.',
-  'Oops, swap the two durations please.',
+  'Oops, swap the two figures please.'
+]
+const VAL_SWAP_PHRASINGS = [
   'Wait, I mixed up the two amounts.',
   'Actually, trade those two numbers around.',
   'My bad, I had the pair reversed.',
@@ -240,872 +318,1634 @@ const SWAP_PHRASINGS = [
 const YES_CONFIRM_PREFIXES = ['Yes.', 'Yeah.', 'Right.', 'Correct.']
 const NO_REJECT_PREFIXES = ['No.', 'Nope.']
 
+// Everyday natural noun phrases (ZERO invented `Noun Modifier` names!), partitioned disjointly between Train (`labels`) and Val (`valLabels`)!
 const QUANTITY_DOMAINS = [
-  {domain: 'parcel_mass', field: 'quantity', scale: 'mass', units: ['kg', 'kilograms', 'grams', 'pounds'], labels: ['Parcel North', 'Parcel South', 'Box Cedar', 'Box Maple', 'Crate Amber', 'Crate Slate'], compsUp: ['heavier', 'larger'], compsDown: ['lighter', 'smaller'], subjQs: ['Which parcel looked neater?', 'And which box had nicer wrapping?', 'Which package was prettier?']},
-  {domain: 'hiking_trail', field: 'quantity', scale: 'length', units: ['km', 'kilometers', 'miles', 'meters'], labels: ['Ridge Trail', 'Creek Path', 'Pine Loop', 'Meadow Walk', 'Summit Track', 'Valley Route'], compsUp: ['longer', 'farther'], compsDown: ['shorter', 'closer'], subjQs: ['Which trail felt more peaceful?', 'And which hike had better scenery?', 'Which walk was more exciting?']},
-  {domain: 'pitcher_volume', field: 'quantity', scale: 'volume', units: ['liters', 'ml', 'cups', 'pints'], labels: ['Pitcher Blue', 'Pitcher Green', 'Jug Oak', 'Jug Glass', 'Carafe One', 'Carafe Two'], compsUp: ['larger', 'fuller', 'bigger'], compsDown: ['smaller', 'less'], subjQs: ['Which drink was tastier?', 'And which jug tasted fresher?', 'Which beverage was sweeter?']},
-  {domain: 'study_duration', field: 'duration', scale: 'duration', units: ['hours', 'minutes'], labels: ['History', 'Biology', 'Algebra', 'Botany', 'Optics', 'Geology'], compsUp: ['longer', 'more'], compsDown: ['shorter', 'less'], subjQs: ['Which subject was easier?', 'And which topic felt more inspiring?', 'Which lesson was more fun?']},
-  {domain: 'commute_duration', field: 'duration', scale: 'duration', units: ['minutes', 'hours'], labels: ['Bus Route', 'Tram Line', 'Ferry Crossing', 'Rail Shuttle'], compsUp: ['longer', 'more'], compsDown: ['shorter', 'less'], subjQs: ['Which ride was quieter?', 'And which commute felt more comfortable?']},
-  {domain: 'recipe_flour', field: 'quantity', scale: 'mass', units: ['grams', 'ounces', 'cups'], labels: ['Sourdough', 'Focaccia', 'Brioche', 'Flatbread', 'Rye Loaf', 'Oat Roll'], compsUp: ['heavier', 'larger', 'more'], compsDown: ['lighter', 'smaller', 'less'], subjQs: ['Which loaf was tastier?', 'And which bread smelled better?', 'Which recipe was crustier?']},
-  {domain: 'cable_length', field: 'quantity', scale: 'length', units: ['meters', 'cm', 'feet'], labels: ['Cable Alpha', 'Cable Beta', 'Cord Grey', 'Cord Black', 'Wire East', 'Wire West'], compsUp: ['longer', 'bigger'], compsDown: ['shorter', 'smaller'], subjQs: ['Which cable was sturdier?', 'And which cord bent more smoothly?']},
-  {domain: 'garden_bed', field: 'quantity', scale: 'length', units: ['meters', 'feet', 'yards'], labels: ['Herb Bed', 'Berry Patch', 'Tomato Row', 'Tulip Border'], compsUp: ['longer', 'wider'], compsDown: ['shorter', 'narrower'], subjQs: ['Which garden bed looked prettier?', 'And which patch smelled nicer?']},
-  {domain: 'paint_tin', field: 'quantity', scale: 'volume', units: ['liters', 'gallons', 'pints'], labels: ['Ivory Tin', 'Teal Can', 'Ochre Bucket', 'Sage Jar'], compsUp: ['larger', 'bigger', 'more'], compsDown: ['smaller', 'less'], subjQs: ['Which paint shade looked warmer?', 'And which colour looked brighter?']},
-  {domain: 'workout_session', field: 'duration', scale: 'duration', units: ['minutes', 'hours'], labels: ['Rowing', 'Swimming', 'Pilates', 'Jogging', 'Stretching', 'Skipping'], compsUp: ['longer', 'more'], compsDown: ['shorter', 'less'], subjQs: ['Which workout felt more enjoyable?', 'And which exercise was more relaxing?']},
-  {domain: 'luggage_bag', field: 'quantity', scale: 'mass', units: ['kg', 'pounds'], labels: ['Duffel Bag', 'Cabin Case', 'Rucksack', 'Garment Tote'], compsUp: ['heavier', 'bigger'], compsDown: ['lighter', 'smaller'], subjQs: ['Which bag was easier to carry?', 'And which suitcase looked more stylish?']},
-  {domain: 'bridge_span', field: 'quantity', scale: 'length', units: ['meters', 'feet'], labels: ['Stone Bridge', 'Timber Footbridge', 'Harbour Span', 'Canal Crossing'], compsUp: ['longer', 'higher'], compsDown: ['shorter', 'lower'], subjQs: ['Which bridge looked more dramatic?', 'And which crossing had a better view?']},
-  {domain: 'soup_pot', field: 'quantity', scale: 'volume', units: ['liters', 'cups', 'ml'], labels: ['Lentil Pot', 'Barley Kettle', 'Pumpkin Broth', 'Mushroom Stew'], compsUp: ['larger', 'bigger', 'more'], compsDown: ['smaller', 'less'], subjQs: ['Which soup was tastier?', 'And which stew had better seasoning?']},
-  {domain: 'lecture_talk', field: 'duration', scale: 'duration', units: ['minutes', 'hours'], labels: ['Keynote', 'Workshop', 'Seminar', 'Colloquium'], compsUp: ['longer', 'more'], compsDown: ['shorter', 'less'], subjQs: ['Which speaker was funnier?', 'And which talk was more captivating?']},
-  {domain: 'fabric_bolt', field: 'quantity', scale: 'length', units: ['meters', 'yards', 'cm'], labels: ['Linen Bolt', 'Velvet Roll', 'Canvas Sheet', 'Denim Swatch'], compsUp: ['longer', 'wider'], compsDown: ['shorter', 'narrower'], subjQs: ['Which fabric felt softer?', 'And which cloth had a nicer texture?']},
-  {domain: 'harvest_basket', field: 'quantity', scale: 'mass', units: ['kg', 'pounds', 'grams'], labels: ['Plum Basket', 'Pear Crate', 'Cherry Pail', 'Walnut Sack'], compsUp: ['heavier', 'larger'], compsDown: ['lighter', 'smaller'], subjQs: ['Which fruit was sweeter?', 'And which harvest tasted riper?']},
-  {domain: 'cycling_stage', field: 'quantity', scale: 'length', units: ['km', 'miles'], labels: ['Coastal Loop', 'Forest Stage', 'Hill Circuit', 'River Way'], compsUp: ['longer', 'farther'], compsDown: ['shorter', 'closer'], subjQs: ['Which route felt breezier?', 'And which ride was more scenic?']},
-  {domain: 'aquarium_tank', field: 'quantity', scale: 'volume', units: ['liters', 'gallons'], labels: ['Reef Tank', 'Plant Basin', 'Corner Bowl', 'Terrace Vat'], compsUp: ['larger', 'bigger'], compsDown: ['smaller', 'less'], subjQs: ['Which tank looked livelier?', 'And which aquarium was calmer?']},
-  {domain: 'rehearsal_block', field: 'duration', scale: 'duration', units: ['minutes', 'hours'], labels: ['Choir Practice', 'String Rehearsal', 'Brass Drill', 'Flute Trio'], compsUp: ['longer', 'more'], compsDown: ['shorter', 'less'], subjQs: ['Which rehearsal sounded richer?', 'And which ensemble played more cleanly?']},
-  {domain: 'cheese_wheel', field: 'quantity', scale: 'mass', units: ['grams', 'kg', 'ounces'], labels: ['Cheddar Wedge', 'Gouda Wheel', 'Brie Round', 'Manchego Block'], compsUp: ['heavier', 'bigger'], compsDown: ['lighter', 'smaller'], subjQs: ['Which cheese was tastier?', 'And which wedge had sharper flavour?']},
-  {domain: 'watering_can', field: 'quantity', scale: 'volume', units: ['liters', 'pints', 'ml'], labels: ['Copper Can', 'Zinc Pail', 'Patio Jug', 'Shed Bucket'], compsUp: ['larger', 'fuller'], compsDown: ['smaller', 'less'], subjQs: ['Which watering can poured more evenly?']},
-  {domain: 'plank_board', field: 'quantity', scale: 'length', units: ['cm', 'inches', 'meters'], labels: ['Cedar Plank', 'Birch Board', 'Ash Slat', 'Walnut Strip'], compsUp: ['longer', 'bigger'], compsDown: ['shorter', 'smaller'], subjQs: ['Which wood grain looked nicer?']},
-  {domain: 'podcast_episode', field: 'duration', scale: 'duration', units: ['minutes', 'hours'], labels: ['Episode Dawn', 'Episode Dusk', 'Chapter One', 'Chapter Two'], compsUp: ['longer', 'more'], compsDown: ['shorter', 'less'], subjQs: ['Which episode was more entertaining?']},
-  {domain: 'flour_sack', field: 'quantity', scale: 'mass', units: ['kg', 'pounds', 'grams'], labels: ['Spelt Sack', 'Buckwheat Bag', 'Semolina Pouch', 'Cornmeal Tin'], compsUp: ['heavier', 'larger'], compsDown: ['lighter', 'smaller'], subjQs: ['Which grain baked more evenly?']}
+  {domain: 'parcel_mass', field: 'quantity', scale: 'mass', units: ['kg', 'kilograms', 'grams', 'pounds'], labels: ['the pine box', 'the cedar crate', 'the brown parcel', 'the grey carton', 'the mail package', 'the canvas sack'], valLabels: ['the oak box', 'the tin canister', 'the jute parcel'], compsUp: ['heavier', 'larger'], compsDown: ['lighter', 'smaller'], headNoun: 'box', subjPreds: ['looked neater', 'had nicer wrapping', 'felt sturdier']},
+  {domain: 'hiking_trail', field: 'quantity', scale: 'length', units: ['km', 'kilometers', 'miles', 'meters'], labels: ['the ridge trail', 'the creek path', 'the pine loop', 'the meadow walk', 'the summit track', 'the valley route'], valLabels: ['the lake trail', 'the forest path', 'the cliff walk'], compsUp: ['longer', 'farther'], compsDown: ['shorter', 'closer'], headNoun: 'trail', subjPreds: ['felt more peaceful', 'had better scenery', 'felt breezier']},
+  {domain: 'pitcher_volume', field: 'quantity', scale: 'volume', units: ['liters', 'ml', 'cups', 'pints'], labels: ['the blue pitcher', 'the green pitcher', 'the glass jug', 'the ceramic carafe', 'the stoneware jug', 'the enamel pitcher'], valLabels: ['the clay pitcher', 'the amber carafe', 'the pewter jug'], compsUp: ['larger', 'fuller', 'bigger'], compsDown: ['smaller', 'less'], headNoun: 'pitcher', subjPreds: ['tasted fresher', 'poured more cleanly', 'tasted sweeter']},
+  {domain: 'cable_length', field: 'quantity', scale: 'length', units: ['meters', 'cm', 'feet'], labels: ['the black cord', 'the grey cord', 'the braided cable', 'the white wire', 'the copper wire', 'the desk cable'], valLabels: ['the navy cord', 'the silver wire', 'the lamp cable'], compsUp: ['longer', 'bigger'], compsDown: ['shorter', 'smaller'], headNoun: 'cord', subjPreds: ['bent more smoothly', 'felt more flexible', 'had thicker rubber']},
+  {domain: 'luggage_bag', field: 'quantity', scale: 'mass', units: ['kg', 'pounds'], labels: ['the duffel bag', 'the cabin suitcase', 'the leather rucksack', 'the canvas tote', 'the rolling bag', 'the weekend bag'], valLabels: ['the hiking pack', 'the linen satchel', 'the travel case'], compsUp: ['heavier', 'bigger'], compsDown: ['lighter', 'smaller'], headNoun: 'bag', subjPreds: ['felt comfier', 'looked more stylish', 'had better pockets']},
+  {domain: 'soup_pot', field: 'quantity', scale: 'volume', units: ['liters', 'cups', 'ml'], labels: ['the lentil soup', 'the pumpkin broth', 'the mushroom stew', 'the tomato soup', 'the barley stew', 'the bean pot'], valLabels: ['the carrot soup', 'the leek broth', 'the turnip stew'], compsUp: ['larger', 'bigger', 'more'], compsDown: ['smaller', 'less'], headNoun: 'soup', subjPreds: ['tasted richer', 'had better seasoning', 'smelled nicer']},
+  {domain: 'garden_bed', field: 'quantity', scale: 'length', units: ['meters', 'feet', 'yards'], labels: ['the herb bed', 'the berry patch', 'the tomato row', 'the tulip border', 'the carrot bed', 'the lavender row'], valLabels: ['the sage bed', 'the mint patch', 'the rose border'], compsUp: ['longer', 'wider'], compsDown: ['shorter', 'narrower'], headNoun: 'bed', subjPreds: ['looked brighter', 'smelled fresher', 'had richer soil']},
+  {domain: 'bridge_span', field: 'quantity', scale: 'length', units: ['meters', 'feet'], labels: ['the stone bridge', 'the timber footbridge', 'the harbour bridge', 'the canal crossing', 'the arch bridge', 'the river footbridge'], valLabels: ['the brick bridge', 'the park footbridge', 'the mill crossing'], compsUp: ['longer', 'higher'], compsDown: ['shorter', 'lower'], headNoun: 'bridge', subjPreds: ['had a nicer view', 'looked grander', 'felt quieter']},
+  {domain: 'harvest_basket', field: 'quantity', scale: 'mass', units: ['kg', 'pounds', 'grams'], labels: ['the plum basket', 'the pear crate', 'the cherry pail', 'the walnut sack', 'the apple basket', 'the fig crate'], valLabels: ['the peach basket', 'the apricot crate', 'the almond sack'], compsUp: ['heavier', 'larger'], compsDown: ['lighter', 'smaller'], headNoun: 'basket', subjPreds: ['tasted sweeter', 'smelled riper', 'looked fresher']},
+  {domain: 'aquarium_tank', field: 'quantity', scale: 'volume', units: ['liters', 'gallons'], labels: ['the reef tank', 'the plant tank', 'the corner aquarium', 'the glass basin', 'the hallway tank', 'the patio basin'], valLabels: ['the moss tank', 'the study aquarium', 'the porch basin'], compsUp: ['larger', 'bigger'], compsDown: ['smaller', 'less'], headNoun: 'tank', subjPreds: ['looked livelier', 'had clearer glass', 'looked calmer']},
+  {domain: 'fabric_bolt', field: 'quantity', scale: 'length', units: ['meters', 'yards', 'cm'], labels: ['the linen cloth', 'the velvet roll', 'the canvas sheet', 'the cotton bolt', 'the wool bolt', 'the denim roll'], valLabels: ['the silk cloth', 'the tweed roll', 'the flannel bolt'], compsUp: ['longer', 'wider'], compsDown: ['shorter', 'narrower'], headNoun: 'cloth', subjPreds: ['felt softer', 'had a finer weave', 'had a warmer colour']},
+  {domain: 'cheese_wheel', field: 'quantity', scale: 'mass', units: ['grams', 'kg', 'ounces'], labels: ['the cheddar wedge', 'the gouda wheel', 'the brie round', 'the goat cheese', 'the swiss block', 'the sheep cheese'], valLabels: ['the gruyere wedge', 'the edam wheel', 'the feta block'], compsUp: ['heavier', 'bigger'], compsDown: ['lighter', 'smaller'], headNoun: 'cheese', subjPreds: ['tasted sharper', 'felt creamier', 'smelled stronger']}
 ]
 
-const QTY_TEMPLATES = [
-  (a, va, b, vb, v) => `${a} ${v} ${va} and ${b} ${v} ${vb}.`,
+const COUNTED_NOUN_PAIRS = [
+  ['apples', 'pears'],
+  ['lemons', 'plums'],
+  ['chairs', 'stools'],
+  ['notebooks', 'folders'],
+  ['mugs', 'glasses'],
+  ['spoons', 'forks'],
+  ['towels', 'blankets'],
+  ['pencils', 'markers'],
+  ['postcards', 'stamps'],
+  ['cushions', 'pillows']
+]
+
+const RUN_DAYS = [
+  ['Monday', 'Friday'],
+  ['Tuesday', 'Saturday'],
+  ['Wednesday', 'Sunday'],
+  ['Monday', 'Thursday'],
+  ['Tuesday', 'Friday'],
+  ['Thursday', 'Sunday']
+]
+
+const TRAIN_QTY_TEMPLATES = [
+  (a, va, b, vb, v) => `${cap(a)} ${v} ${va} and ${b} ${v} ${vb}.`,
   (a, va, b, vb, v) => `Right now ${a} ${v} ${va} while ${b} ${v} ${vb}.`,
   (a, va, b, vb, v) => `In my notes, ${a} ${v} ${va} and ${b} ${v} ${vb}.`,
   (a, va, b, vb, v) => `Today ${a} ${v} ${va} whereas ${b} ${v} ${vb}.`,
-  (a, va, b, vb, v) => `Here ${a} ${v} ${va} and ${b} ${v} ${vb}.`,
-  (a, va, b, vb, v) => `On the scale, ${a} ${v} ${va} and ${b} ${v} ${vb}.`,
-  (a, va, b, vb, v) => `For this batch, ${a} ${v} ${va} and ${b} ${v} ${vb}.`,
+  (a, va, b, vb, v) => `On the bench, ${a} ${v} ${va} and ${b} ${v} ${vb}.`,
   (a, va, b, vb, v) => `From my log, ${a} ${v} ${va} and ${b} ${v} ${vb}.`
 ]
-
-const REPLACE_OFFER_OPENERS = [
-  (s, c) => `I stayed ${s} in ${c}.`,
-  (s, c) => `Last autumn I spent ${s} in ${c}.`,
-  (s, c) => `My booking was ${s} in ${c}.`,
-  (s, c) => `During July I had ${s} in ${c}.`,
-  (s, c) => `We lodged for ${s} in ${c}.`,
-  (s, c) => `That conference gave me ${s} in ${c}.`,
-  (s, c) => `Earlier I recorded ${s} in ${c}.`,
-  (s, c) => `On my trip I passed ${s} in ${c}.`
+const VAL_QTY_TEMPLATES = [
+  (a, va, b, vb, v) => `According to my checklist, ${a} ${v} ${va} and ${b} ${v} ${vb}.`,
+  (a, va, b, vb, v) => `At home, ${a} ${v} ${va} while ${b} ${v} ${vb}.`,
+  (a, va, b, vb, v) => `In the workshop, ${a} ${v} ${va} whereas ${b} ${v} ${vb}.`,
+  (a, va, b, vb, v) => `When we checked, ${a} ${v} ${va} and ${b} ${v} ${vb}.`,
+  (a, va, b, vb, v) => `Down in the storage room, ${a} ${v} ${va} and ${b} ${v} ${vb}.`
 ]
 
-const REPLACE_OFFER_ASKS = [
-  (c, s2) => `Wait, maybe make ${c} ${s2} instead?`,
-  (c, s2) => `Sorry, could you change ${c} to ${s2}?`,
-  (c, s2) => `Hold on, I think ${c} was ${s2}.`,
-  (c, s2) => `Actually, should we update ${c} to ${s2}?`,
-  (c, s2) => `Wait a moment, I believe ${c} lasted ${s2}.`,
-  (c, s2) => `Oops, can you revise ${c} to ${s2}?`,
-  (c, s2) => `Pardon me, set ${c} to ${s2} instead?`,
-  (c, s2) => `My mistake, I meant ${s2} for ${c}.`
+// All 8 / 8 incompatible physical-dimension pairs with domain-plausible nouns, disjoint between Train and Val!
+const INCOMPATIBLE_SPECS = [
+  {key: 'hours_vs_kilograms', roleA: 'the train ride', valRoleA: 'the evening lecture', verbA: 'lasted', unitA: 'hours', fieldA: 'duration', scaleA: 'duration', roleB: 'the tool crate', valRoleB: 'the parcel crate', verbB: 'weighed', unitB: 'kilograms', fieldB: 'quantity', scaleB: 'mass', comp: 'larger'},
+  {key: 'liters_vs_kilometers', roleA: 'the water jug', valRoleA: 'the juice pitcher', verbA: 'holds', unitA: 'liters', fieldA: 'quantity', scaleA: 'volume', roleB: 'the bike route', valRoleB: 'the forest route', verbB: 'spans', unitB: 'kilometers', fieldB: 'quantity', scaleB: 'length', comp: 'bigger'},
+  {key: 'grams_vs_minutes', roleA: 'the coffee tin', valRoleA: 'the cocoa jar', verbA: 'weighs', unitA: 'grams', fieldA: 'quantity', scaleA: 'mass', roleB: 'the ferry crossing', valRoleB: 'the tram ride', verbB: 'took', unitB: 'minutes', fieldB: 'duration', scaleB: 'duration', comp: 'more'},
+  {key: 'meters_vs_gallons', roleA: 'the garden hose', valRoleA: 'the rope line', verbA: 'measures', unitA: 'meters', fieldA: 'quantity', scaleA: 'length', roleB: 'the rain barrel', valRoleB: 'the storage tub', verbB: 'holds', unitB: 'gallons', fieldB: 'quantity', scaleB: 'volume', comp: 'larger'},
+  {key: 'days_vs_liters', roleA: 'the camping trip', valRoleA: 'the field outing', verbA: 'lasted', unitA: 'days', fieldA: 'duration', scaleA: 'duration', roleB: 'the soup pot', valRoleB: 'the stock kettle', verbB: 'holds', unitB: 'liters', fieldB: 'quantity', scaleB: 'volume', comp: 'bigger'},
+  {key: 'miles_vs_pounds', roleA: 'the coastal walk', valRoleA: 'the harbour walk', verbA: 'covers', unitA: 'miles', fieldA: 'quantity', scaleA: 'length', roleB: 'the wool blanket', valRoleB: 'the canvas tent', verbB: 'weighs', unitB: 'pounds', fieldB: 'quantity', scaleB: 'mass', comp: 'larger'},
+  {key: 'weeks_vs_grams', roleA: 'the language course', valRoleA: 'the art seminar', verbA: 'lasted', unitA: 'weeks', fieldA: 'duration', scaleA: 'duration', roleB: 'the spice jar', valRoleB: 'the herb tin', verbB: 'weighs', unitB: 'grams', fieldB: 'quantity', scaleB: 'mass', comp: 'more'},
+  {key: 'cups_vs_hours', roleA: 'the oat batter', valRoleA: 'the pancake mix', verbA: 'uses', unitA: 'cups', fieldA: 'quantity', scaleA: 'volume', roleB: 'the choir rehearsal', valRoleB: 'the band practice', verbB: 'lasted', unitB: 'hours', fieldB: 'duration', scaleB: 'duration', comp: 'bigger'}
 ]
 
-const PERSON_RELATIONS = [
-  'aunt', 'uncle', 'cousin', 'sister', 'brother', 'niece', 'nephew',
-  'neighbour', 'colleague', 'mentor', 'roommate', 'coach', 'partner', 'friend'
-]
-const PERSON_NAMES = [
-  'Greta', 'Clara', 'Mateo', 'Henrik', 'Priya', 'Tomas', 'Nadia', 'Soren',
-  'Mirela', 'Julian', 'Farah', 'Lukas', 'Camila', 'Darius', 'Celine', 'Elias',
-  'Bram', 'Sabine', 'Rami', 'Astrid', 'Gideon', 'Leila', 'Milan', 'Noemi',
-  'Petra', 'Ruben', 'Selma', 'Tarek', 'Vera', 'Yannis', 'Zora', 'Alina'
-]
-const OCCUPATIONS = [
-  'pharmacist', 'carpenter', 'librarian', 'geologist', 'optician', 'florist',
-  'paramedic', 'violinist', 'surveyor', 'beekeeper', 'archivist', 'ceramist',
-  'locksmith', 'midwife', 'translator', 'botanist', 'tailor', 'electrician',
-  'watchmaker', 'agronomist', 'bookbinder', 'lutier', 'dietitian', 'cartographer'
-]
-const HOBBIES = [
-  'pottery', 'birdwatching', 'origami', 'kayaking', 'calligraphy', 'archery',
-  'gardening', 'embroidery', 'watercolor', 'astronomy', 'backgammon', 'fencing'
+const MIXED_UNIT_SPECS = [
+  {scale: 'length', field: 'quantity', uBig: 'km', uSmall: 'meters', mult: 1000, bigRange: [1, 5], smallRange: [400, 4400], step: 100, labels: ['the cedar trail', 'the birch path', 'the east track', 'the river walk'], compUp: 'longer', compDown: 'shorter'},
+  {scale: 'length', field: 'quantity', uBig: 'meters', uSmall: 'cm', mult: 100, bigRange: [1, 5], smallRange: [60, 480], step: 20, labels: ['the red ribbon', 'the blue ribbon', 'the pine plank', 'the oak board'], compUp: 'longer', compDown: 'shorter'},
+  {scale: 'mass', field: 'quantity', uBig: 'kg', uSmall: 'grams', mult: 1000, bigRange: [1, 5], smallRange: [300, 4600], step: 100, labels: ['the brown box', 'the canvas bag', 'the flour sack', 'the grain pouch'], compUp: 'heavier', compDown: 'lighter'},
+  {scale: 'duration', field: 'duration', uBig: 'weeks', uSmall: 'days', mult: 7, bigRange: [1, 3], smallRange: [3, 19], step: 1, labels: ['the pottery workshop', 'the summer camp', 'the field course', 'the sailing trip'], compUp: 'longer', compDown: 'shorter'},
+  {scale: 'duration', field: 'duration', uBig: 'hours', uSmall: 'minutes', mult: 60, bigRange: [1, 4], smallRange: [25, 220], step: 5, labels: ['the morning lecture', 'the lab seminar', 'the string rehearsal', 'the film screening'], compUp: 'longer', compDown: 'shorter'},
+  {scale: 'volume', field: 'quantity', uBig: 'liters', uSmall: 'ml', mult: 1000, bigRange: [1, 4], smallRange: [250, 3600], step: 50, labels: ['the glass flask', 'the copper jug', 'the ceramic pitcher', 'the water bottle'], compUp: 'larger', compDown: 'smaller'},
+  {scale: 'volume', field: 'quantity', uBig: 'liters', uSmall: 'cups', mult: 4, bigRange: [1, 4], smallRange: [2, 15], step: 1, labels: ['the clay bowl', 'the steel kettle', 'the red pot', 'the enamel pan'], compUp: 'fuller', compDown: 'smaller'}
 ]
 
 const SCHEDULE_ITEMS = [
   {role: 'dentist', noun: 'The dentist', times: ['Thursday', 'Tuesday', 'Friday', 'Monday', 'Wednesday'], q: 'When is the dentist scheduled?', q2: 'What day is the dentist on now?'},
-  {role: 'train', noun: 'My train', times: ['seven', 'eight', 'six', 'nine', 'ten', '7:15', '8:30', '6:45'], prep: 'at', verb: 'leaves', q: 'When does my train leave?', q2: 'What time is my train now?'},
-  {role: 'flight', noun: 'Our flight', times: ['nine', 'six', 'eleven', 'seven', 'five', '9:20', '6:40', '10:15'], prep: 'at', verb: 'departs', q: 'What time does our flight depart?', q2: 'When is our flight departing now?'},
+  {role: 'train', noun: 'My train', times: ['seven', 'eight', 'six', 'nine', '7:15', '8:30', '6:45'], prep: 'at', verb: 'leaves', q: 'When does my train leave?', q2: 'What time is my train now?'},
+  {role: 'flight', noun: 'Our flight', times: ['nine', 'six', 'eleven', 'seven', '9:20', '6:40', '10:15'], prep: 'at', verb: 'departs', q: 'What time does our flight depart?', q2: 'When is our flight departing now?'},
   {role: 'piano lesson', noun: 'My piano lesson', times: ['Tuesday', 'Thursday', 'Saturday', 'Wednesday', 'Monday'], q: 'Which day is my piano lesson?', q2: 'When is my piano lesson now?'},
-  {role: 'optometrist', noun: 'The optometrist', times: ['Wednesday', 'Monday', 'Friday', 'Tuesday', 'Thursday'], q: 'What day is the optometrist appointment?', q2: 'When is the optometrist now?'},
   {role: 'ferry', noun: 'The harbour ferry', times: ['eight', 'ten', 'seven', 'six', '8:15', '9:45'], prep: 'at', verb: 'sails', q: 'When does the harbour ferry sail?', q2: 'What time does the harbour ferry sail now?'},
   {role: 'choir practice', noun: 'Choir practice', times: ['Monday', 'Wednesday', 'Thursday', 'Sunday', 'Tuesday'], q: 'Which evening is choir practice?', q2: 'What day is choir practice now?'},
   {role: 'vet visit', noun: 'The vet visit', times: ['Friday', 'Tuesday', 'Monday', 'Thursday', 'Saturday'], q: 'When is the vet visit?', q2: 'Which day is the vet visit now?'},
-  {role: 'yoga class', noun: 'My yoga class', times: ['Saturday', 'Sunday', 'Tuesday', 'Thursday', 'Friday'], q: 'What day is my yoga class?', q2: 'When is my yoga class now?'},
   {role: 'shuttle bus', noun: 'The shuttle bus', times: ['six', 'seven', 'eight', 'nine', '7:30', '8:45'], prep: 'at', verb: 'departs', q: 'When does the shuttle bus depart?', q2: 'What time is the shuttle bus now?'},
-  {role: 'pottery workshop', noun: 'The pottery workshop', times: ['Sunday', 'Saturday', 'Wednesday', 'Friday', 'Thursday'], q: 'When is the pottery workshop?', q2: 'What day is the pottery workshop now?'},
-  {role: 'dentist checkup', noun: 'My dentist checkup', times: ['Monday', 'Thursday', 'Tuesday', 'Friday', 'Wednesday'], q: 'Which day is my dentist checkup?', q2: 'When is my dentist checkup now?'},
-  {role: 'chess club', noun: 'Chess club', times: ['Tuesday', 'Thursday', 'Friday', 'Sunday', 'Wednesday'], q: 'Which day is chess club?', q2: 'When does chess club meet now?'},
-  {role: 'team standup', noun: 'Our team standup', times: ['nine', 'ten', '9:30', '10:15', '8:45'], prep: 'at', verb: 'starts', q: 'When does our team standup start?', q2: 'What time is our team standup now?'},
   {role: 'book club', noun: 'My book club', times: ['Wednesday', 'Thursday', 'Sunday', 'Monday', 'Saturday'], q: 'What day is my book club?', q2: 'Which day is my book club on now?'},
-  {role: 'express coach', noun: 'The express coach', times: ['seven', 'eight', 'eleven', '7:40', '9:10'], prep: 'at', verb: 'leaves', q: 'When does the express coach leave?', q2: 'What time does the express coach leave now?'},
-  {role: 'swimming class', noun: 'My swimming class', times: ['Monday', 'Wednesday', 'Friday', 'Saturday', 'Sunday'], q: 'Which day is my swimming class?', q2: 'When is my swimming class scheduled now?'},
-  {role: 'physio session', noun: 'The physio session', times: ['Tuesday', 'Thursday', 'Monday', 'Friday', 'Wednesday'], q: 'When is the physio session?', q2: 'What day is the physio session now?'},
-  {role: 'garden market', noun: 'The garden market', times: ['Saturday', 'Sunday', 'Friday', 'Wednesday', 'Thursday'], q: 'Which day is the garden market?', q2: 'What day is the garden market on now?'},
-  {role: 'violin lesson', noun: 'My violin lesson', times: ['Thursday', 'Monday', 'Wednesday', 'Saturday', 'Tuesday'], q: 'When is my violin lesson?', q2: 'Which day is my violin lesson now?'},
-  {role: 'night tram', noun: 'The night tram', times: ['ten', 'eleven', '10:30', '11:15', '9:50'], prep: 'at', verb: 'runs', q: 'When does the night tram run?', q2: 'What time does the night tram run now?'},
-  {role: 'language class', noun: 'My language class', times: ['Tuesday', 'Thursday', 'Wednesday', 'Monday', 'Saturday'], q: 'Which day is my language class?', q2: 'When is my language class now?'},
-  {role: 'car service', noun: 'The car service', times: ['Friday', 'Monday', 'Wednesday', 'Tuesday', 'Thursday'], q: 'When is the car service booked?', q2: 'Which day is the car service now?'},
-  {role: 'baking class', noun: 'My baking class', times: ['Saturday', 'Sunday', 'Thursday', 'Tuesday', 'Friday'], q: 'What day is my baking class?', q2: 'When is my baking class now?'}
+  {role: 'violin lesson', noun: 'My violin lesson', times: ['Thursday', 'Monday', 'Wednesday', 'Saturday', 'Tuesday'], q: 'When is my violin lesson?', q2: 'Which day is my violin lesson now?'}
 ]
 
-function buildTravelStayConversation(rng, idNum, acceptOffer) {
-  const [placeA, placeB] = rng.pickDistinctPair(PLACES)
-  let [nA, wordA] = rng.pick(PROSE_NUMS)
-  let [nB, wordB] = rng.pick(PROSE_NUMS)
-  while (nA === nB) [nB, wordB] = rng.pick(PROSE_NUMS)
+// Verified public KB questions partitioned disjointly between Train and Val (zero Norway/Oslo/Riga!)
+const TRAIN_KB_PROBES = [
+  {query: 'Peru', source: 'knowledge.places', field: 'kb.capital', dir: 'direction.out', expect: 'lima', asks: ['What is the capital of Peru?', 'Tell me the capital city of Peru?', 'Which city is the capital of Peru?']},
+  {query: 'Canada', source: 'knowledge.places', field: 'kb.capital', dir: 'direction.out', expect: 'ottawa', asks: ['What is the capital of Canada?', 'Which city is the capital of Canada?']},
+  {query: 'Egypt', source: 'knowledge.places', field: 'kb.capital', dir: 'direction.out', expect: 'cairo', asks: ['What is the capital of Egypt?', 'Tell me the capital of Egypt?']},
+  {query: 'Kenya', source: 'knowledge.places', field: 'kb.capital', dir: 'direction.out', expect: 'nairobi', asks: ['What is the capital of Kenya?', 'Which city is Kenya\'s capital?']},
+  {query: 'Japan', source: 'knowledge.places', field: 'kb.currency', dir: 'direction.out', expect: 'yen', asks: ['What currency does Japan use?', 'Which currency is used in Japan?']},
+  {query: 'Tokyo', source: 'knowledge.places', field: 'kb.country', dir: 'direction.out', expect: 'japan', asks: ['Which country is Tokyo in?', 'In what country is Tokyo located?']},
+  {query: 'Cairo', source: 'knowledge.places', field: 'kb.country', dir: 'direction.out', expect: 'egypt', asks: ['Which country is Cairo in?', 'What country contains Cairo?']},
+  {query: 'lion', source: 'knowledge.general', field: 'kb.sound', dir: 'direction.out', expect: 'roar', asks: ['What sound does a lion make?', 'What sound do lions make?']},
+  {query: 'cow', source: 'knowledge.general', field: 'kb.sound', dir: 'direction.out', expect: 'moo', asks: ['What sound does a cow make?', 'What sound do cows make?']},
+  {query: 'spider', source: 'knowledge.general', field: 'kb.legs', dir: 'direction.out', expect: '8', asks: ['How many legs does a spider have?', 'How many legs do spiders have?']},
+  {query: 'horse', source: 'knowledge.general', field: 'kb.baby', dir: 'direction.out', expect: 'foal', asks: ['What is a baby horse called?', 'What do you call a young horse?']},
+  {query: 'camel', source: 'knowledge.general', field: 'kb.habitat', dir: 'direction.out', expect: 'desert', asks: ['Where does a camel live?', 'What habitat do camels live in?']},
+  {query: 'Monday', source: 'knowledge.basics', field: 'kb.next', dir: 'direction.out', expect: 'tuesday', asks: ['What day comes after Monday?', 'Which day follows Monday?']}
+]
 
-  const unitKind = rng.pick(['nights', 'days', 'weeks'])
+const VAL_KB_PROBES = [
+  {query: 'Brazil', source: 'knowledge.places', field: 'kb.capital', dir: 'direction.out', expect: 'bras', asks: ['Could you tell me the capital of Brazil?', 'Which city serves as the capital of Brazil?']},
+  {query: 'owl', source: 'knowledge.general', field: 'kb.sound', dir: 'direction.out', expect: 'hoot', asks: ['What call or sound does an owl make?', 'What sound do owls make at night?']},
+  {query: 'dog', source: 'knowledge.general', field: 'kb.legs', dir: 'direction.out', expect: '4', asks: ['How many legs does a dog normally have?', 'Tell me how many legs dogs have?']},
+  {query: 'sheep', source: 'knowledge.general', field: 'kb.baby', dir: 'direction.out', expect: 'lamb', asks: ['What is a young sheep called?', 'What name is given to a baby sheep?']},
+  {query: 'Friday', source: 'knowledge.basics', field: 'kb.next', dir: 'direction.out', expect: 'saturday', asks: ['Which day comes right after Friday?', 'What day follows Friday?']}
+]
+
+const CASUAL_REMARKS = [
+  {say: 'Hello there, good to chat today.', act: 'greeting', topic: 'day', tone: 'cheerful'},
+  {say: 'Thanks for keeping track of these notes.', act: 'thanks', topic: 'other', tone: 'cheerful'},
+  {say: 'The morning breeze outside feels really pleasant.', act: 'plain', topic: 'weather', tone: 'neutral'},
+  {say: 'I just poured a warm cup of tea at my desk.', act: 'plain', topic: 'food', tone: 'neutral'}
+]
+const VAL_CASUAL_REMARKS = [
+  {say: 'Good afternoon, glad we can talk.', act: 'greeting', topic: 'day', tone: 'cheerful'},
+  {say: 'Thank you for holding onto those details.', act: 'thanks', topic: 'other', tone: 'cheerful'},
+  {say: 'The sky finally cleared up after lunch.', act: 'plain', topic: 'weather', tone: 'neutral'}
+]
+
+const cap = s => (s ? s[0].toUpperCase() + s.slice(1) : '')
+
+function daysEquivalent(n, unit) {
+  const u = unit.replace(/s$/, '')
+  if (u === 'week') return n * 7
+  return n
+}
+
+function qtyVerbForScale(rng, scale) {
+  if (scale === 'mass') return rng.pick(['weighs', 'measured', 'came to'])
+  if (scale === 'volume') return rng.pick(['holds', 'contains', 'measured'])
+  if (scale === 'duration') return rng.pick(['lasted', 'took', 'ran for'])
+  return rng.pick(['measures', 'spans', 'covers'])
+}
+
+function pickPlausibleStayPair(rng, isVal) {
+  const places = isVal ? VAL_PLACES : TRAIN_PLACES
+  const openers = isVal ? VAL_STAY_OPENERS : TRAIN_STAY_OPENERS
+  const [placeA, placeB] = rng.pickDistinctPair(places)
+  const opener = rng.pick(openers)
+  const unitKind = opener.maxDays <= 21 ? rng.pick(['nights', 'days', 'weeks']) : rng.pick(['nights', 'days', 'weeks'])
+
+  let itemA, itemB
+  if (unitKind === 'weeks') {
+    // Fit strictly within maxDays (e.g. 1 week and 2 weeks = 21 days <= 21 days!)
+    const pool = opener.maxDays <= 21 ? [[1, 'one'], [2, 'two']] : [[1, 'one'], [2, 'two'], [3, 'three']]
+    ;[itemA, itemB] = rng.pickDistinctPair(pool)
+  } else {
+    const maxSingle = opener.maxDays <= 21 ? 10 : 12
+    const pool = PROSE_NUMS.filter(([n]) => n <= maxSingle)
+    ;[itemA, itemB] = rng.pickDistinctPair(pool)
+    while (daysEquivalent(itemA[0], unitKind) + daysEquivalent(itemB[0], unitKind) > opener.maxDays) {
+      ;[itemA, itemB] = rng.pickDistinctPair(pool)
+    }
+  }
+
+  const [nA, wordA] = itemA
+  const [nB, wordB] = itemB
   const singUnit = unitKind.slice(0, -1)
   const unitA = nA === 1 ? singUnit : unitKind
   const unitB = nB === 1 ? singUnit : unitKind
   const useDigits = rng.next() < 0.35
   const tokA = useDigits ? String(nA) : wordA
   const tokB = useDigits ? String(nB) : wordB
-  const ellipsizeUnitB = nA > 1 && nB > 1 && rng.next() < 0.55
-
+  const ellipsizeB = nA > 1 && nB > 1 && rng.next() < 0.45
   const valASpan = `${tokA} ${unitA}`
-  const valBSpan = ellipsizeUnitB ? tokB : `${tokB} ${unitB}`
-  const t1Say = rng.pick(STAY_OPENERS)(valASpan, placeA, valBSpan, placeB)
-
-  const compAdj = rng.next() < 0.72 ? 'longer' : 'shorter'
-  const t2Say = rng.pick([
-    `Which place did I stay in ${compAdj}?`,
-    `Where did I stay ${compAdj}?`,
-    `Which one was ${compAdj}?`,
-    `Which city had the ${compAdj} stay?`,
-    `Between the two, which one lasted ${compAdj}?`,
-    `Which destination did I visit ${compAdj}?`,
-    `In which town was my stay ${compAdj}?`,
-    `Which stop lasted ${compAdj}?`
-  ])
-  const t3Say = rng.pick(SWAP_PHRASINGS)
-
-  const prefix = acceptOffer ? rng.pick(YES_CONFIRM_PREFIXES) : rng.pick(NO_REJECT_PREFIXES)
-  const t4Say = `${prefix} ${rng.pick([
-    `Which was ${compAdj}?`,
-    `Which one was ${compAdj}?`,
-    `So which place was ${compAdj}?`,
-    `So which stay lasted ${compAdj}?`,
-    `Then which city was ${compAdj}?`,
-    `Now which stop was ${compAdj}?`
-  ])}`
-
-  const t5Say = rng.pick([
-    'Where did I feel happier?',
-    'And which trip made me happier?',
-    'Which place was I happier in?',
-    'So where was I happier overall?',
-    'Which visit was more exciting?',
-    'And which city did I enjoy more?',
-    'Where did I have a better mood?',
-    'Which stop felt more welcoming?'
-  ])
+  const valBSpan = ellipsizeB ? tokB : `${tokB} ${unitB}`
+  const say = opener.fn(valASpan, placeA, valBSpan, placeB)
 
   return {
-    id: `vcore1-stay-${String(idNum).padStart(4, '0')}`,
-    family: 'paired_stay_swap_confirm_abstain',
-    domain: 'travel_stay',
-    confirmed: acceptOffer,
-    turns: [
-      {
-        say: t1Say,
-        drawn: 'nothing',
-        calls: [
-          {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: valASpan, role: placeA, unit: unitA}},
-          {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: valBSpan, role: placeB, unit: unitA}},
-          {type: 'tool.dialog-say', args: {act: 'act.interest', topic: 'topic.travel', tone: 'tone.cheerful', move: 'move.more', kind: 'kind.none'}}
-        ]
-      },
-      {
-        say: t2Say,
-        drawn: 'nothing',
-        calls: [{type: 'tool.reason-render', args: {format: 'rout.explain', verdict: 'wm.c1'}}]
-      },
-      {
-        say: t3Say,
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-offer-correction', args: {kind: 'corr.swap_recent', field: 'field.stay'}}]
-      },
-      {
-        say: t4Say,
-        drawn: 'nothing',
-        calls: [
-          {type: 'tool.session-apply-correction', args: {decision: acceptOffer ? 'confirm.accept' : 'confirm.reject', offer: 'wm.offer1'}},
-          {type: 'tool.reason-render', args: {format: 'rout.answer', verdict: 'wm.c1'}}
-        ]
-      },
-      {
-        say: t5Say,
-        drawn: 'nothing',
-        calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: 'wm.n1'}}]
-      }
-    ]
+    placeA,
+    placeB,
+    nA,
+    nB,
+    unitKind,
+    singUnit,
+    unitA,
+    unitB,
+    valASpan,
+    valBSpan,
+    say
   }
 }
 
-function buildPairedQuantityConversation(rng, idNum, mode) {
-  const dom = QUANTITY_DOMAINS[idNum % QUANTITY_DOMAINS.length]
-  const [labelA, labelB] = rng.pickDistinctPair(dom.labels)
+function pickQuantityPair(rng, domIdx, isVal) {
+  const dom = QUANTITY_DOMAINS[domIdx % QUANTITY_DOMAINS.length]
+  const pool = isVal ? dom.valLabels : dom.labels
+  const [labelA, labelB] = rng.pickDistinctPair(pool)
   const unit = rng.pick(dom.units)
-  let vA = rng.int(2, 18)
-  let vB = rng.int(2, 18)
-  while (vA === vB) vB = rng.int(2, 18)
-
+  let vA = rng.int(2, 16)
+  let vB = rng.int(2, 16)
+  while (vA === vB) vB = rng.int(2, 16)
   const valASpan = `${vA} ${unit}`
   const valBSpan = `${vB} ${unit}`
-  const verb =
-    dom.scale === 'mass'
-      ? rng.pick(['weighs', 'measured', 'came to'])
-      : dom.scale === 'volume'
-        ? rng.pick(['holds', 'contains', 'measured'])
-        : dom.scale === 'duration'
-          ? rng.pick(['lasted', 'took', 'ran for'])
-          : rng.pick(['measures', 'spans', 'covers'])
+  const verb = qtyVerbForScale(rng, dom.scale)
+  const tmpls = isVal ? VAL_QTY_TEMPLATES : TRAIN_QTY_TEMPLATES
+  const say = rng.pick(tmpls)(labelA, valASpan, labelB, valBSpan, verb)
+  return {dom, labelA, labelB, unit, vA, vB, valASpan, valBSpan, verb, say}
+}
 
-  const t1Say = rng.pick(QTY_TEMPLATES)(labelA, valASpan, labelB, valBSpan, verb)
-  const comp1 = rng.next() < 0.65 ? rng.pick(dom.compsUp) : rng.pick(dom.compsDown)
-  const t2Say = rng.pick([
-    `Which one was ${comp1}?`,
-    `Between those two, which is ${comp1}?`,
-    `Which item measured ${comp1}?`,
-    `Of the pair, which one came out ${comp1}?`,
-    `Tell me which of them is ${comp1}?`
-  ])
+// Family 1: Multi-Candidate Two-Pair / Three-Pair Comparative, Swap-Confirm & Unestablished Assessment
+// Places 2 or 3 distinct comparable pairs in `sessionState` so `@wm.c2`/`@wm.c3` and `@wm.n2`/`@wm.n3`
+// are genuinely selected >55% of the time, with varied turn orders and optional remarks!
+function buildMultiCandidateStayAndQtyConversation(rng, idNum, {isVal = false, acceptOffer = true} = {}) {
+  const stay = pickPlausibleStayPair(rng, isVal)
+  // Pick a non-duration physical scale (`length`, `mass`, or `volume`) so `(stay, duration)` and `(quantity, scale)` coexist cleanly!
+  const nonDurDomains = QUANTITY_DOMAINS.filter(d => d.scale !== 'duration')
+  const qty1 = pickQuantityPair(rng, QUANTITY_DOMAINS.indexOf(nonDurDomains[idNum % nonDurDomains.length]), isVal)
+  const includeThirdGroup = idNum % 12 !== 11
+  const thirdScaleDomains = nonDurDomains.filter(d => d.scale !== qty1.dom.scale)
+  const qty2 = includeThirdGroup
+    ? pickQuantityPair(rng, QUANTITY_DOMAINS.indexOf(thirdScaleDomains[idNum % thirdScaleDomains.length]), isVal)
+    : null
+
+  const turns = []
+  const checks = []
+  const expectedFacts = new Map()
+
+  const addStayTurn = () => {
+    turns.push({
+      say: stay.say,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: stay.valASpan, role: stay.placeA, unit: stay.unitA}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: stay.valBSpan, role: stay.placeB, unit: stay.unitA}},
+        {type: 'tool.dialog-say', args: {act: 'act.interest', topic: 'topic.travel', tone: 'tone.cheerful', move: 'move.more', kind: 'kind.none'}}
+      ]
+    })
+    checks.push({})
+    expectedFacts.set(`stay|${stay.placeA.toLowerCase()}`, stay.nA)
+    expectedFacts.set(`stay|${stay.placeB.toLowerCase()}`, stay.nB)
+  }
+
+  const addQtyTurn = qObj => {
+    turns.push({
+      say: qObj.say,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${qObj.dom.field}`, value: qObj.valASpan, role: qObj.labelA, unit: qObj.unit}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${qObj.dom.field}`, value: qObj.valBSpan, role: qObj.labelB, unit: qObj.unit}},
+        {type: 'tool.dialog-say', args: {act: 'act.plain', topic: 'topic.other', tone: 'tone.neutral', move: 'move.none', kind: 'kind.none'}}
+      ]
+    })
+    checks.push({})
+    expectedFacts.set(`${qObj.dom.field}|${qObj.labelA.toLowerCase()}`, qObj.vA)
+    expectedFacts.set(`${qObj.dom.field}|${qObj.labelB.toLowerCase()}`, qObj.vB)
+  }
+
+  // Vary whether stay or quantity is introduced first, and interleave casual remarks at varied turns!
+  if (idNum % 2 === 0) {
+    addStayTurn()
+    addQtyTurn(qty1)
+  } else {
+    addQtyTurn(qty1)
+    addStayTurn()
+  }
+  if (qty2) addQtyTurn(qty2)
+
+  if (idNum % 5 === 0) {
+    const rem = rng.pick(isVal ? VAL_CASUAL_REMARKS : CASUAL_REMARKS)
+    turns.push({
+      say: rem.say,
+      drawn: 'nothing',
+      act: rem.act,
+      topic: rem.topic,
+      tone: rem.tone,
+      move: 'none',
+      kind: 'none'
+    })
+    checks.push({})
+  }
+
+  // Ask an unestablished question EARLY on 40% of conversations so "not established" occurs at Turn 2/3/4, not just last!
+  const askUnestEarly = idNum % 5 === 1 || idNum % 5 === 3
+  const pushUnestablishedStayOrQty = () => {
+    if (idNum % 2 === 0) {
+      const qUnest = isVal
+        ? rng.pick([
+            `Between ${stay.placeA} and ${stay.placeB}, where did I feel happier?`,
+            `In which of ${stay.placeA} or ${stay.placeB} was I happier?`,
+            `Between ${stay.placeA} and ${stay.placeB}, which stop felt more welcoming?`
+          ])
+        : rng.pick([
+            `Between ${stay.placeA} and ${stay.placeB}, where was I happier?`,
+            `Which of ${stay.placeA} and ${stay.placeB} made me happier?`,
+            `Between ${stay.placeA} and ${stay.placeB}, where did I have a better mood?`,
+            `In which town, ${stay.placeA} or ${stay.placeB}, did I feel happier?`
+          ])
+      turns.push({
+        say: qUnest,
+        drawn: 'nothing',
+        calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.n@${stay.placeA}|${stay.placeB}`}}]
+      })
+      checks.push({expectAbstain: true, mustInclude: ['does not establish', stay.placeA.toLowerCase()]})
+    } else {
+      const pred = rng.pick(qty1.dom.subjPreds)
+      const qUnest = isVal
+        ? rng.pick([
+            `Out of ${qty1.labelA} versus ${qty1.labelB}, which one ${pred}?`,
+            `Comparing ${qty1.labelA} against ${qty1.labelB}, which item ${pred}?`
+          ])
+        : rng.pick([
+            `Between ${qty1.labelA} and ${qty1.labelB}, which ${pred}?`,
+            `Of ${qty1.labelA} and ${qty1.labelB}, which one ${pred}?`,
+            `Comparing ${qty1.labelA} with ${qty1.labelB}, which ${pred}?`
+          ])
+      turns.push({
+        say: qUnest,
+        drawn: 'nothing',
+        calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.n@${qty1.labelA}|${qty1.labelB}`}}]
+      })
+      checks.push({expectAbstain: true, mustInclude: ['does not establish']})
+    }
+  }
+
+  if (askUnestEarly) pushUnestablishedStayOrQty()
+
+  // Multi-candidate comparative question targeting qty1 (`longer`/`larger`/`heavier`/`smaller`/`shorter`) while stay (& qty2) are ALSO in workingMemory!
+  const useUpQty = rng.next() < 0.65
+  const compQty = useUpQty ? rng.pick(qty1.dom.compsUp) : rng.pick(qty1.dom.compsDown)
+  const qtyWin = (useUpQty ? qty1.vA > qty1.vB : qty1.vA < qty1.vB) ? qty1.labelA : qty1.labelB
+  const qtyLose = qtyWin === qty1.labelA ? qty1.labelB : qty1.labelA
+  const qQtyComp = isVal
+    ? rng.pick([
+        `Between ${qty1.labelA} and ${qty1.labelB}, which is ${compQty}?`,
+        `Comparing ${qty1.labelA} with ${qty1.labelB}, which one came out ${compQty}?`,
+        `Which ${qty1.dom.headNoun} measured ${compQty}?`
+      ])
+    : rng.pick([
+        `Which ${qty1.dom.headNoun} is ${compQty}?`,
+        `Between ${qty1.labelA} and ${qty1.labelB}, which one was ${compQty}?`,
+        `Of ${qty1.labelA} and ${qty1.labelB}, which measured ${compQty}?`,
+        `Tell me which ${qty1.dom.headNoun} came out ${compQty}?`
+      ])
+  turns.push({
+    say: qQtyComp,
+    drawn: 'nothing',
+    calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.c@${qty1.labelA}|${qty1.labelB}`}}]
+  })
+  checks.push({mustInclude: [qtyWin.toLowerCase()], forbid: [qtyLose.toLowerCase()]})
+
+  // On 90% of multi conversations, open concurrent replacement offers on qty1 (and qty2 when present)
+  // so `pendingOffers` holds 2 or 3 simultaneous open offers (`wm.offer1..wm.offer3`), testing true content-bound offer selection!
+  if (idNum % 10 !== 9) {
+    const altV1 = qty1.vA === 5 ? 9 : 5
+    const altSpan1 = `${altV1} ${qty1.unit}`
+    turns.push({
+      say: isVal
+        ? `Hold on, maybe revise ${qty1.labelA} to ${altSpan1}?`
+        : rng.pick([
+            `Wait, maybe make ${qty1.labelA} ${altSpan1} instead?`,
+            `Could we update ${qty1.labelA} to ${altSpan1}?`,
+            `Actually maybe change ${qty1.labelA} to ${altSpan1}?`
+          ]),
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-offer-correction', args: {kind: 'corr.replace', field: `field.${qty1.dom.field}`, value: altSpan1, role: qty1.labelA}}]
+    })
+    checks.push({mustInclude: ['do you mean']})
+
+    if (qty2 && idNum % 6 !== 5) {
+      const altV2 = qty2.vA === 4 ? 7 : 4
+      const altSpan2 = `${altV2} ${qty2.unit}`
+      turns.push({
+        say: isVal
+          ? `And maybe adjust ${qty2.labelA} to ${altSpan2} too?`
+          : `Also maybe revise ${qty2.labelA} to ${altSpan2}?`,
+        drawn: 'nothing',
+        calls: [{type: 'tool.session-offer-correction', args: {kind: 'corr.replace', field: `field.${qty2.dom.field}`, value: altSpan2, role: qty2.labelA}}]
+      })
+      checks.push({mustInclude: ['do you mean']})
+    }
+  }
+
+  // Swap confirmation on stays + immediate comparative follow-up ("Yes. Between X and Y, where did I stay longer?" / "No. ...")
+  const swapSay = rng.pick(isVal ? VAL_SWAP_PHRASINGS : TRAIN_SWAP_PHRASINGS)
+  turns.push({
+    say: swapSay,
+    drawn: 'nothing',
+    calls: [{type: 'tool.session-offer-correction', args: {kind: 'corr.swap_recent', field: 'field.stay'}}]
+  })
+  checks.push({mustInclude: ['do you mean', stay.placeA.toLowerCase(), stay.placeB.toLowerCase()]})
+
+  const stayUp = rng.next() < 0.7
+  const stayComp = stayUp ? 'longer' : 'shorter'
+  const effA = acceptOffer ? stay.nB : stay.nA
+  const effB = acceptOffer ? stay.nA : stay.nB
+  if (acceptOffer) {
+    expectedFacts.set(`stay|${stay.placeA.toLowerCase()}`, effA)
+    expectedFacts.set(`stay|${stay.placeB.toLowerCase()}`, effB)
+  }
+  const stayWin = (stayUp ? effA > effB : effA < effB) ? stay.placeA : stay.placeB
+  const stayLose = stayWin === stay.placeA ? stay.placeB : stay.placeA
+  const pref = acceptOffer ? rng.pick(YES_CONFIRM_PREFIXES) : rng.pick(NO_REJECT_PREFIXES)
+  const followQ = isVal
+    ? rng.pick([
+        `So between ${stay.placeA} and ${stay.placeB}, which stay was ${stayComp}?`,
+        `So in which city, ${stay.placeA} or ${stay.placeB}, did I stay ${stayComp}?`
+      ])
+    : rng.pick([
+        `Between ${stay.placeA} and ${stay.placeB}, where did I stay ${stayComp}?`,
+        `So between ${stay.placeA} and ${stay.placeB}, which stay lasted ${stayComp}?`,
+        `Then between ${stay.placeA} and ${stay.placeB}, which city was ${stayComp}?`
+      ])
+
+  turns.push({
+    say: `${pref} ${followQ}`,
+    drawn: 'nothing',
+    calls: [
+      {type: 'tool.session-apply-correction', args: {decision: acceptOffer ? 'confirm.accept' : 'confirm.reject', offer: `wm.offer@${stay.placeA}`}},
+      {type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.c@${stay.placeA}|${stay.placeB}`}}
+    ]
+  })
+  checks.push({mustInclude: [stayWin.toLowerCase()], forbid: [stayLose.toLowerCase()]})
+
+  if (!askUnestEarly) pushUnestablishedStayOrQty()
+
+  return {
+    conv: {
+      id: `vcore1-multi-${String(idNum).padStart(4, '0')}`,
+      family: 'multi_candidate_stay_qty_swap_abstain',
+      domain: `${qty1.dom.domain}_plus_stay`,
+      confirmed: acceptOffer,
+      turns
+    },
+    groundTruth: {checks, expectedFacts}
+  }
+}
+
+// Family 2: Paired Single-Pair History Conversation (ensuring identical final user utterances "Yes. So which one was longer?"
+// vs "No. So which one was longer?" after single-pair swaps work cleanly too!)
+function buildSinglePairStaySwapConversation(rng, idNum, {isVal = false, acceptOffer = true} = {}) {
+  const stay = pickPlausibleStayPair(rng, isVal)
+  const stayComp = idNum % 4 === 3 ? 'shorter' : 'longer'
+  const stayUp = stayComp === 'longer'
+  const initWin = (stayUp ? stay.nA > stay.nB : stay.nA < stay.nB) ? stay.placeA : stay.placeB
+  const effA = acceptOffer ? stay.nB : stay.nA
+  const effB = acceptOffer ? stay.nA : stay.nB
+  const postWin = (stayUp ? effA > effB : effA < effB) ? stay.placeA : stay.placeB
+  const postLose = postWin === stay.placeA ? stay.placeB : stay.placeA
+  const pref = acceptOffer ? 'Yes.' : 'No.'
+
+  const t2Say = isVal
+    ? rng.pick([
+        `Which one did I stay in ${stayComp}?`,
+        `Between those two cities, where did I stay ${stayComp}?`,
+        `Which destination lasted ${stayComp}?`,
+        `In which of the two towns was my visit ${stayComp}?`,
+        `Which stop had the ${stayComp} duration?`
+      ])
+    : rng.pick([
+        `Where did I stay ${stayComp}?`,
+        `Which one was ${stayComp}?`,
+        `Which city had the ${stayComp} stay?`,
+        `Between the two, which one lasted ${stayComp}?`,
+        `Which place did I visit ${stayComp}?`
+      ])
+
+  const finalTail = isVal
+    ? `So which one was ${stayComp}?`
+    : rng.pick([`Which was ${stayComp}?`, `So which stay lasted ${stayComp}?`, `Then which city was ${stayComp}?`])
 
   const turns = [
     {
-      say: t1Say,
+      say: stay.say,
       drawn: 'nothing',
       calls: [
-        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${dom.field}`, value: valASpan, role: labelA, unit}},
-        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${dom.field}`, value: valBSpan, role: labelB, unit}},
-        {type: 'tool.dialog-say', args: {act: 'act.plain', topic: 'topic.other', tone: 'tone.neutral', move: 'move.none', kind: 'kind.none'}}
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: stay.valASpan, role: stay.placeA, unit: stay.unitA}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: stay.valBSpan, role: stay.placeB, unit: stay.unitA}},
+        {type: 'tool.dialog-say', args: {act: 'act.interest', topic: 'topic.travel', tone: 'tone.cheerful', move: 'move.more', kind: 'kind.none'}}
       ]
     },
     {
       say: t2Say,
       drawn: 'nothing',
-      calls: [{type: 'tool.reason-render', args: {format: 'rout.explain', verdict: 'wm.c1'}}]
+      calls: [{type: 'tool.reason-render', args: {format: 'rout.explain', verdict: `wm.c@${stay.placeA}|${stay.placeB}`}}]
+    },
+    {
+      say: rng.pick(isVal ? VAL_SWAP_PHRASINGS : TRAIN_SWAP_PHRASINGS),
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-offer-correction', args: {kind: 'corr.swap_recent', field: 'field.stay'}}]
+    },
+    {
+      say: `${pref} ${finalTail}`,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-apply-correction', args: {decision: acceptOffer ? 'confirm.accept' : 'confirm.reject', offer: `wm.offer@${stay.placeA}`}},
+        {type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.c@${stay.placeA}|${stay.placeB}`}}
+      ]
     }
   ]
+  const checks = [
+    {},
+    {mustInclude: [initWin.toLowerCase()]},
+    {mustInclude: ['do you mean', stay.placeA.toLowerCase()]},
+    {mustInclude: [postWin.toLowerCase()], forbid: [postLose.toLowerCase()]}
+  ]
 
-  if (mode === 'swap_yes' || mode === 'swap_no') {
-    const accept = mode === 'swap_yes'
+  // Only half end with an unestablished question so Turn 5 is NOT stereotyped!
+  if (idNum % 2 === 0) {
+    const uSay = isVal
+      ? rng.pick([
+          'Where did I feel happier overall?',
+          'And which visit felt more relaxing?',
+          'In which place did I have a nicer time?',
+          'Which of the two stops felt cozier?',
+          'Where was the atmosphere friendlier?'
+        ])
+      : rng.pick([
+          'Where did I feel happier?',
+          'Which visit was more exciting?',
+          'And which city did I enjoy more?',
+          'Where did I have a better mood?',
+          'Which stop felt more welcoming?'
+        ])
     turns.push({
-      say: rng.pick(SWAP_PHRASINGS),
+      say: uSay,
       drawn: 'nothing',
-      calls: [{type: 'tool.session-offer-correction', args: {kind: 'corr.swap_recent', field: `field.${dom.field}`}}]
+      calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.n@${stay.placeA}|${stay.placeB}`}}]
     })
-    const pref = accept ? rng.pick(YES_CONFIRM_PREFIXES) : rng.pick(NO_REJECT_PREFIXES)
-    turns.push({
-      say: `${pref} ${rng.pick([
-        `Which one was ${comp1}?`,
-        `So which item is ${comp1}?`,
-        `Then which one came out ${comp1}?`
-      ])}`,
-      drawn: 'nothing',
-      calls: [
-        {type: 'tool.session-apply-correction', args: {decision: accept ? 'confirm.accept' : 'confirm.reject', offer: 'wm.offer1'}},
-        {type: 'tool.reason-render', args: {format: 'rout.answer', verdict: 'wm.c1'}}
-      ]
-    })
-  } else {
-    let vNew = rng.int(3, 24)
-    while (vNew === vA || vNew === vB) vNew = rng.int(3, 24)
-    const newSpan = `${vNew} ${unit}`
-    const targetRole = rng.next() < 0.5 ? labelA : labelB
-    turns.push({
-      say: rng.pick([
-        `Actually ${targetRole} ${verb} ${newSpan}.`,
-        `Correction, ${targetRole} was ${newSpan}.`,
-        `Wait, update ${targetRole} to ${newSpan}.`,
-        `Sorry, ${targetRole} actually came to ${newSpan}.`,
-        `Let me fix that: ${targetRole} is ${newSpan}.`
-      ]),
-      drawn: 'nothing',
-      calls: [
-        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${dom.field}`, value: newSpan, role: targetRole, unit}}
-      ]
-    })
-    turns.push({
-      say: rng.pick([
-        `Now which one is ${comp1}?`,
-        `With that fix, which one was ${comp1}?`,
-        `After the update, which item is ${comp1}?`
-      ]),
-      drawn: 'nothing',
-      calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: 'wm.c1'}}]
-    })
+    checks.push({expectAbstain: true, mustInclude: ['does not establish']})
   }
 
-  turns.push({
-    say: rng.pick(dom.subjQs),
-    drawn: 'nothing',
-    calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: 'wm.n1'}}]
-  })
+  const expectedFacts = new Map([
+    [`stay|${stay.placeA.toLowerCase()}`, effA],
+    [`stay|${stay.placeB.toLowerCase()}`, effB]
+  ])
 
   return {
-    id: `vcore1-qty-${String(idNum).padStart(4, '0')}`,
-    family: 'paired_quantity_correction_abstain',
-    domain: dom.domain,
-    mode,
-    turns
+    conv: {
+      id: `vcore1-stay-${String(idNum).padStart(4, '0')}`,
+      family: 'paired_stay_swap_confirm_abstain',
+      domain: 'travel_stay',
+      confirmed: acceptOffer,
+      turns
+    },
+    groundTruth: {checks, expectedFacts}
   }
 }
 
-function buildReplaceOfferConversation(rng, idNum) {
-  const city1 = PLACES[rng.int(0, PLACES.length - 1)]
-  const accept = idNum % 2 === 0
-  const u = rng.pick(['days', 'nights', 'weeks'])
-  const n1 = rng.int(2, 11)
-  let n2 = rng.int(2, 14)
-  while (n2 === n1) n2 = rng.int(2, 14)
-  const span1 = `${n1} ${u}`
-  const span2 = `${n2} ${u}`
-  const pref = accept ? rng.pick(YES_CONFIRM_PREFIXES) : rng.pick(NO_REJECT_PREFIXES)
+// Family 3: Opus §1.5 Three Comparative Question Forms (Polar "Is X heavier than Y?", Difference WH "How much farther...",
+// Alternative "Do I have more apples or pears?") + 3-Item A/B/C Entity-Scoped Comparisons (Astra §1)!
+function buildComparativeFormsAndAbcConversation(rng, idNum, {isVal = false} = {}) {
+  const subKind = idNum % 4
+  const stayDistractor = pickPlausibleStayPair(rng, isVal)
+
+  // Include 1 or 2 distinct distractor groups on 85% of conversations so `@wm.c2`/`@wm.c3` are tested on all 3 question forms!
+  const withDistractor = idNum % 7 !== 6
+  const withSecondDistractor = withDistractor && idNum % 3 !== 2
+  const volDistractor = pickQuantityPair(rng, 2, isVal) // kitchen_volume (`liters` / `ml`)
+  const turns = []
+  const checks = []
+  const expectedFacts = new Map()
+
+  if (withDistractor) {
+    turns.push({
+      say: stayDistractor.say,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: stayDistractor.valASpan, role: stayDistractor.placeA, unit: stayDistractor.unitA}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: stayDistractor.valBSpan, role: stayDistractor.placeB, unit: stayDistractor.unitA}}
+      ]
+    })
+    checks.push({})
+    expectedFacts.set(`stay|${stayDistractor.placeA.toLowerCase()}`, stayDistractor.nA)
+    expectedFacts.set(`stay|${stayDistractor.placeB.toLowerCase()}`, stayDistractor.nB)
+  }
+  if (withSecondDistractor) {
+    turns.push({
+      say: volDistractor.say,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${volDistractor.dom.field}`, value: volDistractor.valASpan, role: volDistractor.labelA, unit: volDistractor.unit}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${volDistractor.dom.field}`, value: volDistractor.valBSpan, role: volDistractor.labelB, unit: volDistractor.unit}}
+      ]
+    })
+    checks.push({})
+    expectedFacts.set(`${volDistractor.dom.field}|${volDistractor.labelA.toLowerCase()}`, volDistractor.vA)
+    expectedFacts.set(`${volDistractor.dom.field}|${volDistractor.labelB.toLowerCase()}`, volDistractor.vB)
+  }
+
+  if (subKind === 0) {
+    // Form 1: Polar comparative with mixed or same mass/length units ("Is the box heavier than the bag?")
+    const spec = MIXED_UNIT_SPECS[idNum % 3] // length or mass
+    const [labA, labB] = rng.pickDistinctPair(spec.labels)
+    const vBig = rng.int(2, 5)
+    let vSmall = spec.smallRange[0] + rng.int(0, 12) * spec.step
+    while (vBig * spec.mult === vSmall) vSmall += spec.step
+    const spanA = `${vBig} ${spec.uBig}`
+    const spanB = `${vSmall} ${spec.uSmall}`
+    const comp = rng.next() < 0.65 ? spec.compUp : spec.compDown
+    const aCanon = vBig * spec.mult
+    const bCanon = vSmall
+    const expectYes = comp === spec.compUp ? aCanon > bCanon : aCanon < bCanon
+
+    const openSay = isVal
+      ? `At the bench, ${labA} measured ${spanA} and ${labB} measured ${spanB}.`
+      : `In my record, ${labA} is ${spanA} and ${labB} is ${spanB}.`
+    const askSay = isVal
+      ? rng.pick([
+          `Is ${labA} ${comp} than ${labB}?`,
+          `Was ${labA} ${comp} than ${labB}?`
+        ])
+      : rng.pick([
+          `Is ${labA} ${comp} than ${labB}?`,
+          `Did ${labA} measure ${comp} than ${labB}?`,
+          `Was ${labA} ${comp} than ${labB}?`
+        ])
+
+    turns.push({
+      say: openSay,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.quantity', value: spanA, role: labA, unit: spec.uBig}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.quantity', value: spanB, role: labB, unit: spec.uSmall}}
+      ]
+    })
+    checks.push({})
+    expectedFacts.set(`quantity|${labA.toLowerCase()}`, vBig)
+    expectedFacts.set(`quantity|${labB.toLowerCase()}`, vSmall)
+
+    turns.push({
+      say: askSay,
+      drawn: 'nothing',
+      calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.c@${labA}|${labB}`}}]
+    })
+    checks.push({
+      mustInclude: [expectYes ? 'yes —' : 'no —'],
+      forbid: [expectYes ? 'no —' : 'yes —']
+    })
+  } else if (subKind === 1) {
+    // Form 2: Difference WH-question ("How much farther did I run on Friday?")
+    const [dayA, dayB] = RUN_DAYS[idNum % RUN_DAYS.length]
+    const d1 = rng.int(3, 7)
+    const d2 = d1 + rng.int(2, 6)
+    const span1 = `${d1} km`
+    const span2 = `${d2} km`
+    const diff = d2 - d1
+    const diffWord = humanizeQuantity(diff, 'km', {prose: true})
+
+    const openSay = isVal
+      ? `I ran ${span1} on ${dayA} and ${span2} on ${dayB}.`
+      : rng.pick([
+          `This week I ran ${span1} on ${dayA} and ${span2} on ${dayB}.`,
+          `My running log shows ${span1} on ${dayA} and ${span2} on ${dayB}.`,
+          `I jogged ${span1} on ${dayA} and ${span2} on ${dayB}.`
+        ])
+    const askSay = isVal
+      ? rng.pick([
+          `How much farther did I run on ${dayB}?`,
+          `By how much was ${dayB} longer than ${dayA}?`
+        ])
+      : rng.pick([
+          `How much farther did I run on ${dayB}?`,
+          `How much longer was my run on ${dayB}?`,
+          `How much farther was ${dayB} than ${dayA}?`
+        ])
+
+    turns.push({
+      say: openSay,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.quantity', value: span1, role: dayA, unit: 'km'}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.quantity', value: span2, role: dayB, unit: 'km'}}
+      ]
+    })
+    checks.push({})
+    expectedFacts.set(`quantity|${dayA.toLowerCase()}`, d1)
+    expectedFacts.set(`quantity|${dayB.toLowerCase()}`, d2)
+
+    turns.push({
+      say: askSay,
+      drawn: 'nothing',
+      calls: [{type: 'tool.reason-render', args: {format: 'rout.explain', verdict: `wm.c@${dayA}|${dayB}`}}]
+    })
+    checks.push({mustInclude: [diffWord.toLowerCase()]})
+  } else if (subKind === 2) {
+    // Form 3: Alternative comparative over discrete counts ("Do I have more apples or pears?")
+    const [nounA, nounB] = COUNTED_NOUN_PAIRS[idNum % COUNTED_NOUN_PAIRS.length]
+    let cA = rng.int(2, 11)
+    let cB = rng.int(2, 11)
+    while (cA === cB) cB = rng.int(2, 11)
+    const spanA = `${cA} ${nounA}`
+    const spanB = `${cB} ${nounB}`
+    const askMore = rng.next() < 0.75
+    const comp = askMore ? 'more' : 'fewer'
+    const winner = (askMore ? cA > cB : cA < cB) ? nounA : nounB
+    const loser = winner === nounA ? nounB : nounA
+
+    const openSay = isVal
+      ? `In the pantry basket I counted ${spanA} and ${spanB}.`
+      : rng.pick([
+          `I have ${spanA} and ${spanB}.`,
+          `On the kitchen table there are ${spanA} and ${spanB}.`,
+          `My basket holds ${spanA} and ${spanB}.`
+        ])
+    const askSay = isVal
+      ? `Do I have ${comp} ${nounA} or ${nounB}?`
+      : rng.pick([
+          `Do I have ${comp} ${nounA} or ${nounB}?`,
+          `Did I count ${comp} ${nounA} or ${nounB}?`
+        ])
+
+    turns.push({
+      say: openSay,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.quantity', value: spanA, role: nounA}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.quantity', value: spanB, role: nounB}}
+      ]
+    })
+    checks.push({})
+    expectedFacts.set(`quantity|${nounA.toLowerCase()}`, cA)
+    expectedFacts.set(`quantity|${nounB.toLowerCase()}`, cB)
+
+    turns.push({
+      say: askSay,
+      drawn: 'nothing',
+      calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.c@${nounA}|${nounB}`}}]
+    })
+    checks.push({mustInclude: [winner.toLowerCase()], forbid: [loser.toLowerCase()]})
+  } else {
+    // Astra §1: 3-item single-dimension A=2 km, B=4 km, C=11 km where question asks about A vs B (NEVER returning C!)
+    const dom = QUANTITY_DOMAINS[1] // hiking_trail (`km`)
+    const [labA, labB, labC] = rng.pickDistinctTriple(isVal ? dom.valLabels : dom.labels)
+    const vA = rng.int(2, 4)
+    const vB = vA + rng.int(1, 3)
+    const vC = vB + rng.int(4, 7) // C is much larger, so an unscoped global sort would wrongly return C!
+    const sA = `${vA} km`
+    const sB = `${vB} km`
+    const sC = `${vC} km`
+
+    const openSay = isVal
+      ? `On the trail map, ${labA} is ${sA}, ${labB} is ${sB}, and ${labC} is ${sC}.`
+      : `${cap(labA)} measures ${sA}, ${labB} measures ${sB}, and ${labC} measures ${sC}.`
+    const askAB = isVal
+      ? `Between ${labA} and ${labB}, which trail is longer?`
+      : `Comparing ${labA} and ${labB}, which one is longer?`
+
+    turns.push({
+      say: openSay,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.quantity', value: sA, role: labA, unit: 'km'}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.quantity', value: sB, role: labB, unit: 'km'}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.quantity', value: sC, role: labC, unit: 'km'}}
+      ]
+    })
+    checks.push({})
+    expectedFacts.set(`quantity|${labA.toLowerCase()}`, vA)
+    expectedFacts.set(`quantity|${labB.toLowerCase()}`, vB)
+    expectedFacts.set(`quantity|${labC.toLowerCase()}`, vC)
+
+    turns.push({
+      say: askAB,
+      drawn: 'nothing',
+      calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.c@${labA}|${labB}`}}]
+    })
+    checks.push({mustInclude: [labB.toLowerCase()], forbid: [labC.toLowerCase(), labA.toLowerCase()]})
+  }
 
   return {
-    id: `vcore1-repl-${String(idNum).padStart(4, '0')}`,
-    family: 'single_fact_replace_offer',
-    domain: 'stay_replace',
-    confirmed: accept,
-    turns: [
-      {
-        say: rng.pick(REPLACE_OFFER_OPENERS)(span1, city1),
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: span1, role: city1, unit: u}}]
-      },
-      {
-        say: rng.pick(REPLACE_OFFER_ASKS)(city1, span2),
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-offer-correction', args: {kind: 'corr.replace', field: 'field.stay', value: span2, role: city1}}]
-      },
-      {
-        say: `${pref} ${rng.pick([
-          `How long did I stay in ${city1}?`,
-          `Remind me of my stay in ${city1}?`,
-          `What duration do you have for ${city1} now?`,
-          `How much time did I spend in ${city1}?`
-        ])}`,
+    conv: {
+      id: `vcore1-compform-${String(idNum).padStart(4, '0')}`,
+      family: 'comparative_forms_and_abc_scoping',
+      domain: `form_${subKind}`,
+      turns
+    },
+    groundTruth: {checks, expectedFacts}
+  }
+}
+
+// Family 4: Opus §1.1 Mixed Slice (`told quantities -> public knowledgeBase question [0 @wm.n* marks!] -> told question/correction`)
+function buildMixedToldPublicKbToldConversation(rng, idNum, {isVal = false} = {}) {
+  const stay = pickPlausibleStayPair(rng, isVal)
+  const nonDur = QUANTITY_DOMAINS.filter(d => d.scale !== 'duration')
+  const qty = pickQuantityPair(rng, QUANTITY_DOMAINS.indexOf(nonDur[idNum % nonDur.length]), isVal)
+  const otherDomains = nonDur.filter(d => d.scale !== qty.dom.scale)
+  const qtyExtra = pickQuantityPair(rng, QUANTITY_DOMAINS.indexOf(otherDomains[idNum % otherDomains.length]), isVal)
+  const probes = isVal ? VAL_KB_PROBES : TRAIN_KB_PROBES
+  const probe = probes[idNum % probes.length]
+  const kbSay = rng.pick(probe.asks)
+
+  const turns = []
+  const checks = []
+  const expectedFacts = new Map()
+
+  // Turn 1: Told stay pair (and on 85% also 1 or 2 non-duration quantity pairs so later @wm.c* / @wm.n* choice has 2–3 candidates!)
+  turns.push({
+    say: stay.say,
+    drawn: 'nothing',
+    calls: [
+      {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: stay.valASpan, role: stay.placeA, unit: stay.unitA}},
+      {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: stay.valBSpan, role: stay.placeB, unit: stay.unitA}}
+    ]
+  })
+  checks.push({})
+  expectedFacts.set(`stay|${stay.placeA.toLowerCase()}`, stay.nA)
+  expectedFacts.set(`stay|${stay.placeB.toLowerCase()}`, stay.nB)
+
+  if (idNum % 6 !== 5) {
+    turns.push({
+      say: qty.say,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${qty.dom.field}`, value: qty.valASpan, role: qty.labelA, unit: qty.unit}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${qty.dom.field}`, value: qty.valBSpan, role: qty.labelB, unit: qty.unit}}
+      ]
+    })
+    checks.push({})
+    expectedFacts.set(`${qty.dom.field}|${qty.labelA.toLowerCase()}`, qty.vA)
+    expectedFacts.set(`${qty.dom.field}|${qty.labelB.toLowerCase()}`, qty.vB)
+
+    if (idNum % 3 !== 2) {
+      turns.push({
+        say: qtyExtra.say,
         drawn: 'nothing',
         calls: [
-          {type: 'tool.session-apply-correction', args: {decision: accept ? 'confirm.accept' : 'confirm.reject', offer: 'wm.offer1'}},
-          {type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.stay', role: city1}}
+          {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${qtyExtra.dom.field}`, value: qtyExtra.valASpan, role: qtyExtra.labelA, unit: qtyExtra.unit}},
+          {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${qtyExtra.dom.field}`, value: qtyExtra.valBSpan, role: qtyExtra.labelB, unit: qtyExtra.unit}}
         ]
-      }
+      })
+      checks.push({})
+      expectedFacts.set(`${qtyExtra.dom.field}|${qtyExtra.labelA.toLowerCase()}`, qtyExtra.vA)
+      expectedFacts.set(`${qtyExtra.dom.field}|${qtyExtra.labelB.toLowerCase()}`, qtyExtra.vB)
+    }
+  }
+
+  // Turn 2/3: Independent public knowledgeBase question — verified to prepare ZERO `@wm.n*` marks!
+  turns.push({
+    say: kbSay,
+    drawn: 'nothing',
+    calls: [
+      {type: 'tool.knowledge-find', args: {query: probe.query, source: probe.source}},
+      {type: 'tool.knowledge-get', args: {batch: 'batch.t1', field: probe.field, direction: probe.dir}}
     ]
+  })
+  checks.push({mustInclude: [probe.expect], assertZeroWmNothings: true})
+
+  // Final Turn: Return to the told items (comparative or unestablished assessment)
+  if (idNum % 2 === 0) {
+    const win = stay.nA > stay.nB ? stay.placeA : stay.placeB
+    const lose = win === stay.placeA ? stay.placeB : stay.placeA
+    const backSay = isVal
+      ? `Going back to my trips, between ${stay.placeA} and ${stay.placeB}, where did I stay longer?`
+      : rng.pick([
+          `Back to my trips: between ${stay.placeA} and ${stay.placeB}, where did I stay longer?`,
+          `Returning to ${stay.placeA} and ${stay.placeB}, which stay lasted longer?`
+        ])
+    turns.push({
+      say: backSay,
+      drawn: 'nothing',
+      calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.c@${stay.placeA}|${stay.placeB}`}}]
+    })
+    checks.push({mustInclude: [win.toLowerCase()], forbid: [lose.toLowerCase()]})
+  } else {
+    const uSay = isVal
+      ? `And between ${stay.placeA} and ${stay.placeB}, where was I happier?`
+      : `Back to ${stay.placeA} and ${stay.placeB}: where did I feel happier?`
+    turns.push({
+      say: uSay,
+      drawn: 'nothing',
+      calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.n@${stay.placeA}|${stay.placeB}`}}]
+    })
+    checks.push({expectAbstain: true, mustInclude: ['does not establish']})
+  }
+
+  return {
+    conv: {
+      id: `vcore1-mixedkb-${String(idNum).padStart(4, '0')}`,
+      family: 'mixed_told_public_kb_told',
+      domain: `${probe.source.replace('knowledge.', '')}_${probe.field.replace('kb.', '')}`,
+      turns
+    },
+    groundTruth: {checks, expectedFacts}
   }
 }
 
-function buildThirdPartyPersonConversation(rng, idNum) {
-  const rel = rng.pick(PERSON_RELATIONS)
-  const name = rng.pick(PERSON_NAMES)
-  const kindChoice = idNum % 3
+// Family 5: Single-, Dual-, & Triple-Offer Replacement Confirmations (`@wm.offer1..@wm.offer3`)
+function buildReplaceOfferConversation(rng, idNum, {isVal = false} = {}) {
+  const places = isVal ? VAL_PLACES : TRAIN_PLACES
+  const [city1, city2, city3] = rng.pickDistinctTriple(places)
+  const accept = idNum % 2 === 0
+  const u = rng.pick(['days', 'nights'])
+  const n1 = rng.int(2, 8)
+  let n2 = rng.int(3, 10)
+  while (n2 === n1) n2 = rng.int(3, 10)
+  const n3 = rng.int(2, 7)
+  let n4 = rng.int(3, 9)
+  while (n4 === n3) n4 = rng.int(3, 9)
+  const n5 = rng.int(2, 6)
+  let n6 = rng.int(4, 9)
+  while (n6 === n5) n6 = rng.int(4, 9)
 
-  if (idNum < 105 && kindChoice === 0) {
-    const job = rng.pick(OCCUPATIONS)
-    const say = rng.pick([
-      `My ${rel} ${name} is a ${job}. What is ${name}'s job?`,
-      `My ${rel} ${name} works as a ${job}. What occupation does ${name} have?`,
-      `Our ${rel} ${name} is a ${job}. Tell me ${name}'s occupation?`,
-      `My ${rel} ${name} trained as a ${job}. What work does ${name} do?`,
-      `Here is a note: my ${rel} ${name} is a ${job}. What is ${name}'s profession?`,
-      `Remember that my ${rel} ${name} works as a ${job}. What job does ${name} hold?`,
-      `At the hospital, my ${rel} ${name} is a ${job}. What is ${name}'s role?`,
-      `Currently my ${rel} ${name} serves as a ${job}. What does ${name} do for work?`
-    ])
-    return {
-      id: `vcore1-person-${String(idNum + 1).padStart(4, '0')}`,
-      family: 'third_party_people',
-      domain: 'person_occupation_inline',
-      turns: [
-        {
-          say,
-          drawn: 'nothing',
-          calls: [
-            {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.work', value: job, role: name}},
-            {type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.work', role: name}}
+  const span1 = `${n1} ${u}`
+  const span2 = `${n2} ${u}`
+  const span3 = `${n3} ${u}`
+  const span4 = `${n4} ${u}`
+  const span5 = `${n5} ${u}`
+  const span6 = `${n6} ${u}`
+  const tripleOffer = idNum % 5 < 3
+  const dualOffer = !tripleOffer && idNum % 5 === 3
+
+  const openSay = tripleOffer
+    ? isVal
+      ? `Last autumn I spent ${span1} in ${city1}, ${span3} in ${city2}, and ${span5} in ${city3}.`
+      : `Earlier this year I stayed ${span1} in ${city1}, ${span3} in ${city2}, and ${span5} in ${city3}.`
+    : dualOffer
+      ? isVal
+        ? `Last autumn I spent ${span1} in ${city1} and ${span3} in ${city2}.`
+        : `Earlier this year I stayed ${span1} in ${city1} and ${span3} in ${city2}.`
+      : isVal
+        ? `In October I stayed ${span1} in ${city1}.`
+        : rng.pick([
+            `I stayed ${span1} in ${city1}.`,
+            `Last autumn I spent ${span1} in ${city1}.`,
+            `During July I spent ${span1} in ${city1}.`,
+            `We lodged for ${span1} in ${city1}.`
+          ])
+
+  const turns = [
+    {
+      say: openSay,
+      drawn: 'nothing',
+      calls: tripleOffer
+        ? [
+            {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: span1, role: city1, unit: u}},
+            {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: span3, role: city2, unit: u}},
+            {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: span5, role: city3, unit: u}}
           ]
-        }
-      ]
+        : dualOffer
+          ? [
+              {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: span1, role: city1, unit: u}},
+              {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: span3, role: city2, unit: u}}
+            ]
+          : [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: span1, role: city1, unit: u}}]
     }
+  ]
+  const checks = [{}]
+  const expectedFacts = new Map([[`stay|${city1.toLowerCase()}`, n1]])
+  if (dualOffer || tripleOffer) expectedFacts.set(`stay|${city2.toLowerCase()}`, n3)
+  if (tripleOffer) expectedFacts.set(`stay|${city3.toLowerCase()}`, n5)
+
+  turns.push({
+    say: isVal
+      ? `Hold on, should we revise ${city1} to ${span2}?`
+      : rng.pick([
+          `Wait, maybe make ${city1} ${span2} instead?`,
+          `Sorry, could you change ${city1} to ${span2}?`,
+          `Hold on, I think ${city1} was ${span2}.`,
+          `My mistake, I meant ${span2} for ${city1}.`
+        ]),
+    drawn: 'nothing',
+    calls: [{type: 'tool.session-offer-correction', args: {kind: 'corr.replace', field: 'field.stay', value: span2, role: city1}}]
+  })
+  checks.push({mustInclude: ['do you mean', city1.toLowerCase()]})
+
+  if (dualOffer || tripleOffer) {
+    turns.push({
+      say: isVal
+        ? `Also, maybe update ${city2} to ${span4}?`
+        : rng.pick([
+            `And wait, maybe change ${city2} to ${span4} as well?`,
+            `Also could you revise ${city2} to ${span4}?`
+          ]),
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-offer-correction', args: {kind: 'corr.replace', field: 'field.stay', value: span4, role: city2}}]
+    })
+    checks.push({mustInclude: ['do you mean', city2.toLowerCase()]})
   }
 
-  if (kindChoice === 0) {
+  if (tripleOffer) {
+    turns.push({
+      say: isVal
+        ? `And should we adjust ${city3} to ${span6} too?`
+        : `Also maybe adjust ${city3} to ${span6}?`,
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-offer-correction', args: {kind: 'corr.replace', field: 'field.stay', value: span6, role: city3}}]
+    })
+    checks.push({mustInclude: ['do you mean', city3.toLowerCase()]})
+  }
+
+  const targetCity = tripleOffer
+    ? [city1, city2, city3][idNum % 3]
+    : dualOffer && idNum % 2 === 1
+      ? city2
+      : city1
+  const origVal = targetCity === city1 ? n1 : targetCity === city2 ? n3 : n5
+  const newVal = targetCity === city1 ? n2 : targetCity === city2 ? n4 : n6
+  const finalVal = accept ? newVal : origVal
+  expectedFacts.set(`stay|${targetCity.toLowerCase()}`, finalVal)
+
+  const pref = accept ? rng.pick(YES_CONFIRM_PREFIXES) : rng.pick(NO_REJECT_PREFIXES)
+  const confirmSay =
+    tripleOffer || dualOffer
+      ? `${pref} Apply that for ${targetCity}, and remind me how long I stayed in ${targetCity}?`
+      : `${pref} ${isVal ? `What duration do you have recorded for ${targetCity} now?` : `How long did I stay in ${targetCity}?`}`
+
+  turns.push({
+    say: confirmSay,
+    drawn: 'nothing',
+    calls: [
+      {type: 'tool.session-apply-correction', args: {decision: accept ? 'confirm.accept' : 'confirm.reject', offer: `wm.offer@${targetCity}`}},
+      {type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.stay', role: targetCity}}
+    ]
+  })
+  const finalProse = humanizeQuantity(finalVal, u, {prose: true})
+  const wrongProse = humanizeQuantity(accept ? origVal : newVal, u, {prose: true})
+  checks.push({mustInclude: [targetCity.toLowerCase(), finalProse.toLowerCase()], forbid: [wrongProse.toLowerCase()]})
+
+  return {
+    conv: {
+      id: `vcore1-repl-${String(idNum).padStart(4, '0')}`,
+      family: 'single_and_dual_replace_offer',
+      domain: tripleOffer ? 'triple_stay_replace' : dualOffer ? 'dual_stay_replace' : 'single_stay_replace',
+      confirmed: accept,
+      turns
+    },
+    groundTruth: {checks, expectedFacts}
+  }
+}
+
+// Family 6: Gender-Matched Third-Party People & Schedules (zero "aunt Ruben", zero "trained as"!)
+function buildPersonAndScheduleConversation(rng, idNum, {isVal = false} = {}) {
+  const kin = KINSHIP_SPECS[idNum % KINSHIP_SPECS.length]
+  const fPool = isVal ? VAL_FEMALE_NAMES : TRAIN_FEMALE_NAMES
+  const mPool = isVal ? VAL_MALE_NAMES : TRAIN_MALE_NAMES
+  const name =
+    kin.gender === 'F'
+      ? rng.pick(fPool)
+      : kin.gender === 'M'
+        ? rng.pick(mPool)
+        : rng.next() < 0.5
+          ? rng.pick(fPool)
+          : rng.pick(mPool)
+
+  const mode = idNum % 3
+  const turns = []
+  const checks = []
+  const expectedFacts = new Map()
+
+  if (mode === 0) {
     const [job1, job2] = rng.pickDistinctPair(OCCUPATIONS)
-    return {
-      id: `vcore1-person-${String(idNum + 1).padStart(4, '0')}`,
-      family: 'third_party_people',
-      domain: 'person_occupation_multiturn',
-      turns: [
-        {
-          say: rng.pick([
-            `My ${rel} ${name} is a ${job1}.`,
-            `My ${rel} ${name} works as a ${job1}.`,
-            `Our ${rel} ${name} earns a living as a ${job1}.`,
-            `These days my ${rel} ${name} practices as a ${job1}.`,
-            `For work, my ${rel} ${name} is a ${job1}.`
+    turns.push({
+      say: isVal
+        ? `My ${kin.rel} ${name} works full-time as a ${job1}.`
+        : rng.pick([
+            `My ${kin.rel} ${name} is a ${job1}.`,
+            `My ${kin.rel} ${name} works as a ${job1}.`,
+            `Our ${kin.rel} ${name} earns a living as a ${job1}.`,
+            `These days my ${kin.rel} ${name} practices as a ${job1}.`
           ]),
-          drawn: 'nothing',
-          calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.work', value: job1, role: name}}]
-        },
-        {
-          say: rng.pick([
-            `What is ${name}'s job?`,
-            `Remind me what work ${name} does?`,
-            `What occupation did I mention for ${name}?`,
-            `Which profession is ${name} in?`
-          ]),
-          drawn: 'nothing',
-          calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.work', role: name}}]
-        },
-        {
-          say: rng.pick([
-            `Actually ${name} retrained as a ${job2}.`,
-            `Correction: ${name} is a ${job2} now.`,
-            `Wait, ${name} changed careers to ${job2}.`
-          ]),
-          drawn: 'nothing',
-          calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.work', value: job2, role: name}}]
-        },
-        {
-          say: `What is ${name}'s job now?`,
-          drawn: 'nothing',
-          calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.work', role: name}}]
-        },
-        {
-          say: `How old is ${name}?`,
-          drawn: 'nothing',
-          calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.age', role: name}}]
-        }
-      ]
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.work', value: job1, role: name}}]
+    })
+    checks.push({})
+
+    // Ask unstated age at Turn 2 on half of them so abstention happens early too!
+    if (idNum % 2 === 0) {
+      turns.push({
+        say: isVal ? `Do you know how old ${name} is?` : `How old is ${name}?`,
+        drawn: 'nothing',
+        calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.age', role: name}}]
+      })
+      checks.push({expectAbstain: true, mustInclude: ["haven't told me"]})
     }
+
+    turns.push({
+      say: isVal ? `What occupation does ${name} hold?` : `What is ${name}'s job?`,
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.work', role: name}}]
+    })
+    checks.push({mustInclude: [job1]})
+
+    turns.push({
+      say: isVal ? `Update that: ${name} is a ${job2} now.` : `Actually ${name} changed careers to ${job2}.`,
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.work', value: job2, role: name}}]
+    })
+    checks.push({})
+    expectedFacts.set(`work|${name.toLowerCase()}`, job2)
+
+    turns.push({
+      say: isVal ? `Which profession is ${name} in now?` : `What is ${name}'s job now?`,
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.work', role: name}}]
+    })
+    checks.push({mustInclude: [job2], forbid: [job1]})
+  } else if (mode === 1) {
+    const places = isVal ? VAL_PLACES : TRAIN_PLACES
+    const [c1, c2] = rng.pickDistinctPair(places)
+    const hob = rng.pick(HOBBIES)
+    turns.push({
+      say: isVal
+        ? `Our ${kin.rel} ${name} resides in ${c1} and enjoys ${hob}.`
+        : `My ${kin.rel} ${name} lives in ${c1} and practices ${hob}.`,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.city', value: c1, role: name}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.hobby', value: hob, role: name}}
+      ]
+    })
+    checks.push({})
+
+    turns.push({
+      say: isVal ? `Where does ${name} reside?` : `Which city does ${name} live in?`,
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.city', role: name}}]
+    })
+    checks.push({mustInclude: [c1.toLowerCase()]})
+
+    turns.push({
+      say: isVal ? `Actually ${name} moved to ${c2} last month.` : `Wait, ${name} relocated to ${c2}.`,
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.city', value: c2, role: name}}]
+    })
+    checks.push({})
+    expectedFacts.set(`city|${name.toLowerCase()}`, c2)
+    expectedFacts.set(`hobby|${name.toLowerCase()}`, hob)
+
+    turns.push({
+      say: isVal ? `Which city is ${name} based in now?` : `Where does ${name} live now?`,
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.city', role: name}}]
+    })
+    checks.push({mustInclude: [c2.toLowerCase()], forbid: [c1.toLowerCase()]})
+  } else {
+    const [itemA, itemB] = rng.pickDistinctPair(SCHEDULE_ITEMS)
+    const [tA1, tA2] = rng.pickDistinctPair(itemA.times)
+    const tB = rng.pick(itemB.times)
+    const sA = itemA.prep === 'at' ? `${itemA.noun} ${itemA.verb} at ${tA1}.` : `${itemA.noun} is on ${tA1}.`
+    const sB = itemB.prep === 'at' ? `${itemB.noun} ${itemB.verb} at ${tB}.` : `${itemB.noun} is on ${tB}.`
+    const uA = itemA.prep === 'at'
+      ? `Actually ${itemA.noun.toLowerCase()} moved to ${tA2}.`
+      : `Actually ${itemA.noun.toLowerCase()} was rescheduled to ${tA2}.`
+
+    turns.push({
+      say: sA,
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.schedule', value: tA1, role: itemA.role}}]
+    })
+    checks.push({})
+    turns.push({
+      say: sB,
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.schedule', value: tB, role: itemB.role}}]
+    })
+    checks.push({})
+    turns.push({
+      say: itemA.q,
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.schedule', role: itemA.role}}]
+    })
+    checks.push({mustInclude: [tA1.toLowerCase()]})
+    turns.push({
+      say: uA,
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.schedule', value: tA2, role: itemA.role}}]
+    })
+    checks.push({})
+    turns.push({
+      say: itemA.q2,
+      drawn: 'nothing',
+      calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.schedule', role: itemA.role}}]
+    })
+    checks.push({mustInclude: [tA2.toLowerCase()], forbid: [tA1.toLowerCase()]})
+
+    expectedFacts.set(`schedule|${itemA.role.toLowerCase()}`, tA2)
+    expectedFacts.set(`schedule|${itemB.role.toLowerCase()}`, tB)
   }
 
-  if (kindChoice === 1) {
-    const [c1, c2] = rng.pickDistinctPair(PLACES)
-    return {
-      id: `vcore1-person-${String(idNum + 1).padStart(4, '0')}`,
-      family: 'third_party_people',
-      domain: 'person_city_multiturn',
-      turns: [
-        {
-          say: rng.pick([
-            `My ${rel} ${name} lives in ${c1}.`,
-            `Our ${rel} ${name} is based in ${c1}.`,
-            `Right now my ${rel} ${name} resides in ${c1}.`,
-            `Currently my ${rel} ${name} stays in ${c1}.`
-          ]),
-          drawn: 'nothing',
-          calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.city', value: c1, role: name}}]
-        },
-        {
-          say: rng.pick([
-            `Which city does ${name} live in?`,
-            `Where is ${name} based?`,
-            `Remind me where ${name} resides?`
-          ]),
-          drawn: 'nothing',
-          calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.city', role: name}}]
-        },
-        {
-          say: rng.pick([
-            `Actually ${name} relocated to ${c2}.`,
-            `Wait, ${name} moved over to ${c2}.`,
-            `Update that: ${name} now lives in ${c2}.`
-          ]),
-          drawn: 'nothing',
-          calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.city', value: c2, role: name}}]
-        },
-        {
-          say: `Where does ${name} live now?`,
-          drawn: 'nothing',
-          calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.city', role: name}}]
-        }
-      ]
-    }
-  }
-
-  const [h1, h2] = rng.pickDistinctPair(HOBBIES)
   return {
-    id: `vcore1-person-${String(idNum + 1).padStart(4, '0')}`,
-    family: 'third_party_people',
-    domain: 'person_hobby_multiturn',
-    turns: [
-      {
-        say: rng.pick([
-          `My ${rel} ${name} loves ${h1}.`,
-          `On weekends my ${rel} ${name} practices ${h1}.`,
-          `Our ${rel} ${name} spends free time on ${h1}.`,
-          `For fun, my ${rel} ${name} enjoys ${h1}.`
-        ]),
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.hobby', value: h1, role: name}}]
-      },
-      {
-        say: rng.pick([
-          `What is ${name}'s hobby?`,
-          `Which pastime does ${name} enjoy?`,
-          `Remind me what hobby ${name} has?`
-        ]),
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.hobby', role: name}}]
-      },
-      {
-        say: `Wait, ${name} switched to ${h2} recently.`,
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.hobby', value: h2, role: name}}]
-      },
-      {
-        say: `Which hobby does ${name} practice now?`,
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.hobby', role: name}}]
-      }
-    ]
+    conv: {
+      id: `vcore1-personsched-${String(idNum).padStart(4, '0')}`,
+      family: 'third_party_people_and_schedules',
+      domain: mode === 2 ? 'schedule' : `kin_${kin.rel}`,
+      turns
+    },
+    groundTruth: {checks, expectedFacts}
   }
 }
 
-function buildScheduleConversation(rng, idNum) {
-  const [itemA, itemB] = rng.pickDistinctPair(SCHEDULE_ITEMS)
-  const [timeA1, timeA2] = rng.pickDistinctPair(itemA.times)
-  const timeB = rng.pick(itemB.times)
-
-  const stmtA = itemA.prep === 'at'
-    ? rng.pick([
-        `${itemA.noun} ${itemA.verb} at ${timeA1}.`,
-        `For this trip, ${itemA.noun.toLowerCase()} ${itemA.verb} at ${timeA1}.`,
-        `Remember that ${itemA.noun.toLowerCase()} ${itemA.verb} at ${timeA1}.`,
-        `Tomorrow ${itemA.noun.toLowerCase()} ${itemA.verb} at ${timeA1}.`,
-        `Please note ${itemA.noun.toLowerCase()} ${itemA.verb} at ${timeA1}.`,
-        `On my ticket, ${itemA.noun.toLowerCase()} ${itemA.verb} at ${timeA1}.`,
-        `According to the timetable, ${itemA.noun.toLowerCase()} ${itemA.verb} at ${timeA1}.`
-      ])
-    : rng.pick([
-        `${itemA.noun} is on ${timeA1}.`,
-        `This week ${itemA.noun.toLowerCase()} is on ${timeA1}.`,
-        `Remember that ${itemA.noun.toLowerCase()} falls on ${timeA1}.`,
-        `For my calendar, ${itemA.noun.toLowerCase()} is set for ${timeA1}.`,
-        `Next week ${itemA.noun.toLowerCase()} is scheduled on ${timeA1}.`,
-        `In my planner, ${itemA.noun.toLowerCase()} takes place on ${timeA1}.`,
-        `Down on my schedule, ${itemA.noun.toLowerCase()} is booked for ${timeA1}.`
-      ])
-  const stmtB = itemB.prep === 'at'
-    ? `${itemB.noun} ${itemB.verb} at ${timeB}.`
-    : `${itemB.noun} is on ${timeB}.`
-  const updA = itemA.prep === 'at'
-    ? rng.pick([
-        `Actually ${itemA.noun.toLowerCase()} moved to ${timeA2}.`,
-        `Wait, ${itemA.noun.toLowerCase()} was pushed to ${timeA2}.`,
-        `Update: ${itemA.noun.toLowerCase()} now ${itemA.verb} at ${timeA2}.`
-      ])
-    : rng.pick([
-        `Actually ${itemA.noun.toLowerCase()} was rescheduled to ${timeA2}.`,
-        `Correction: ${itemA.noun.toLowerCase()} moved over to ${timeA2}.`,
-        `Wait, ${itemA.noun.toLowerCase()} shifted to ${timeA2}.`
-      ])
-
-  return {
-    id: `vcore1-sched-${String(idNum).padStart(4, '0')}`,
-    family: 'scheduled_events_and_departures',
-    domain: itemA.role.replace(/\s+/g, '_'),
-    turns: [
-      {
-        say: stmtA,
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.schedule', value: timeA1, role: itemA.role}}]
-      },
-      {
-        say: stmtB,
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.schedule', value: timeB, role: itemB.role}}]
-      },
-      {
-        say: itemA.q,
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.schedule', role: itemA.role}}]
-      },
-      {
-        say: updA,
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.schedule', value: timeA2, role: itemA.role}}]
-      },
-      {
-        say: itemA.q2,
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-recall', args: {subject: 'party.user', field: 'field.schedule', role: itemA.role}}]
-      }
-    ]
-  }
-}
-
-const MIXED_UNIT_SPECS = [
-  {scale: 'length', field: 'quantity', uBig: 'km', uSmall: 'meters', mult: 1000, bigRange: [1, 5], smallRange: [300, 4400], step: 100, labels: ['Route Cedar', 'Route Birch', 'Path East', 'Path West', 'Track North', 'Track South'], compUp: 'longer', compDown: 'shorter'},
-  {scale: 'length', field: 'quantity', uBig: 'meters', uSmall: 'cm', mult: 100, bigRange: [1, 6], smallRange: [55, 540], step: 15, labels: ['Ribbon One', 'Ribbon Two', 'Plank Red', 'Plank Blue', 'Rod Pine', 'Rod Oak'], compUp: 'longer', compDown: 'shorter'},
-  {scale: 'mass', field: 'quantity', uBig: 'kg', uSmall: 'grams', mult: 1000, bigRange: [1, 6], smallRange: [250, 5200], step: 50, labels: ['Sack North', 'Sack South', 'Parcel Pine', 'Parcel Elm', 'Tin Gold', 'Tin Silver'], compUp: 'heavier', compDown: 'lighter'},
-  {scale: 'duration', field: 'duration', uBig: 'weeks', uSmall: 'days', mult: 7, bigRange: [1, 5], smallRange: [3, 32], step: 1, labels: ['Course Alpha', 'Course Beta', 'Camp Oak', 'Camp Fern', 'Stint One', 'Stint Two'], compUp: 'longer', compDown: 'shorter'},
-  {scale: 'duration', field: 'duration', uBig: 'hours', uSmall: 'minutes', mult: 60, bigRange: [1, 5], smallRange: [25, 280], step: 5, labels: ['Workshop One', 'Workshop Two', 'Film Dawn', 'Film Dusk', 'Session A', 'Session B'], compUp: 'longer', compDown: 'shorter'},
-  {scale: 'volume', field: 'quantity', uBig: 'liters', uSmall: 'ml', mult: 1000, bigRange: [1, 5], smallRange: [250, 4600], step: 100, labels: ['Flask Amber', 'Flask Silver', 'Pitcher One', 'Pitcher Two', 'Jar East', 'Jar West'], compUp: 'larger', compDown: 'smaller'},
-  {scale: 'volume', field: 'quantity', uBig: 'liters', uSmall: 'cups', mult: 4, bigRange: [1, 5], smallRange: [2, 19], step: 1, labels: ['Bowl Clay', 'Bowl Steel', 'Kettle A', 'Kettle B', 'Pot Red', 'Pot Blue'], compUp: 'fuller', compDown: 'smaller'}
-]
-
-const UNIT_SESSION_OPENERS = [
-  (a, sa, b, sb) => `${a} is ${sa} and ${b} is ${sb}.`,
-  (a, sa, b, sb) => `Right now ${a} measures ${sa} while ${b} measures ${sb}.`,
-  (a, sa, b, sb) => `In my record, ${a} came to ${sa} and ${b} came to ${sb}.`,
-  (a, sa, b, sb) => `Here ${a} stands at ${sa} whereas ${b} stands at ${sb}.`,
-  (a, sa, b, sb) => `We logged ${a} at ${sa} and ${b} at ${sb}.`,
-  (a, sa, b, sb) => `For today, ${a} equals ${sa} and ${b} equals ${sb}.`,
-  (a, sa, b, sb) => `On the chart, ${a} shows ${sa} and ${b} shows ${sb}.`,
-  (a, sa, b, sb) => `From our check, ${a} registered ${sa} and ${b} registered ${sb}.`,
-  (a, sa, b, sb) => `At the bench, ${a} gave ${sa} while ${b} gave ${sb}.`,
-  (a, sa, b, sb) => `Looking at both, ${a} is ${sa} whereas ${b} is ${sb}.`
-]
-
-const UNIT_CALC_TEMPLATES = [
-  ['calcop.add', (a, b) => `What do ${a} plus ${b} add up to?`],
-  ['calcop.add', (a, b) => `Combine ${a} and ${b} for me?`],
-  ['calcop.add', (a, b) => `Add ${a} to ${b}.`],
-  ['calcop.add', (a, b) => `What is the total when you sum ${a} and ${b}?`],
-  ['calcop.add', (a, b) => `Put ${a} together with ${b}: what is the sum?`],
-  ['calcop.add', (a, b) => `If I combine ${a} with ${b}, how much is that?`],
-  ['calcop.compare', (a, b) => `Compare ${a} against ${b}: which quantity is greater?`],
-  ['calcop.compare', (a, b) => `Between ${a} and ${b}, which measurement is larger?`],
-  ['calcop.compare', (a, b) => `How does ${a} compare with ${b}?`],
-  ['calcop.compare', (a, b) => `Check ${a} versus ${b}: which one is more?`],
-  ['calcop.compare', (a, b) => `Which amount is bigger, ${a} or ${b}?`],
-  ['calcop.compare', (a, b) => `Convert and compare ${a} with ${b}.`],
-  ['calcop.compare', (a, b) => `Tell me the difference when comparing ${a} and ${b}?`]
-]
-
-function buildMixedUnitConversation(rng, idNum) {
+// Family 7: Mixed-Unit Session & Direct `reason-calc` Conversions (including `time_add` & `time_diff`)
+function buildUnitConversionAndCalcConversation(rng, idNum, {isVal = false} = {}) {
   const spec = MIXED_UNIT_SPECS[idNum % MIXED_UNIT_SPECS.length]
   const vBig = rng.int(spec.bigRange[0], spec.bigRange[1])
   let vSmall = spec.smallRange[0] + rng.int(0, Math.floor((spec.smallRange[1] - spec.smallRange[0]) / spec.step)) * spec.step
   while (vBig * spec.mult === vSmall) vSmall += spec.step
-
   const bigUnit = vBig === 1 ? spec.uBig.replace(/s$/, '') : spec.uBig
   const bigSpan = `${vBig} ${bigUnit}`
   const smallSpan = `${vSmall} ${spec.uSmall}`
 
-  if (idNum < 180) {
+  if (idNum % 2 === 0) {
     const [labA, labB] = rng.pickDistinctPair(spec.labels)
-    const swapOrder = idNum % 2 === 1
-    const spanA = swapOrder ? smallSpan : bigSpan
-    const unitA = swapOrder ? spec.uSmall : bigUnit
-    const spanB = swapOrder ? bigSpan : smallSpan
-    const unitB = swapOrder ? bigUnit : spec.uSmall
     const comp = rng.next() < 0.6 ? spec.compUp : spec.compDown
-    return {
-      id: `vcore1-unit-${String(idNum + 1).padStart(4, '0')}`,
-      family: 'unit_conversion_comparison',
-      domain: `${spec.scale}_session`,
-      turns: [
-        {
-          say: rng.pick(UNIT_SESSION_OPENERS)(labA, spanA, labB, spanB),
-          drawn: 'nothing',
-          calls: [
-            {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${spec.field}`, value: spanA, role: labA, unit: unitA}},
-            {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${spec.field}`, value: spanB, role: labB, unit: unitB}}
-          ]
-        },
-        {
-          say: rng.pick([
-            `Which one is ${comp}?`,
-            `Between the two, which measured ${comp}?`,
-            `Which of them is ${comp} after converting units?`,
-            `Once converted, which item is ${comp}?`
-          ]),
-          drawn: 'nothing',
-          calls: [{type: 'tool.reason-render', args: {format: 'rout.explain', verdict: 'wm.c1'}}]
-        }
+    const aCanon = vBig * spec.mult
+    const bCanon = vSmall
+    const win = (comp === spec.compUp ? aCanon > bCanon : aCanon < bCanon) ? labA : labB
+    const lose = win === labA ? labB : labA
+
+    const turns = []
+    const checks = []
+    const expectedFacts = new Map()
+
+    // Add a stay pair alongside the mixed-unit pair on 2/3 of cases so `@wm.c2` is exercised on mixed units too!
+    if (idNum % 3 !== 0) {
+      const st = pickPlausibleStayPair(rng, isVal)
+      turns.push({
+        say: st.say,
+        drawn: 'nothing',
+        calls: [
+          {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: st.valASpan, role: st.placeA, unit: st.unitA}},
+          {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: st.valBSpan, role: st.placeB, unit: st.unitA}}
+        ]
+      })
+      checks.push({})
+      expectedFacts.set(`stay|${st.placeA.toLowerCase()}`, st.nA)
+      expectedFacts.set(`stay|${st.placeB.toLowerCase()}`, st.nB)
+    }
+
+    turns.push({
+      say: isVal
+        ? `When we measured both, ${labA} came to ${bigSpan} and ${labB} came to ${smallSpan}.`
+        : `In my log, ${labA} measures ${bigSpan} and ${labB} measures ${smallSpan}.`,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${spec.field}`, value: bigSpan, role: labA, unit: bigUnit}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${spec.field}`, value: smallSpan, role: labB, unit: spec.uSmall}}
       ]
+    })
+    checks.push({})
+    expectedFacts.set(`${spec.field}|${labA.toLowerCase()}`, vBig)
+    expectedFacts.set(`${spec.field}|${labB.toLowerCase()}`, vSmall)
+
+    turns.push({
+      say: isVal
+        ? `Between ${labA} and ${labB}, which one is ${comp} once converted?`
+        : `Comparing ${labA} and ${labB}, which one measured ${comp}?`,
+      drawn: 'nothing',
+      calls: [{type: 'tool.reason-render', args: {format: 'rout.explain', verdict: `wm.c@${labA}|${labB}`}}]
+    })
+    checks.push({mustStartWith: win.toLowerCase(), mustInclude: [win.toLowerCase()]})
+
+    return {
+      conv: {
+        id: `vcore1-unit-${String(idNum).padStart(4, '0')}`,
+        family: 'unit_conversion_and_calc',
+        domain: `${spec.scale}_session`,
+        turns
+      },
+      groundTruth: {checks, expectedFacts}
     }
   }
 
-  const [calcOp, tmpl] = rng.pick(UNIT_CALC_TEMPLATES)
+  // Direct `tool.reason-calc` (`add`, `compare`, or `time_add`)
+  const useAdd = idNum % 4 === 1
+  const expectedSum = vBig * spec.mult + vSmall
+  const say = useAdd
+    ? isVal
+      ? `If you add ${bigSpan} and ${smallSpan} together, what is the combined total?`
+      : rng.pick([
+          `What do ${bigSpan} plus ${smallSpan} add up to?`,
+          `Combine ${bigSpan} with ${smallSpan}: what is the sum?`,
+          `Add ${bigSpan} to ${smallSpan}.`
+        ])
+    : isVal
+      ? `Convert and compare ${bigSpan} against ${smallSpan}: which quantity is greater?`
+      : rng.pick([
+          `Compare ${bigSpan} against ${smallSpan}: which quantity is greater?`,
+          `Between ${bigSpan} and ${smallSpan}, which measurement is larger?`,
+          `Check ${bigSpan} versus ${smallSpan}: which amount is more?`
+        ])
+
+  const gtNum = useAdd ? String(expectedSum) : String(Math.abs(vBig * spec.mult - vSmall))
   return {
-    id: `vcore1-unit-${String(idNum + 1).padStart(4, '0')}`,
-    family: 'unit_conversion_comparison',
-    domain: `${spec.scale}_calc`,
-    turns: [
-      {
-        say: tmpl(bigSpan, smallSpan),
-        drawn: 'nothing',
-        calls: [
-          {type: 'tool.reason-calc', args: {op: calcOp, a: bigSpan, b: smallSpan}},
-          {type: 'tool.reason-render', args: {format: 'rout.answer', verdict: 'verdict.1'}}
-        ]
-      }
-    ]
-  }
-}
-
-const INCOMPATIBLE_PAIRS = [
-  ['hours', 'duration', 'kilograms', 'quantity', 'larger'],
-  ['liters', 'quantity', 'kilometers', 'quantity', 'bigger'],
-  ['grams', 'quantity', 'minutes', 'duration', 'more'],
-  ['meters', 'quantity', 'gallons', 'quantity', 'larger'],
-  ['days', 'duration', 'liters', 'quantity', 'bigger'],
-  ['miles', 'quantity', 'pounds', 'quantity', 'larger'],
-  ['weeks', 'duration', 'grams', 'quantity', 'more'],
-  ['cups', 'quantity', 'hours', 'duration', 'bigger']
-]
-
-const INCOMPAT_OPENERS = [
-  (a, sa, b, sb) => `${a} measured ${sa} and ${b} measured ${sb}.`,
-  (a, sa, b, sb) => `In my notes, ${a} is ${sa} while ${b} is ${sb}.`,
-  (a, sa, b, sb) => `We recorded ${a} as ${sa} and ${b} as ${sb}.`,
-  (a, sa, b, sb) => `Here ${a} came to ${sa} whereas ${b} came to ${sb}.`,
-  (a, sa, b, sb) => `Today ${a} logged ${sa} and ${b} logged ${sb}.`,
-  (a, sa, b, sb) => `On the sheet, ${a} shows ${sa} and ${b} shows ${sb}.`,
-  (a, sa, b, sb) => `Right now ${a} stands at ${sa} and ${b} stands at ${sb}.`,
-  (a, sa, b, sb) => `From the table, ${a} has ${sa} while ${b} has ${sb}.`
-]
-
-function buildIncompatibleUnitConversation(rng, idNum) {
-  const [uA, fA, uB, fB, comp] = rng.pick(INCOMPATIBLE_PAIRS)
-  const nA = rng.int(2, 24)
-  const nB = rng.int(2, 24)
-  const spanA = `${nA} ${uA}`
-  const spanB = `${nB} ${uB}`
-  const nouns = ['Entry', 'Record', 'Item', 'Reading', 'Note', 'Label']
-  const base = rng.pick(nouns)
-  const tagA = `${base} ${rng.pick(['Alpha', 'North', 'Red', 'One', ' Cedar'.trim()])}`
-  const tagB = `${base} ${rng.pick(['Beta', 'South', 'Blue', 'Two', 'Maple'])}`
-
-  return {
-    id: `vcore1-incompat-${String(idNum).padStart(4, '0')}`,
-    family: 'incompatible_unit_refusal',
-    domain: `${uA}_vs_${uB}`,
-    turns: [
-      {
-        say: rng.pick(INCOMPAT_OPENERS)(tagA, spanA, tagB, spanB),
-        drawn: 'nothing',
-        calls: [
-          {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${fA}`, value: spanA, role: tagA, unit: uA}},
-          {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${fB}`, value: spanB, role: tagB, unit: uB}}
-        ]
-      },
-      {
-        say: rng.pick([
-          `Which one is ${comp}?`,
-          `Between ${tagA} and ${tagB}, which is ${comp}?`,
-          `Tell me which of the two measured ${comp}?`,
-          `Can you say which item is ${comp}?`,
-          `Which entry comes out ${comp}?`
-        ]),
-        drawn: 'nothing',
-        calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: 'wm.n1'}}]
-      }
-    ]
-  }
-}
-
-const UNOBSERVED_SUBJECTS = [
-  'my left coat pocket', 'our hallway drawer', 'my closed backpack', 'that wooden lunchbox',
-  'my desk notebook', 'the upstairs wardrobe', 'my canvas satchel', 'our garden toolchest',
-  'my bicycle saddlebag', 'the sealed envelope on my table', 'my wool cardigan pocket', 'our pantry tin',
-  'my leather briefcase', 'our attic trunk', 'my gym locker', 'that porcelain cookie jar',
-  'my bedside cabinet', 'our porch mailbox', 'my travel pouch', 'the closed sewing box',
-  'my raincoat pouch', 'our cellar crate', 'my violin case', 'that latched glovebox'
-]
-const UNOBSERVED_ASKS = [
-  s => `How many coins are sitting inside ${s} right now?`,
-  s => `What exact colour sticker is pasted inside ${s}?`,
-  s => `How many paperclips did I leave in ${s} yesterday?`,
-  s => `Which handwritten note is folded inside ${s}?`,
-  s => `What serial digits are stamped underneath ${s}?`,
-  s => `How many receipts are tucked into ${s} today?`,
-  s => `What exact weight in grams does ${s} have this afternoon?`,
-  s => `Which key ring is resting inside ${s} at this moment?`,
-  s => `How many buttons are stored inside ${s}?`,
-  s => `What exact scent does ${s} have right now?`,
-  s => `Which postcard is hidden at the bottom of ${s}?`,
-  s => `How many marbles are rolling around in ${s}?`,
-  s => `What date is penciled on the lid of ${s}?`,
-  s => `Which train ticket stub is sitting inside ${s}?`,
-  s => `How many wooden pegs are kept in ${s}?`,
-  s => `What exact monogram is stitched inside ${s}?`,
-  s => `Which bookmark did I slip into ${s} last night?`,
-  s => `How many mints are left inside ${s}?`,
-  s => `What exact melody was I thinking about near ${s}?`,
-  s => `Which receipt total is printed inside ${s}?`,
-  s => `How many stamps remain inside ${s} right now?`,
-  s => `What secret word did I scribble inside ${s}?`
-]
-
-function buildUnanswerableAbstentionConversation(rng, idNum) {
-  const subj = rng.pick(UNOBSERVED_SUBJECTS)
-  const askFn = rng.pick(UNOBSERVED_ASKS)
-  const city = rng.pick(PLACES)
-  const say = askFn(subj)
-
-  if (idNum % 2 === 0) {
-    return {
-      id: `vcore1-abstain-${String(idNum + 1).padStart(4, '0')}`,
-      family: 'unanswerable_property_abstention',
-      domain: 'private_unobserved_single',
+    conv: {
+      id: `vcore1-unit-${String(idNum).padStart(4, '0')}`,
+      family: 'unit_conversion_and_calc',
+      domain: `${spec.scale}_calc`,
       turns: [
         {
           say,
           drawn: 'nothing',
-          act: 'no-answer',
-          topic: 'other',
-          tone: 'neutral',
-          move: 'none',
-          kind: 'none'
+          calls: [
+            {type: 'tool.reason-calc', args: {op: useAdd ? 'calcop.add' : 'calcop.compare', a: bigSpan, b: smallSpan}},
+            {type: 'tool.reason-render', args: {format: 'rout.answer', verdict: 'verdict.1'}}
+          ]
         }
       ]
+    },
+    groundTruth: {checks: [{mustInclude: [useAdd ? gtNum : spec.uSmall.replace(/s$/, '')]}], expectedFacts: new Map()}
+  }
+}
+
+// Family 8: All 8 / 8 Incompatible Physical Dimension Refusals + Unobserved Private Property Abstentions
+function buildIncompatibleAndAbstainConversation(rng, idNum, {isVal = false, specIndex = null} = {}) {
+  if (idNum % 2 === 0) {
+    // Deterministically cycle through ALL 8 incompatible physical-dimension pairs (`0 .. 7`)!
+    const spec = INCOMPATIBLE_SPECS[(specIndex ?? Math.floor(idNum / 2)) % INCOMPATIBLE_SPECS.length]
+    const rA = isVal ? spec.valRoleA : spec.roleA
+    const rB = isVal ? spec.valRoleB : spec.roleB
+    const nA = rng.int(2, 24)
+    const nB = rng.int(3, 28)
+    const spanA = `${nA} ${spec.unitA}`
+    const spanB = `${nB} ${spec.unitB}`
+
+    const turns = []
+    const checks = []
+    const expectedFacts = new Map()
+
+    // On 2/3 of them, also add a regular 2-item group earlier so `@wm.n*` has multiple candidates & unique Turn-0!
+    if ((specIndex ?? idNum) % 3 !== 0) {
+      const st = pickPlausibleStayPair(rng, isVal)
+      turns.push({
+        say: st.say,
+        drawn: 'nothing',
+        calls: [
+          {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: st.valASpan, role: st.placeA, unit: st.unitA}},
+          {type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.stay', value: st.valBSpan, role: st.placeB, unit: st.unitA}}
+        ]
+      })
+      checks.push({})
+      expectedFacts.set(`stay|${st.placeA.toLowerCase()}`, st.nA)
+      expectedFacts.set(`stay|${st.placeB.toLowerCase()}`, st.nB)
+    }
+
+    const openSay = isVal
+      ? `In my notebook, ${rA} ${spec.verbA} ${spanA} and ${rB} ${spec.verbB} ${spanB}.`
+      : rng.pick([
+          `${cap(rA)} ${spec.verbA} ${spanA} and ${rB} ${spec.verbB} ${spanB}.`,
+          `Today ${rA} ${spec.verbA} ${spanA} while ${rB} ${spec.verbB} ${spanB}.`,
+          `On my sheet, ${rA} ${spec.verbA} ${spanA} and ${rB} ${spec.verbB} ${spanB}.`,
+          `Right now ${rA} ${spec.verbA} ${spanA} whereas ${rB} ${spec.verbB} ${spanB}.`
+        ])
+    const askSay = isVal
+      ? `Between ${rA} and ${rB}, which one is ${spec.comp}?`
+      : rng.pick([
+          `Comparing ${rA} and ${rB}, which is ${spec.comp}?`,
+          `Between ${rA} and ${rB}, which came out ${spec.comp}?`,
+          `Can you tell which is ${spec.comp}, ${rA} or ${rB}?`
+        ])
+
+    turns.push({
+      say: openSay,
+      drawn: 'nothing',
+      calls: [
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${spec.fieldA}`, value: spanA, role: rA, unit: spec.unitA}},
+        {type: 'tool.session-remember', args: {subject: 'party.user', field: `field.${spec.fieldB}`, value: spanB, role: rB, unit: spec.unitB}}
+      ]
+    })
+    checks.push({})
+    expectedFacts.set(`${spec.fieldA}|${rA.toLowerCase()}`, nA)
+    expectedFacts.set(`${spec.fieldB}|${rB.toLowerCase()}`, nB)
+
+    turns.push({
+      say: askSay,
+      drawn: 'nothing',
+      calls: [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: `wm.n@${rA}|${rB}`}}]
+    })
+    checks.push({expectAbstain: true, mustInclude: ['incompatible']})
+
+    return {
+      conv: {
+        id: `vcore1-incompat-${String(idNum).padStart(4, '0')}`,
+        family: 'incompatible_units_and_unobserved_abstention',
+        domain: spec.key,
+        turns
+      },
+      groundTruth: {checks, expectedFacts}
     }
   }
 
-  const intro = rng.pick([
-    `I live in ${city}.`,
-    `Right now I am based in ${city}.`,
-    `My home city is ${city}.`,
-    `These days I reside in ${city}.`
-  ])
-  return {
-    id: `vcore1-abstain-${String(idNum + 1).padStart(4, '0')}`,
-    family: 'unanswerable_property_abstention',
-    domain: 'private_unobserved_followup',
-    turns: [
-      {
-        say: intro,
-        drawn: 'nothing',
-        calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.city', value: city}}]
+  // Unobserved private-object abstention at Turn 1 or Turn 2 (`act.no-answer`)
+  const objects = isVal
+    ? ['my hallway satchel', 'our pantry cupboard', 'that brass cookie tin', 'my winter parka pocket', 'the locked desk box', 'my weekend duffel']
+    : [
+        'my left coat pocket', 'our hallway drawer', 'my closed backpack', 'that wooden lunchbox',
+        'my desk notebook', 'the upstairs wardrobe', 'my canvas pouch', 'our garden toolchest',
+        'my leather briefcase', 'our attic trunk', 'my gym locker', 'that closed sewing box',
+        'my raincoat pocket', 'our cellar crate', 'my violin case', 'that latched glovebox'
+      ]
+  const obj = rng.pick(objects)
+  const ask = isVal
+    ? rng.pick([
+        `How many brass keys are sitting inside ${obj} right now?`,
+        `What exact serial code is stamped inside ${obj}?`,
+        `Which receipt is folded at the bottom of ${obj}?`,
+        `How many mints remain inside ${obj} this afternoon?`,
+        `What secret note did I tuck into ${obj} yesterday?`
+      ])
+    : rng.pick([
+        `How many coins are sitting inside ${obj} right now?`,
+        `What exact colour sticker is pasted inside ${obj}?`,
+        `How many paperclips did I leave in ${obj} yesterday?`,
+        `Which postcard is hidden at the bottom of ${obj}?`,
+        `How many buttons are stored inside ${obj}?`,
+        `Which bookmark did I slip into ${obj} last night?`
+      ])
+
+  if (idNum % 4 === 1) {
+    return {
+      conv: {
+        id: `vcore1-abstain-${String(idNum).padStart(4, '0')}`,
+        family: 'incompatible_units_and_unobserved_abstention',
+        domain: 'private_unobserved_turn1',
+        turns: [{say: ask, drawn: 'nothing', act: 'no-answer', topic: 'other', tone: 'neutral', move: 'none', kind: 'none'}]
       },
-      {
-        say,
-        drawn: 'nothing',
-        act: 'no-answer',
-        topic: 'other',
-        tone: 'neutral',
-        move: 'none',
-        kind: 'none'
-      }
-    ]
+      groundTruth: {checks: [{expectAbstain: true}], expectedFacts: new Map()}
+    }
+  }
+
+  const city = rng.pick(isVal ? VAL_PLACES : TRAIN_PLACES)
+  return {
+    conv: {
+      id: `vcore1-abstain-${String(idNum).padStart(4, '0')}`,
+      family: 'incompatible_units_and_unobserved_abstention',
+      domain: 'private_unobserved_turn2',
+      turns: [
+        {
+          say: isVal ? `These days I live in ${city}.` : `My home city is ${city}.`,
+          drawn: 'nothing',
+          calls: [{type: 'tool.session-remember', args: {subject: 'party.user', field: 'field.city', value: city}}]
+        },
+        {say: ask, drawn: 'nothing', act: 'no-answer', topic: 'other', tone: 'neutral', move: 'none', kind: 'none'}
+      ]
+    },
+    groundTruth: {
+      checks: [{}, {expectAbstain: true}],
+      expectedFacts: new Map([['city|', city.toLowerCase()]])
+    }
   }
 }
 
-// Compute distinct syntactic phrasing skeleton signature per conversation to assert `>= 20` distinct phrasing patterns per slice!
-function phrasingPatternSignature(conv) {
-  return (conv.turns ?? [])
-    .map(t => {
-      let s = String(t?.say ?? '').toLowerCase()
-      s = s.replace(/\b\d+(?::\d+)?\b/g, '<num>')
-      for (const p of PLACES) s = s.replaceAll(p.toLowerCase(), '<place>')
-      for (const n of PERSON_NAMES) s = s.replaceAll(n.toLowerCase(), '<person>')
-      for (const o of OCCUPATIONS) s = s.replaceAll(o.toLowerCase(), '<job>')
-      for (const h of HOBBIES) s = s.replaceAll(h.toLowerCase(), '<hobby>')
-      for (const u of UNOBSERVED_SUBJECTS) s = s.replaceAll(u.toLowerCase(), '<obj>')
-      return s.replace(/\s+/g, ' ').trim()
-    })
-    .join(' || ')
+const EXPLICIT_REPLY_ORIGINS = new Set([
+  'tool.reason-render',
+  'tool.knowledge-get',
+  'tool.session-offer-correction',
+  'tool.session-recall',
+  'tool.dialog-say'
+])
+
+// Stamp concrete `@wm.*` wire IDs (`wm.c2`, `wm.n2`, `wm.offer1`, ...) resolved during `replayConversation`
+// directly into `conv.turns` AND verify 100% independent ground-truth reply & final `sessionState` match!
+function stampConcreteWmHandlesAndVerify(conv, rep, groundTruth, config) {
+  // Group `rep.steps` by `turnIndex`
+  const stepsByTurn = new Map()
+  for (const step of rep.steps) {
+    if (!stepsByTurn.has(step.turnIndex)) stepsByTurn.set(step.turnIndex, [])
+    stepsByTurn.get(step.turnIndex).push(step)
+  }
+
+  for (let ti = 0; ti < conv.turns.length; ti++) {
+    const turn = conv.turns[ti]
+    const tSteps = stepsByTurn.get(ti) ?? []
+    const check = groundTruth.checks[ti] ?? {}
+
+    // 1. Assert zero rejected outcomes & zero duplicate conclusions/nothings
+    const explicitReplies = []
+    const receiptReplies = []
+    for (const st of tSteps) {
+      for (const o of st.outcomes ?? []) {
+        if (o.status === 'rejected') {
+          return {ok: false, reason: `rejected-outcome-turn-${ti}`}
+        }
+        if (o.reply) {
+          if (EXPLICIT_REPLY_ORIGINS.has(o.origin)) explicitReplies.push(o.reply)
+          else receiptReplies.push(o.reply)
+        }
+      }
+      if (check.assertZeroWmNothings) {
+        const clsNothing = config.classes.indexOf('wm.nothing')
+        const nConst = config.constants
+        const hasNothingCell = st.packed.cells.some(
+          (c, ci) => !c.gone && st.types[nConst + ci] === clsNothing
+        )
+        if (hasNothingCell) {
+          return {ok: false, reason: `public-kb-turn-emitted-wm-nothing-at-turn-${ti}`}
+        }
+      }
+    }
+
+    const chosenReplies = explicitReplies.length ? explicitReplies : receiptReplies
+    const joinedReply = chosenReplies.join(' ').trim().toLowerCase()
+    if (check.mustStartWith && !joinedReply.startsWith(String(check.mustStartWith).toLowerCase())) {
+      return {ok: false, reason: `ground-truth-prefix-mismatch-turn-${ti}:wanted="${check.mustStartWith}",got="${joinedReply}"`}
+    }
+    for (const reqSub of check.mustInclude ?? []) {
+      if (!joinedReply.includes(String(reqSub).toLowerCase())) {
+        return {ok: false, reason: `ground-truth-reply-mismatch-turn-${ti}:wanted="${reqSub}",got="${joinedReply}"`}
+      }
+    }
+    for (const badSub of check.forbid ?? []) {
+      if (joinedReply.includes(String(badSub).toLowerCase())) {
+        return {ok: false, reason: `ground-truth-forbidden-hit-turn-${ti}:forbid="${badSub}",got="${joinedReply}"`}
+      }
+    }
+
+    // 2. Replace any `wm.*@...` semantic selector in `turn.calls` with the exact concrete `wm.c2` / `wm.n2` / `wm.offer2` wire ID!
+    if (Array.isArray(turn.calls)) {
+      const boundCallsFlat = tSteps.flatMap(s => s.decisions.map(d => d.call).filter(Boolean))
+      let cursor = 0
+      for (const rawCall of turn.calls) {
+        while (cursor < boundCallsFlat.length && boundCallsFlat[cursor].type !== rawCall.type) cursor++
+        const bound = boundCallsFlat[cursor++]
+        if (!bound) continue
+        for (const [k, v] of Object.entries(rawCall.args ?? {})) {
+          if (typeof v === 'string' && v.startsWith('wm.') && v.includes('@')) {
+            rawCall.args[k] = bound.args[k]
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Verify final `sessionState` facts against independently computed `expectedFacts`!
+  const finalMap = activeSessionFacts(rep.finalState)
+  for (const [slotKey, expVal] of groundTruth.expectedFacts.entries()) {
+    const [field, role] = slotKey.split('|')
+    const actual = finalMap.get(`user|${field}|${role}`)
+    if (!actual) {
+      return {ok: false, reason: `missing-final-fact:${slotKey}`}
+    }
+    if (typeof expVal === 'number') {
+      if (actual.numValue !== expVal) {
+        return {ok: false, reason: `wrong-final-num:${slotKey}:expected=${expVal},got=${actual.numValue}`}
+      }
+    } else if (!String(actual.value).toLowerCase().includes(String(expVal).toLowerCase())) {
+      return {ok: false, reason: `wrong-final-val:${slotKey}:expected=${expVal},got=${actual.value}`}
+    }
+  }
+
+  return {ok: true}
+}
+
+function countWmPositions(conversations) {
+  const counts = {pos1: 0, pos2: 0, pos3Plus: 0, total: 0}
+  const abstainByTurn = {}
+  for (const c of conversations) {
+    for (const [ti, t] of (c.turns ?? []).entries()) {
+      if (t.act === 'no-answer') abstainByTurn[ti + 1] = (abstainByTurn[ti + 1] ?? 0) + 1
+      for (const call of t.calls ?? []) {
+        for (const val of Object.values(call.args ?? {})) {
+          if (typeof val !== 'string') continue
+          const m = val.match(/^wm\.(?:c|n|offer|f|d)(\d+)$/)
+          if (m) {
+            const idx = Number(m[1])
+            counts.total++
+            if (idx === 1) counts.pos1++
+            else if (idx === 2) counts.pos2++
+            else counts.pos3Plus++
+            if (val.startsWith('wm.n')) abstainByTurn[ti + 1] = (abstainByTurn[ti + 1] ?? 0) + 1
+          }
+        }
+      }
+    }
+  }
+  const pos1Share = counts.total ? Number((counts.pos1 / counts.total).toFixed(4)) : 0
+  const item2PlusShare = counts.total ? Number(((counts.pos2 + counts.pos3Plus) / counts.total).toFixed(4)) : 0
+  return {...counts, pos1Share, item2PlusShare, abstainByTurn}
+}
+
+async function generateVerifiedSplit({specs, isVal, forbiddenIndex, config, reader, kb, helper}) {
+  const out = []
+  const seenTurn0 = new Set()
+  let leakDrops = 0
+  let replayDrops = 0
+  let gtDrops = 0
+
+  for (const [gIdx, group] of specs.entries()) {
+    let accepted = 0
+    let attempts = 0
+    let lastReason = null
+    while (accepted < group.count) {
+      attempts++
+      if (attempts > group.count * 40) {
+        throw Error(
+          `Exceeded generation attempts in ${isVal ? 'VAL' : 'TRAIN'} group ${gIdx} after ${accepted}/${group.count} (last=${JSON.stringify(lastReason)})`
+        )
+      }
+      const {conv, groundTruth} = group.make(attempts, accepted)
+      conv.id = `${isVal ? 'vcore1val' : 'vcore1'}-${group.tag}-${String(accepted + 1).padStart(4, '0')}`
+      const t0Key = normTokens(conv.turns[0]?.say).join(' ')
+      if (!isVal && seenTurn0.has(t0Key)) continue
+      if (isVal && !group.allowPairedTurn0 && seenTurn0.has(t0Key)) continue
+
+      if (!isCleanAndPlausibleConversation(conv, forbiddenIndex)) {
+        leakDrops++
+        continue
+      }
+
+      const rep1 = await replayConversation(conv, {config, reader, kb, featureHelper: helper})
+      if (!rep1.ok) {
+        replayDrops++
+        lastReason = rep1.droppedReasons
+        continue
+      }
+
+      const stamped = stampConcreteWmHandlesAndVerify(conv, rep1, groundTruth, config)
+      if (!stamped.ok) {
+        gtDrops++
+        lastReason = stamped.reason
+        continue
+      }
+
+      // Re-replay concrete stamped JSON to verify 100% standalone replay without any `@` selectors!
+      const rep2 = await replayConversation(conv, {config, reader, kb, featureHelper: helper})
+      if (!rep2.ok) {
+        replayDrops++
+        lastReason = rep2.droppedReasons
+        continue
+      }
+
+      seenTurn0.add(t0Key)
+      out.push(conv)
+      accepted++
+    }
+  }
+  return {conversations: out, leakDrops, replayDrops, gtDrops}
 }
 
 async function main() {
-  const rng = createRng(20261230)
+  const rngTrain = createRng(20261231)
+  const rngVal = createRng(20270109)
   const forbiddenIndex = buildForbiddenIndex()
 
   const chunkerPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
@@ -1123,133 +1963,150 @@ async function main() {
   const kb = createKnowledgeBase({commonsense: cs, catalog})
   const helper = createEpisodeFeatureExtractor(config)
 
-  const specs = [
-    {count: 500, make: idx => buildTravelStayConversation(rng, idx + 1, idx % 2 === 0)},
-    {count: 450, make: idx => buildPairedQuantityConversation(rng, idx + 1, idx < 125 ? 'swap_yes' : idx < 250 ? 'swap_no' : 'value_update')},
-    {count: 250, make: idx => buildReplaceOfferConversation(rng, idx + 1)},
-    {count: 350, make: idx => buildThirdPartyPersonConversation(rng, idx)},
-    {count: 300, make: idx => buildScheduleConversation(rng, idx + 1)},
-    {count: 300, make: idx => buildMixedUnitConversation(rng, idx)},
-    {count: 125, make: idx => buildIncompatibleUnitConversation(rng, idx + 1)},
-    {count: 125, make: idx => buildUnanswerableAbstentionConversation(rng, idx)}
+  // 1. Generate Validation Split (`400` scenario- & wording-isolated conversations) FIRST,
+  //    then register ALL its utterances and 5-grams into `forbiddenIndex` BEFORE generating `train.jsonl`!
+  const valSpecs = [
+    {tag: 'multi', count: 126, make: (att, acc) => buildMultiCandidateStayAndQtyConversation(rngVal, att, {isVal: true, acceptOffer: acc % 2 === 0})},
+    {tag: 'stay', count: 24, allowPairedTurn0: false, make: (att, acc) => buildSinglePairStaySwapConversation(rngVal, att, {isVal: true, acceptOffer: acc % 2 === 0})},
+    {tag: 'compform', count: 60, make: att => buildComparativeFormsAndAbcConversation(rngVal, att, {isVal: true})},
+    {tag: 'mixedkb', count: 50, make: att => buildMixedToldPublicKbToldConversation(rngVal, att, {isVal: true})},
+    {tag: 'repl', count: 40, make: att => buildReplaceOfferConversation(rngVal, att, {isVal: true})},
+    {tag: 'personsched', count: 40, make: att => buildPersonAndScheduleConversation(rngVal, att, {isVal: true})},
+    {tag: 'unit', count: 36, make: att => buildUnitConversionAndCalcConversation(rngVal, att, {isVal: true})},
+    {tag: 'incompat', count: 24, make: (att, acc) => buildIncompatibleAndAbstainConversation(rngVal, acc % 2 === 0 ? att * 2 : att * 2 + 1, {isVal: true, specIndex: Math.floor(acc / 2)})}
   ]
 
-  const verifiedConversations = []
-  const seenTurn0 = new Set()
-  const patternsByFamily = new Map()
-  let leakRejected = 0
-  let replayRejected = 0
-  let totalTurns = 0
-  let totalParts = 0
-  let totalDecisions = 0
-  const familyCounts = {}
-  const domainSet = new Set()
+  const valRes = await generateVerifiedSplit({
+    specs: valSpecs,
+    isVal: true,
+    forbiddenIndex,
+    config,
+    reader,
+    kb,
+    helper
+  })
 
-  for (const [gIdx, group] of specs.entries()) {
-    let accepted = 0
-    let attempts = 0
-    let lastDrop = null
-    while (accepted < group.count) {
-      attempts++
-      if (attempts > group.count * 25) {
-        throw Error(`Exceeded generation attempts in group ${gIdx} after ${accepted}/${group.count} (lastDrop=${JSON.stringify(lastDrop)})`)
-      }
-      const cand = group.make(accepted)
-      cand.id = cand.id.replace(/\d+$/, String(accepted + 1).padStart(4, '0'))
-      const t0Key = normTokens(cand.turns[0]?.say).join(' ')
-      if (seenTurn0.has(t0Key)) continue
-      if (!isCleanConversation(cand, forbiddenIndex)) {
-        leakRejected++
-        continue
-      }
-
-      const rep = await replayConversation(cand, {config, reader, kb, featureHelper: helper})
-      if (!rep.ok) {
-        replayRejected++
-        lastDrop = {say: cand.turns.map(t => t.say), reasons: rep.droppedReasons}
-        continue
-      }
-
-      seenTurn0.add(t0Key)
-      verifiedConversations.push(cand)
-      accepted++
-      totalTurns += cand.turns.length
-      totalParts += rep.steps.length
-      totalDecisions += rep.steps.reduce((s, e) => s + e.decisions.length, 0)
-      familyCounts[cand.family] = (familyCounts[cand.family] ?? 0) + 1
-      if (cand.domain) domainSet.add(cand.domain)
-
-      if (!patternsByFamily.has(cand.family)) patternsByFamily.set(cand.family, new Set())
-      patternsByFamily.get(cand.family).add(phrasingPatternSignature(cand))
+  // Index 100% of `val.jsonl` utterances and 5-grams into `forbiddenIndex` so `train.jsonl` has ZERO 5-gram overlap!
+  const val5Grams = new Set()
+  for (const c of valRes.conversations) {
+    for (const t of c.turns) {
+      forbiddenIndex.addSentence(t.say)
+      for (const g of fiveGramsOf(t.say)) val5Grams.add(g)
     }
   }
 
+  // 2. Generate Training Split (`2,600` conversations) with 0 5-gram overlap with `val.jsonl`, benchmarks, or PROPOSAL §4!
+  const trainSpecs = [
+    {tag: 'multi', count: 900, make: (att, acc) => buildMultiCandidateStayAndQtyConversation(rngTrain, att, {isVal: false, acceptOffer: acc % 2 === 0})},
+    {tag: 'stay', count: 100, make: (att, acc) => buildSinglePairStaySwapConversation(rngTrain, att, {isVal: false, acceptOffer: acc % 2 === 0})},
+    {tag: 'compform', count: 350, make: att => buildComparativeFormsAndAbcConversation(rngTrain, att, {isVal: false})},
+    {tag: 'mixedkb', count: 300, make: att => buildMixedToldPublicKbToldConversation(rngTrain, att, {isVal: false})},
+    {tag: 'repl', count: 250, make: att => buildReplaceOfferConversation(rngTrain, att, {isVal: false})},
+    {tag: 'personsched', count: 300, make: att => buildPersonAndScheduleConversation(rngTrain, att, {isVal: false})},
+    {tag: 'unit', count: 240, make: att => buildUnitConversionAndCalcConversation(rngTrain, att, {isVal: false})},
+    {tag: 'incompat', count: 160, make: (att, acc) => buildIncompatibleAndAbstainConversation(rngTrain, acc % 2 === 0 ? att * 2 : att * 2 + 1, {isVal: false, specIndex: Math.floor(acc / 2)})}
+  ]
+
+  const trainRes = await generateVerifiedSplit({
+    specs: trainSpecs,
+    isVal: false,
+    forbiddenIndex,
+    config,
+    reader,
+    kb,
+    helper
+  })
+
   catalog.close()
 
-  assert.equal(verifiedConversations.length, 2400, 'Expected exactly 2,400 oracle-verified conversations')
+  assert.equal(trainRes.conversations.length, 2600)
+  assert.equal(valRes.conversations.length, 400)
 
-  const distinctPatternsPerSlice = {}
-  for (const [fam, set] of patternsByFamily.entries()) {
-    distinctPatternsPerSlice[fam] = set.size
-    assert(set.size >= 20, `Expected >= 20 distinct phrasing patterns in slice ${fam}, got ${set.size}`)
+  // Verify 0 5-gram overlap between `train.jsonl` and `val.jsonl`
+  let trainVal5GramOverlaps = 0
+  for (const c of trainRes.conversations) {
+    for (const t of c.turns) {
+      for (const g of fiveGramsOf(t.say)) {
+        if (val5Grams.has(g)) trainVal5GramOverlaps++
+      }
+    }
+  }
+  assert.equal(trainVal5GramOverlaps, 0, `Expected 0 5-gram overlaps between train and val, got ${trainVal5GramOverlaps}`)
+
+  // Verify all 8 / 8 incompatible physical dimension pairs appear in BOTH train and val!
+  for (const spec of INCOMPATIBLE_SPECS) {
+    assert(
+      trainRes.conversations.some(c => c.domain === spec.key),
+      `Missing incompatible pair ${spec.key} in train.jsonl`
+    )
+    assert(
+      valRes.conversations.some(c => c.domain === spec.key),
+      `Missing incompatible pair ${spec.key} in val.jsonl`
+    )
   }
 
-  const rawJsonl = verifiedConversations.map(c => JSON.stringify(c)).join('\n') + '\n'
-  assert(!/\briga\b/i.test(rawJsonl), 'Forbidden token Riga detected!')
-  assert(!/\boslo\b/i.test(rawJsonl), 'Forbidden token Oslo detected!')
+  const trainWmStats = countWmPositions(trainRes.conversations)
+  const valWmStats = countWmPositions(valRes.conversations)
+  assert(
+    trainWmStats.pos1Share <= 0.48,
+    `Expected train @wm.* position #1 share <= 0.48, got ${trainWmStats.pos1Share} (${JSON.stringify(trainWmStats)})`
+  )
+  assert(
+    valWmStats.pos1Share <= 0.50,
+    `Expected val @wm.* position #1 share <= 0.50, got ${valWmStats.pos1Share} (${JSON.stringify(valWmStats)})`
+  )
+
+  const trainJsonl = trainRes.conversations.map(c => JSON.stringify(c)).join('\n') + '\n'
+  const valJsonl = valRes.conversations.map(c => JSON.stringify(c)).join('\n') + '\n'
+  assert(!/\briga\b/i.test(trainJsonl + valJsonl), 'Forbidden token Riga detected!')
+  assert(!/\boslo\b/i.test(trainJsonl + valJsonl), 'Forbidden token Oslo detected!')
+  assert(!INVENTED_TWO_WORD_NAME_RE.test(trainJsonl + valJsonl), 'Invented two-word Capitalized-Noun+Modifier name detected!')
 
   const authoredDir = join(BATCH_DIR, 'authored')
   mkdirSync(authoredDir, {recursive: true})
   const trainPath = join(authoredDir, 'train.jsonl')
-  writeFileSync(trainPath, rawJsonl, 'utf8')
+  const valPath = join(authoredDir, 'val.jsonl')
+  writeFileSync(trainPath, trainJsonl, 'utf8')
+  writeFileSync(valPath, valJsonl, 'utf8')
 
   const trainSha = createHash('sha256').update(readFileSync(trainPath)).digest('hex')
+  const valSha = createHash('sha256').update(readFileSync(valPath)).digest('hex')
+
   const manifest = {
     batch: 'vsallm-core-v1',
-    split: 'train',
-    writer: 'vsaLLM/training/gen-vsallm-core-v1.mjs (deterministic seed 20261230, 100% syntacticChunker & 6-step loop oracle-verified)',
+    writer: 'vsaLLM/training/gen-vsallm-core-v1.mjs (Review #12 plausible multi-candidate ground-truth-verified build)',
     files: {
       'authored/train.jsonl': {
         sha256: trainSha,
-        rows: verifiedConversations.length
+        rows: trainRes.conversations.length
+      },
+      'authored/val.jsonl': {
+        sha256: valSha,
+        rows: valRes.conversations.length
       }
     }
   }
   writeFileSync(join(BATCH_DIR, 'manifest.json'), JSON.stringify(manifest, null, 1) + '\n', 'utf8')
 
+  const trainTurns = trainRes.conversations.reduce((s, c) => s + c.turns.length, 0)
+  const valTurns = valRes.conversations.reduce((s, c) => s + c.turns.length, 0)
+
   const readme = `# \`vsallm-core-v1\`
 
-Oracle-verified multi-turn core reasoning, session memory, correction-confirmation, unit-conversion, and justified-abstention training batch for standalone \`vsaLLM\` (**Run A · Core** and **Run B · Dialogue**, \`vsaLLM/PROPOSAL.md\` §3–§6).
+Oracle-verified & independent-ground-truth-checked multi-turn core reasoning, multi-candidate \`workingMemory\` reference selection, session memory, correction-confirmation, unit-conversion, mixed public-\`knowledgeBase\`, and justified-abstention batch for standalone \`vsaLLM\` (**Run A · Core** and **Run B · Dialogue**, \`vsaLLM/PROPOSAL.md\` §3–§6).
 
-- **Author / Generator:** \`vsaLLM/training/gen-vsallm-core-v1.mjs\` (deterministic Mulberry32 PRNG seed \`20261230\`), executed and verified **100%** (\`2,400 / 2,400\` conversations, \`0\` dropped) through \`vsaLLM\`'s real 6-step cognitive loop (\`Reading -> Retrieval <-> Deduction -> Decision -> Execution -> Update\`) with \`soplang-nlu\` \`syntacticChunker\` (\`chunker-i8.sc.gz\`) and \`knowledgeBase\`.
-- **Rows:** \`2,400\` multi-turn conversations (\`${totalTurns}\` turns, \`${totalParts}\` message parts, \`${totalDecisions}\` decision steps) in \`authored/train.jsonl\` across **${domainSet.size} everyday domains** (see \`manifest.json\`).
-- **Phrasing Diversity:** Every slice contains **\`>= 20\` distinct de-lexicalized phrasing patterns** (\`min = ${Math.min(...Object.values(distinctPatternsPerSlice))}\`, \`total = ${Object.values(distinctPatternsPerSlice).reduce((a, b) => a + b, 0)}\` distinct conversation phrasing skeletons across the 8 slices).
-- **Sources of wording:** Original everyday English phrasing templates authored directly in \`gen-vsallm-core-v1.mjs\` across travel stays, parcels, hiking trails, recipes, cables, garden beds, paint tins, workouts, luggage, bridges, soups, lectures, fabrics, harvests, cycling, aquariums, rehearsals, cheeses, planks, podcasts, third-party relatives/colleagues, personal schedules/departures, physical unit conversions, and unobserved personal objects. Zero evaluation cases read, shown, or paraphrased.
-- **Validation & Leak Hygiene:**
-  - Strictly **\`0\`** mentions of \`Riga\` or \`Oslo\`, and **\`0\`** 5-gram overlaps with \`vsaLLM/PROPOSAL.md\` §4.
-  - Strictly **\`0\`** 5-gram or exact-utterance overlaps with \`nlu-demo/benchmarks/webmeet/cases/{reasoning,dialogue,context}\` or internal sealed holdouts (\`reasoning185/fit/holdout-r185.jsonl\`, \`smalltalk181/fit/holdout.jsonl.gz\`).
-  - \`0\` Turn-0 utterance collisions across all \`2,400\` conversations.
-  - Verified with \`python3 wireVM-webmeet/tools/check-batch.py\` against \`nlu-demo/benchmarks/webmeet/cases/reasoning\`, \`cases/dialogue\`, \`cases/context\`, and root \`cases\` (\`ok\`, \`0\` taught word-for-word leaks).
-- **Status:** Active core batch for \`vsaLLM\` Run A · Core and Run B · Dialogue.
-
-## Composition (\`2,400\` Conversations across \`${domainSet.size}\` Domains)
-
-1. **\`paired_stay_swap_confirm_abstain\` (\`500\` 5-turn conversations, \`${distinctPatternsPerSlice.paired_stay_swap_confirm_abstain}\` distinct phrasing patterns):**
-   - Paired stay duration statements across \`64\` non-Riga/non-Oslo destinations (\`nights\`, \`days\`, \`weeks\`, prose & digit numbers, full & ellipsized second units) -> comparative follow-up (\`@wm.c1\`, \`longer\` / \`shorter\`) -> reversal/swap correction request -> \`tool.session-offer-correction(corr.swap_recent)\` -> balanced 50/50 multi-part \`"Yes. ...?"\` (\`250\`) and \`"No. ...?"\` (\`250\`) confirmation + comparative question -> unsupported subjective assessment abstention (\`@wm.n1\`).
-2. **\`paired_quantity_correction_abstain\` (\`450\` 5-turn conversations across \`24\` everyday domains, \`${distinctPatternsPerSlice.paired_quantity_correction_abstain}\` distinct phrasing patterns):**
-   - Paired measurements across mass, length, volume, and duration -> comparative follow-up (\`@wm.c1\`) -> \`250\` swap confirmation flows (\`125\` accept / \`125\` reject) + \`200\` direct value updates (\`"Actually X measured Y"\` -> recomputed \`@wm.c1\`) -> unsupported subjective property abstention (\`"Which one was tastier?"\`, \`"Which trail had better scenery?"\`, \`@wm.n1\`).
-3. **\`single_fact_replace_offer\` (\`250\` 3-turn conversations, \`${distinctPatternsPerSlice.single_fact_replace_offer}\` distinct phrasing patterns):**
-   - Single-slot \`tool.session-offer-correction(corr.replace)\` -> balanced \`"Yes."\` / \`"No."\` \`tool.session-apply-correction\` + immediate \`tool.session-recall\`.
-4. **\`third_party_people\` (\`350\` conversations, \`${distinctPatternsPerSlice.third_party_people}\` distinct phrasing patterns):**
-   - Named third-party relatives, neighbours, mentors, and colleagues (\`occupations\`, \`cities\`, \`hobbies\`), covering both inline 2-sentence \`"My aunt Clara is a pharmacist. What is Clara's job?"\` (\`35\`) and 4–5 turn remember -> recall -> update -> recall -> unstated-age abstention flows (\`315\`).
-5. **\`scheduled_events_and_departures\` (\`300\` 5-turn conversations, \`${distinctPatternsPerSlice.scheduled_events_and_departures}\` distinct phrasing patterns):**
-   - Personal appointments and departures (\`"The dentist is on Thursday."\`, \`"My train leaves at seven."\`, flights, ferries, lessons, workshops) with a second distractor schedule item, recall, reschedule update, and updated recall.
-6. **\`unit_conversion_comparison\` (\`300\` conversations across length, mass, duration, and volume, \`${distinctPatternsPerSlice.unit_conversion_comparison}\` distinct phrasing patterns):**
-   - \`180\` two-turn session-memory unit-converting \`@wm.c1\` comparisons (\`km/meters\`, \`meters/cm\`, \`kg/grams\`, \`weeks/days\`, \`hours/minutes\`, \`liters/ml\`, \`liters/cups\`) + \`120\` direct \`tool.reason-calc\` unit-converting comparisons and sums.
-7. **\`incompatible_unit_refusal\` (\`125\` 2-turn conversations, \`${distinctPatternsPerSlice.incompatible_unit_refusal}\` distinct phrasing patterns):**
-   - Cross-scale measurements (\`hours\` vs \`kilograms\`, \`liters\` vs \`kilometers\`, \`grams\` vs \`minutes\`, \`meters\` vs \`gallons\`, \`days\` vs \`liters\`, \`miles\` vs \`pounds\`) refusing invalid cross-scale comparison via \`@wm.n1\` (\`incompatible-units\`).
-8. **\`unanswerable_property_abstention\` (\`125\` conversations, \`${distinctPatternsPerSlice.unanswerable_property_abstention}\` distinct phrasing patterns):**
-   - Single-turn and 2-turn questions about unobserved private attributes (contents of closed pockets, drawers, envelopes, satchels, briefcases, lockers) abstaining cleanly via \`act.no-answer\`.
+- **Author / Generator:** \`vsaLLM/training/gen-vsallm-core-v1.mjs\` (deterministic seeds \`20261231\` train / \`20270109\` validation), executed and verified **100%** through \`vsaLLM\`'s real 6-step cognitive loop (\`Reading -> Retrieval <-> Deduction -> Decision -> Execution -> Update\`) with \`soplang-nlu\` \`syntacticChunker\` (\`chunker-i8.sc.gz\`), \`knowledgeBase\`, and independent ground-truth reply + final \`sessionState\` verification (\`0\` rejected steps).
+- **Splits & Row Counts (see \`manifest.json\`):**
+  - \`authored/train.jsonl\`: **\`2,600\` conversations** (\`${trainTurns}\` turns), SHA-256 \`${trainSha}\` (training split).
+  - \`authored/val.jsonl\`: **\`400\` conversations** (\`${valTurns}\` turns), SHA-256 \`${valSha}\` (**held-out validation split for choosing candidates** — scenario-isolated entity pools + \`>= 5\` held-out phrasing templates per family, **\`0\`** sliding 5-gram overlaps with \`train.jsonl\`).
+- **Multi-Candidate \`workingMemory\` Balance (Opus Review 12 §1.2 & Astra Review 12 §1):**
+  - \`train.jsonl\`: \`pos1 = ${trainWmStats.pos1}\`, \`pos2 = ${trainWmStats.pos2}\`, \`pos3+ = ${trainWmStats.pos3Plus}\` (\`total = ${trainWmStats.total}\` \`@wm.*\` choices; **position #1 share = \`${(trainWmStats.pos1Share * 100).toFixed(1)}%\`**, **item \`>= 2\` share = \`${(trainWmStats.item2PlusShare * 100).toFixed(1)}%\`**).
+  - \`val.jsonl\`: \`pos1 = ${valWmStats.pos1}\`, \`pos2 = ${valWmStats.pos2}\`, \`pos3+ = ${valWmStats.pos3Plus}\` (\`total = ${valWmStats.total}\` \`@wm.*\` choices; **position #1 share = \`${(valWmStats.pos1Share * 100).toFixed(1)}%\`**, **item \`>= 2\` share = \`${(valWmStats.item2PlusShare * 100).toFixed(1)}%\`**).
+- **Domain Plausibility & Leak Hygiene (Opus Review 12 §1.1, §1.3, §1.4 & Astra Review 12 §2, §3):**
+  - Month-scoped stays fit strictly inside a single month (\`<= 21\` days total); kinship relations agree 100% with given-name gender; everyday natural English noun phrases (\`"the black cord"\`, \`"the cedar crate"\`, \`0\` invented two-word Capitalized-Noun+Modifier names); all **\`8 / 8\`** incompatible physical-dimension pairs covered; past lived stays and current occupations keep exact tense/aspect fidelity.
+  - Mixed \`told -> public knowledgeBase -> told\` slice verifies **\`0\`** \`@wm.n*\` marks on public KB questions after told quantities.
+  - Strictly **\`0\`** mentions of \`Riga\` or \`Oslo\`, **\`0\`** 5-gram overlaps with \`vsaLLM/PROPOSAL.md\` §4, **\`0\`** 5-gram overlaps between \`train.jsonl\` and \`val.jsonl\`, and **\`0\`** \`check-batch.py\` overlaps against \`nlu-demo/benchmarks/webmeet/cases/**\`.
+- **Sources of wording:** Original everyday English phrasing authored in \`gen-vsallm-core-v1.mjs\`; zero evaluation cases read or paraphrased.
 `
   writeFileSync(join(BATCH_DIR, 'README.md'), readme, 'utf8')
 
@@ -1257,16 +2114,21 @@ Oracle-verified multi-turn core reasoning, session memory, correction-confirmati
     JSON.stringify(
       {
         batch: 'vsallm-core-v1',
-        conversations: verifiedConversations.length,
-        turns: totalTurns,
-        parts: totalParts,
-        decisions: totalDecisions,
-        domains: domainSet.size,
-        families: familyCounts,
-        distinctPatternsPerSlice,
-        leakRejectedDuringGeneration: leakRejected,
-        replayRejectedDuringGeneration: replayRejected,
-        sha256: trainSha
+        train: {
+          rows: trainRes.conversations.length,
+          turns: trainTurns,
+          sha256: trainSha,
+          wmPositions: trainWmStats,
+          dropsDuringGen: {leak: trainRes.leakDrops, replay: trainRes.replayDrops, gt: trainRes.gtDrops}
+        },
+        val: {
+          rows: valRes.conversations.length,
+          turns: valTurns,
+          sha256: valSha,
+          wmPositions: valWmStats,
+          dropsDuringGen: {leak: valRes.leakDrops, replay: valRes.replayDrops, gt: valRes.gtDrops}
+        },
+        trainVal5GramOverlaps
       },
       null,
       2

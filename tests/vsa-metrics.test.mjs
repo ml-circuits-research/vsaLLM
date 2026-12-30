@@ -11,6 +11,7 @@ import {createCognitiveSession} from '../src/cognitive/loop.mjs'
 import {createKnowledgeBase} from '../src/kb/index.mjs'
 
 const WASM_PATH = resolve(import.meta.dirname, '../../wireVM-webmeet/models/common/assets/kernels.wasm')
+const CHUNKER_PATH = resolve(import.meta.dirname, '../../wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
 
 test('standalone VSA policy loads its own word table and exposes all 5 research metrics on every step', async () => {
   const config = await compileVsaLlmMenu()
@@ -22,7 +23,11 @@ test('standalone VSA policy loads its own word table and exposes all 5 research 
   assert(modelJs.vocabSize >= 10)
   assert(modelJs.parameterCount > 100000)
 
-  const reader = await openSyntaxReader()
+  const reader = existsSync(CHUNKER_PATH)
+    ? await openSyntaxReader(readFileSync(CHUNKER_PATH), {
+        wasm: existsSync(WASM_PATH) ? readFileSync(WASM_PATH) : null
+      })
+    : await openSyntaxReader(null, {allowTestChunker: true})
   const kb = createKnowledgeBase()
   const session = createCognitiveSession({policy: modelJs, reader, kb, config})
 
