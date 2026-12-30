@@ -216,12 +216,17 @@ async function main() {
     astraSection1InventoryVal: packAudit.holdout?.astraInventory ?? null
   }
 
-  // --- GATE 6: 0 5-word overlaps (check-batch.py + sliding 5-gram check) across ALL 3 vsallm batches ---
+  // --- GATE 6: 0 5-word overlaps (check-batch.py + sliding 5-gram check) across ALL 4 vsallm batches ---
   const casesDir = resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/cases')
   const vsallmDevDir = join(casesDir, 'vsallm-dev')
   const checkBatchPy = resolve(SOPWORLDS, 'wireVM-webmeet/tools/check-batch.py')
   const batchesRoot = resolve(SOPWORLDS, 'sop-llm-dataset/datasets/common/simulation/batches')
-  const targetVsallmBatches = ['vsallm-core-v1', 'vsallm-everyday-v2', 'vsallm-compositional-v3']
+  const targetVsallmBatches = [
+    'vsallm-core-v1',
+    'vsallm-everyday-v2',
+    'vsallm-compositional-v3',
+    'vsallm-structural-v4'
+  ]
 
   const checkBatchResults = {}
   for (const bName of targetVsallmBatches) {
@@ -243,7 +248,8 @@ async function main() {
     allBenchmarksCases: collectJsonlFiveGrams(casesDir),
     opusReview: collectMarkdownFiveGrams(resolve(SOPWORLDS, 'opus-review.md')),
     astraReview: collectMarkdownFiveGrams(resolve(SOPWORLDS, 'astra-review.md')),
-    astraOpinion: collectMarkdownFiveGrams(resolve(SOPWORLDS, 'astra-opinion.md'))
+    astraOpinion: collectMarkdownFiveGrams(resolve(SOPWORLDS, 'astra-opinion.md')),
+    jsMiniBrain: collectMarkdownFiveGrams(resolve(SOPWORLDS, 'jsMiniBrain.md'))
   }
 
   const sliding5GramMatrix = {}
@@ -270,6 +276,7 @@ async function main() {
     assert.equal(counts.opusReview, 0, `5-gram leak in ${bName} vs opus-review.md: ${JSON.stringify(samples.opusReview)}`)
     assert.equal(counts.astraReview, 0, `5-gram leak in ${bName} vs astra-review.md: ${JSON.stringify(samples.astraReview)}`)
     assert.equal(counts.astraOpinion, 0, `5-gram leak in ${bName} vs astra-opinion.md: ${JSON.stringify(samples.astraOpinion)}`)
+    assert.equal(counts.jsMiniBrain, 0, `5-gram leak in ${bName} vs jsMiniBrain.md: ${JSON.stringify(samples.jsMiniBrain)}`)
     sliding5GramMatrix[bName] = counts
   }
   assert.equal(packAudit.hygieneAudit?.sliding5GramEvalLeaks ?? 0, 0)

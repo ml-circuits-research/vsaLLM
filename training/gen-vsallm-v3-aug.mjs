@@ -124,19 +124,34 @@ export function buildEvaluationFiveGramIndex() {
   const vsallmDev5Grams = new Set()
   const indepVal5Grams = new Set()
   const allCases5Grams = new Set()
+  const reviewDocs5Grams = new Set()
+  const allForbidden5Grams = new Set()
   let filesScanned = 0
 
   const addTo = (set, text) => {
     for (const g of fiveGramsOf(text)) {
       set.add(g)
-      allCases5Grams.add(g)
+      allForbidden5Grams.add(g)
     }
   }
 
   if (existsSync(INDEP_VAL_PATH)) {
     filesScanned++
     for (const r of readJsonlAny(INDEP_VAL_PATH)) {
-      extractBenchmarkStrings(r, s => addTo(indepVal5Grams, s))
+      extractBenchmarkStrings(r, s => {
+        addTo(indepVal5Grams, s)
+        for (const g of fiveGramsOf(s)) allCases5Grams.add(g)
+      })
+    }
+  }
+
+  for (const docName of ['opus-review.md', 'astra-review.md', 'astra-opinion.md', 'jsMiniBrain.md']) {
+    const docPath = resolve(SOPWORLDS, docName)
+    if (existsSync(docPath)) {
+      filesScanned++
+      for (const line of readFileSync(docPath, 'utf8').split('\n')) {
+        addTo(reviewDocs5Grams, line)
+      }
     }
   }
 
@@ -152,9 +167,7 @@ export function buildEvaluationFiveGramIndex() {
         for (const r of readJsonlAny(full)) {
           extractBenchmarkStrings(r, s => {
             if (inDev) addTo(vsallmDev5Grams, s)
-            else {
-              for (const g of fiveGramsOf(s)) allCases5Grams.add(g)
-            }
+            addTo(allCases5Grams, s)
           })
         }
       }
@@ -170,7 +183,9 @@ export function buildEvaluationFiveGramIndex() {
     filesScanned,
     vsallmDev5Grams,
     indepVal5Grams,
-    allCases5Grams
+    allCases5Grams,
+    reviewDocs5Grams,
+    allForbidden5Grams
   }
 }
 
@@ -286,8 +301,17 @@ function buildMultiSentenceAssertionConv(rng, idx) {
 
   const [pl1, pl2, pl3] = rng.pickN(PLACES, 3)
   const person = rng.pick(ALL_PEOPLE)
-  const item = rng.pick([' satchel', ' ledger', ' microscope', ' telescope', ' sketchbook']).trim()
+  const item = rng.pick([
+    'satchel', 'ledger', 'microscope', 'telescope', 'sketchbook', 'lantern', 'compass', 'binder',
+    'thermos', 'kettle', 'violin', 'mandolin', 'chronometer', 'portfolio', 'clipboard', 'magnifying glass',
+    'barometer', 'almanac', 'inkwell', 'music box', 'herbarium', 'tea caddy', 'slide rule', 'astrolabe'
+  ])
   const setupSay = `${person} is in the ${pl1}. The ${item} is in the ${pl1}. ${person} moves to the ${pl2}. The ${item} moves to the ${pl3}.`
+  const qTemplates = [
+    `Where is the ${item} now?`,
+    `Which room is the ${item} in now?`,
+    `Where is the ${item} located now?`
+  ]
   return {
     id: `v3-aug-multisent-${idx}`,
     slice: 'multi_sentence_assertions',
@@ -304,7 +328,7 @@ function buildMultiSentenceAssertionConv(rng, idx) {
         ]
       },
       {
-        say: `Where is the ${item} now?`,
+        say: rng.pick(qTemplates),
         drawn: 'nothing',
         calls: [
           {type: 'tool.reason-query', args: {op: 'rop.temporal', rel: 'rel.at_loc', subject: item}},
@@ -318,7 +342,7 @@ function buildMultiSentenceAssertionConv(rng, idx) {
 function buildDesignatorConv(rng, idx) {
   const head = DESIGNATOR_HEADS[idx % DESIGNATOR_HEADS.length]
   const useUnitLetters = idx % 5 === 4
-  const pool = useUnitLetters ? ['A', 'B', 'C', 'D'] : ['0', '1', '2', '3', '4', '5', '6', '7', '8']
+  const pool = useUnitLetters ? ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'] : ['0', '1', '2', '3', '4', '5', '6', '7', '8']
   const [c1, c2, c3, c4] = rng.pickN(pool, 4)
   const effectiveHead = useUnitLetters ? 'Unit' : head
   const d1 = `${effectiveHead} ${c1}`
@@ -479,10 +503,11 @@ function buildRateStoryArithmeticConv(rng, idx) {
   const rate = rng.int(14, 32)
   const hours = rng.int(2, 6)
   const expectedTotal = rate * hours
+  const day = rng.pick(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'])
 
   // Turn 1 is strictly a declarative single-number rate setup turn: `session-remember` ONLY (zero `reason-calc`!)
   const setupSay = `${person} ${spec.verb} ${rate} ${spec.unit} per ${spec.timeWord} for ${spec.activity}.`
-  const askSay = `On Tuesday ${person} ${spec.followVerb} for ${hours} hours. How many ${spec.unit} did ${person} make?`
+  const askSay = `On ${day} ${person} ${spec.followVerb} for ${hours} hours. How many ${spec.unit} did ${person} make?`
 
   return {
     id: `v3-aug-ratestory-${idx}`,
@@ -591,6 +616,7 @@ export async function generateAndVerifyV3Augmentation({
   const accepted = []
   const countsBySlice = {}
   const seenTurn0 = new Set()
+  const exactSentenceCounts = new Map()
   let leakRejected = 0
   let replayRejected = 0
 
@@ -598,13 +624,15 @@ export async function generateAndVerifyV3Augmentation({
     for (const [sliceName, buildFn] of builders) {
       countsBySlice[sliceName] = 0
       let attempts = 0
-      while (countsBySlice[sliceName] < perSlice && attempts < perSlice * 10) {
+      while (countsBySlice[sliceName] < perSlice && attempts < perSlice * 25) {
         const idx = attempts++
         const cand = buildFn(rng, idx)
         const t0Key = normTokens(cand.turns[0].say).join(' ')
         if (seenTurn0.has(t0Key)) continue
+        const sentKeys = cand.turns.map(t => normTokens(t.say).join(' '))
+        if (sentKeys.some(sk => (exactSentenceCounts.get(sk) ?? 0) >= 10)) continue
 
-        if (hasForbiddenFiveGram(cand, leakIndex.allCases5Grams)) {
+        if (hasForbiddenFiveGram(cand, leakIndex.allForbidden5Grams)) {
           leakRejected++
           continue
         }
@@ -640,6 +668,7 @@ export async function generateAndVerifyV3Augmentation({
         }
 
         seenTurn0.add(t0Key)
+        for (const sk of sentKeys) exactSentenceCounts.set(sk, (exactSentenceCounts.get(sk) ?? 0) + 1)
         cand.id = `v3-aug-${sliceName}-${countsBySlice[sliceName] + 1}`
         accepted.push(cand)
         countsBySlice[sliceName]++
@@ -654,22 +683,30 @@ export async function generateAndVerifyV3Augmentation({
     catalog?.close?.()
   }
 
-  // Final exhaustive 0-leak audit across every accepted utterance against vsallm-dev, independent-everyday-val, and all nlu-demo cases!
+  // Final exhaustive 0-leak audit across every accepted utterance against vsallm-dev, independent-everyday-val, review docs, and all nlu-demo cases!
   let vsallmDevOverlaps = 0
   let indepValOverlaps = 0
   let allCasesOverlaps = 0
+  let reviewDocsOverlaps = 0
   for (const conv of accepted) {
     for (const t of conv.turns) {
       for (const g of fiveGramsOf(t.say)) {
         if (leakIndex.vsallmDev5Grams.has(g)) vsallmDevOverlaps++
         if (leakIndex.indepVal5Grams.has(g)) indepValOverlaps++
         if (leakIndex.allCases5Grams.has(g)) allCasesOverlaps++
+        if (leakIndex.reviewDocs5Grams.has(g)) reviewDocsOverlaps++
       }
     }
   }
   assert.equal(vsallmDevOverlaps, 0, `Expected 0 5-word overlaps with vsallm-dev, got ${vsallmDevOverlaps}`)
   assert.equal(indepValOverlaps, 0, `Expected 0 5-word overlaps with independent-everyday-val, got ${indepValOverlaps}`)
   assert.equal(allCasesOverlaps, 0, `Expected 0 5-word overlaps with nlu-demo/benchmarks/webmeet/cases, got ${allCasesOverlaps}`)
+  assert.equal(reviewDocsOverlaps, 0, `Expected 0 5-word overlaps with opus/astra/jsMiniBrain docs, got ${reviewDocsOverlaps}`)
+
+  let maxExactSentenceRepeat = 0
+  for (const v of exactSentenceCounts.values()) {
+    if (v > maxExactSentenceRepeat) maxExactSentenceRepeat = v
+  }
 
   if (outPath) {
     mkdirSync(dirname(resolve(outPath)), {recursive: true})
@@ -680,18 +717,21 @@ export async function generateAndVerifyV3Augmentation({
     outPath: outPath ? resolve(outPath) : null,
     totalConversations: accepted.length,
     countsBySlice,
+    maxExactSentenceRepeat,
     replayRejected,
     leakRejectedDuringSampling: leakRejected,
     benchmarkFilesScanned: leakIndex.filesScanned,
     forbiddenFiveGramsIndexed: {
       vsallmDev: leakIndex.vsallmDev5Grams.size,
       independentEverydayVal: leakIndex.indepVal5Grams.size,
-      allBenchmarkCases: leakIndex.allCases5Grams.size
+      allBenchmarkCases: leakIndex.allCases5Grams.size,
+      reviewAndProposalDocs: leakIndex.reviewDocs5Grams.size
     },
     overlaps: {
       vsallmDev5WordOverlaps: vsallmDevOverlaps,
       independentEverydayVal5WordOverlaps: indepValOverlaps,
-      allBenchmarkCases5WordOverlaps: allCasesOverlaps
+      allBenchmarkCases5WordOverlaps: allCasesOverlaps,
+      reviewAndProposalDocs5WordOverlaps: reviewDocsOverlaps
     }
   }
 }
