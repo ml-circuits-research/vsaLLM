@@ -50,6 +50,7 @@ import {COURTESY_PARTICLES, WH_WORDS} from '../src/kb/grammar.mjs'
 import {lemmatiseWord} from '../src/vendor/nlu/morph.mjs'
 import {TARGET_BATCHES, classifyConversation} from './inventory-batches.mjs'
 import mentionTokensList from '../src/vsa/mention-tokens.json' with {type: 'json'}
+import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 
 const lower = s => String(s ?? '').trim().toLowerCase()
 const MAX_PIECES_PER_CELL = MAX_WORD_PIECES
@@ -902,8 +903,8 @@ export async function replayConversationsAndAudit(
   const activeConfig = config ?? (await compileVsaLlmMenu())
   let activeReader = reader
   if (!activeReader) {
-    const defaultChunker = resolve(import.meta.dirname, '../../wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
-    const defaultWasm = resolve(import.meta.dirname, '../../wireVM-webmeet/models/common/assets/kernels.wasm')
+    const defaultChunker = resolve(resolveSopworldsRoot(import.meta.dirname), 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
+    const defaultWasm = resolve(resolveSopworldsRoot(import.meta.dirname), 'wireVM-webmeet/models/common/assets/kernels.wasm')
     activeReader = await openSyntaxReader(
       existsSync(defaultChunker) ? readFileSync(defaultChunker) : null,
       {
@@ -2002,16 +2003,16 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
   const outDir = resolve(opt('--out', resolve(import.meta.dirname, `../runs/pack-run${runKind}`)))
   const datasetRoot = resolve(opt('--dataset', resolve(import.meta.dirname, '../../sop-llm-dataset')))
   const chunkerPath = resolve(
-    opt('--chunker', resolve(import.meta.dirname, '../../wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz'))
+    opt('--chunker', resolve(resolveSopworldsRoot(import.meta.dirname), 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz'))
   )
   const wasmPath = resolve(
-    opt('--wasm', resolve(import.meta.dirname, '../../wireVM-webmeet/models/common/assets/kernels.wasm'))
+    opt('--wasm', resolve(resolveSopworldsRoot(import.meta.dirname), 'wireVM-webmeet/models/common/assets/kernels.wasm'))
   )
   const csPath = resolve(
-    opt('--commonsense', resolve(import.meta.dirname, '../../wireVM-webmeet/models/textVSA/weights/commonsense.json.gz'))
+    opt('--commonsense', resolve(resolveSopworldsRoot(import.meta.dirname), 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz'))
   )
   const benchmarksRoot = resolve(
-    opt('--benchmarks', resolve(import.meta.dirname, '../../nlu-demo/benchmarks/webmeet/cases'))
+    opt('--benchmarks', resolve(resolveSopworldsRoot(import.meta.dirname), 'nlu-demo/benchmarks/webmeet/cases'))
   )
   const catalogDir = join(datasetRoot, 'worlds/common/catalog')
   const batchesDir = join(datasetRoot, 'datasets/common/simulation/batches')

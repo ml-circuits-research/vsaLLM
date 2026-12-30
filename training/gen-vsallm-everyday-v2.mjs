@@ -34,9 +34,10 @@ import {computeReasonCalc} from '../src/tools/reasoning.mjs'
 import {activeSessionFacts} from '../src/tools/session-facts.mjs'
 import {get} from '../src/vsa/wires.mjs'
 import {replayConversation, createEpisodeFeatureExtractor} from './replay-and-pack.mjs'
+import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 const DATASET_ROOT = resolve(SOPWORLDS, 'sop-llm-dataset')
 const BENCHMARKS_ROOT = resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/cases')
 const BATCH_DIR = join(DATASET_ROOT, 'datasets/common/simulation/batches/vsallm-everyday-v2')

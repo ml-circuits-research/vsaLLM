@@ -30,9 +30,10 @@ import {
   packConversationsToBinaryShards
 } from '../training/replay-and-pack.mjs'
 import {exportKbShards, resolveDefaultCatalogDir} from '../scripts/export-kb-shards.mjs'
+import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 
 // Policy wrapper that replays an exact sequence of bound calls per part AND captures live `enc` snapshots
 // from `runCognitiveTurn` so we can assert bit-exact equality against `replayConversation`!

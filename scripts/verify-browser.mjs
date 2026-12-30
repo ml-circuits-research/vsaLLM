@@ -11,9 +11,10 @@ import {createServer} from 'node:http'
 import {existsSync, readFileSync, statSync} from 'node:fs'
 import {extname, join, normalize, resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
+import {resolveSopworldsRoot} from './workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',

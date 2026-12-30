@@ -20,9 +20,10 @@ import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {emptyReasonState, applyReasonAssert, applyReasonScope, solveReasonQuery} from '../src/tools/reasoning.mjs'
 import {activeSessionFacts} from '../src/tools/session-facts.mjs'
 import {replayConversation, packConversationsToBinaryShards} from '../training/replay-and-pack.mjs'
+import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 const CHUNKER_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
 const WASM_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
 const CS_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz')

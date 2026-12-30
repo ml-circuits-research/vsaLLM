@@ -25,9 +25,10 @@ import {openSyntaxReader} from '../src/cognitive/reading.mjs'
 import {createKnowledgeBase, loadCommonsense, inferKinshipClosure} from '../src/kb/index.mjs'
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {replayConversation, createEpisodeFeatureExtractor} from './replay-and-pack.mjs'
+import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 const BENCHMARKS_ROOT = resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/cases')
 const VSALLM_DEV_DIR = join(BENCHMARKS_ROOT, 'vsallm-dev')
 const INDEP_VAL_PATH = resolve(ROOT, 'eval/independent-everyday-val.jsonl')

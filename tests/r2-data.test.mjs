@@ -12,9 +12,10 @@ import assert from 'node:assert/strict'
 import {existsSync, readFileSync} from 'node:fs'
 import {join, resolve} from 'node:path'
 import {HELD_OUT_TEMPLATES} from '../training/gen-vsallm-everyday-v2.mjs'
+import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 const BATCHES_DIR = resolve(SOPWORLDS, 'sop-llm-dataset/datasets/common/simulation/batches')
 
 function readJsonl(p) {

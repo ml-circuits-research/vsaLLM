@@ -25,9 +25,10 @@ import {createHash} from 'node:crypto'
 import {existsSync, readdirSync, readFileSync, statSync, writeFileSync} from 'node:fs'
 import {gunzipSync} from 'node:zlib'
 import {join, resolve} from 'node:path'
+import {resolveSopworldsRoot} from './workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 const OUT_PATH = join(ROOT, 'eval/independent-everyday-val.jsonl')
 
 const WORD_NUMS = Object.freeze({

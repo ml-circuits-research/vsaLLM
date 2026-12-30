@@ -23,9 +23,10 @@ import {createKnowledgeBase, loadCommonsense} from '../src/kb/index.mjs'
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {createBrowserCatalog} from '../src/kb/catalog-browser.mjs'
 import {executeSelectedTool} from '../src/tools/executor.mjs'
+import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 const CHUNKER_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
 const WASM_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
 const CS_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz')

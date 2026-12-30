@@ -14,10 +14,11 @@ import {createKnowledgeBase} from '../src/kb/index.mjs'
 import {classifyConversation} from '../training/inventory-batches.mjs'
 import {replayConversationsAndAudit} from '../training/replay-and-pack.mjs'
 import {evaluateConversationSuite, createVsaLlmEvalAdapter} from '../eval/harness.mjs'
+import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const CHUNKER_PATH = resolve(ROOT, '../wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
-const WASM_PATH = resolve(ROOT, '../wireVM-webmeet/models/common/assets/kernels.wasm')
+const CHUNKER_PATH = resolve(resolveSopworldsRoot(import.meta.dirname), 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
+const WASM_PATH = resolve(resolveSopworldsRoot(import.meta.dirname), 'wireVM-webmeet/models/common/assets/kernels.wasm')
 
 test('classifyConversation filters out diagram, story-sketch, proof_graph, and profiling-only turns', () => {
   assert.equal(

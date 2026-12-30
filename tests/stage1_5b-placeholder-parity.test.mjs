@@ -29,8 +29,9 @@ import {createKnowledgeBase, loadCommonsense} from '../src/kb/index.mjs'
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {applyPartUpdatesToSessionState} from '../src/cognitive/loop.mjs'
 import {get} from '../src/vsa/wires.mjs'
+import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 
-const SOPWORLDS = resolve(import.meta.dirname, '../..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 const CHUNKER_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
 const WASM_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
 const CS_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz')

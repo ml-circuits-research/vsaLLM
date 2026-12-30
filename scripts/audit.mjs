@@ -23,6 +23,7 @@ import {DatabaseSync} from 'node:sqlite'
 import * as grammarModule from '../src/kb/grammar.mjs'
 import {UNIT_TABLE} from '../src/kb/units.mjs'
 import {CURRENCY_LEXICON, PERSONAL_ATTRIBUTE_NOUNS, SPATIAL_RELATION_DEFS, lookupKinshipTerm} from '../src/kb/lexicon.mjs'
+import {resolveSopworldsRoot} from './workspace-root.mjs'
 import {
   normalizeDialogueLabels,
   REASON_RELS,
@@ -32,7 +33,7 @@ import {
 } from '../src/tools/menu.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 
 const REQUIRED_DOCS = [
   '.gitignore',
@@ -186,6 +187,8 @@ const FORBIDDEN_TOKEN_SCAN_OUTSIDE_READING_RE =
 const TOKEN_SCAN_EXEMPT_FILES = new Set([
   'src/cognitive/reading.mjs',
   'src/cognitive/loop.mjs',
+  'src/jsminibrain/reading.mjs',
+  'src/jsminibrain/loop.mjs',
   'src/vsa/words.mjs'
 ])
 const SPATIAL_PARSE_ALLOWED_FILES = new Set([
@@ -617,7 +620,7 @@ export function runAudit() {
     }
 
     const isRuntimeModule =
-      (rel.startsWith('src/') || rel.startsWith('web/') || rel.startsWith('eval/')) &&
+      (rel.startsWith('src/') || rel.startsWith('web/') || rel.startsWith('web-jsminibrain/') || rel.startsWith('eval/')) &&
       (ext === '.mjs' || ext === '.html' || ext === '.css')
 
     if (isRuntimeModule) {
@@ -634,7 +637,9 @@ export function runAudit() {
       }
 
       const isBrowserModule =
-        (rel.startsWith('src/') && rel !== 'src/kb/catalog-node.mjs') || rel.startsWith('web/')
+        (rel.startsWith('src/') && rel !== 'src/kb/catalog-node.mjs') ||
+        rel.startsWith('web/') ||
+        rel.startsWith('web-jsminibrain/')
       if (isBrowserModule && ext === '.mjs') {
         assert(!/from\s+['"]node:/.test(codeOnly), `Browser-incompatible node: import in ${rel}`)
       }
@@ -642,12 +647,13 @@ export function runAudit() {
       // Ban raw-text re-parsing tokens everywhere outside `reading.mjs`, and ban `sourceText` inside `reading.mjs`
       const isNoRawTextModule =
         (rel.startsWith('src/cognitive/') && rel !== 'src/cognitive/reading.mjs' && rel !== 'src/cognitive/loop.mjs') ||
+        (rel.startsWith('src/jsminibrain/') && rel !== 'src/jsminibrain/reading.mjs' && rel !== 'src/jsminibrain/loop.mjs') ||
         rel.startsWith('src/tools/')
       if (isNoRawTextModule && ext === '.mjs') {
         const m = codeOnly.match(FORBIDDEN_RAW_TEXT_RE)
         assert(!m, `Second raw-text parser violation in ${rel}: forbidden token "${m?.[0]}"`)
       }
-      if (rel === 'src/cognitive/reading.mjs') {
+      if (rel === 'src/cognitive/reading.mjs' || rel === 'src/jsminibrain/reading.mjs') {
         const m = codeOnly.match(FORBIDDEN_READING_SOURCETEXT_RE)
         assert(!m, `Raw sourceText/visitorText leak violation in ${rel}: forbidden token "${m?.[0]}"`)
       }

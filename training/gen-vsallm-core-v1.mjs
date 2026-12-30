@@ -29,9 +29,10 @@ import {createKnowledgeBase, loadCommonsense, convertQuantity, humanizeQuantity}
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {activeSessionFacts} from '../src/tools/session-facts.mjs'
 import {replayConversation, createEpisodeFeatureExtractor} from './replay-and-pack.mjs'
+import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 const DATASET_ROOT = resolve(SOPWORLDS, 'sop-llm-dataset')
 const BENCHMARKS_ROOT = resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/cases')
 const BATCH_DIR = join(DATASET_ROOT, 'datasets/common/simulation/batches/vsallm-core-v1')

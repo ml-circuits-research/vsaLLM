@@ -18,9 +18,10 @@ import {resolve, join, relative} from 'node:path'
 import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
 import {buildBootstrapArchive, unpack} from '../src/vsa/index.mjs'
 import {exportKbShards, resolveDefaultCatalogDir} from './export-kb-shards.mjs'
+import {resolveSopworldsRoot} from './workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 
 const sha256 = buf => createHash('sha256').update(buf).digest('hex')
 

@@ -16,9 +16,10 @@ import {openSyntaxReader} from '../src/cognitive/reading.mjs'
 import {createCognitiveSession} from '../src/cognitive/loop.mjs'
 import {createKnowledgeBase} from '../src/kb/index.mjs'
 import {get} from '../src/vsa/wires.mjs'
+import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 
-const CHUNKER_PATH = resolve(import.meta.dirname, '../../wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
-const WASM_PATH = resolve(import.meta.dirname, '../../wireVM-webmeet/models/common/assets/kernels.wasm')
+const CHUNKER_PATH = resolve(resolveSopworldsRoot(import.meta.dirname), 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
+const WASM_PATH = resolve(resolveSopworldsRoot(import.meta.dirname), 'wireVM-webmeet/models/common/assets/kernels.wasm')
 
 async function openRealReader() {
   assert(existsSync(CHUNKER_PATH), `Real chunker-i8.sc.gz required for Riga/Oslo test at ${CHUNKER_PATH}`)

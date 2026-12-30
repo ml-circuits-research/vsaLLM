@@ -22,9 +22,10 @@ import {createEmptySessionState} from '../src/cognitive/state.mjs'
 import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
 import {createKnowledgeBase, loadCommonsense} from '../src/kb/index.mjs'
 import {verifyPyJsParity} from './verify-py-js-parity.mjs'
+import {resolveSopworldsRoot} from './workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 
 function normTokens(text) {
   return String(text ?? '')

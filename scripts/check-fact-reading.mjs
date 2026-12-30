@@ -12,9 +12,10 @@ import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
 import {createKnowledgeBase, loadCommonsense, lookupUnit} from '../src/kb/index.mjs'
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {areFieldsCompatibleForRecall, cleanRoleKey} from '../src/tools/session-facts.mjs'
+import {resolveSopworldsRoot} from './workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 
 const DEFAULT_CHUNKER = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
 const DEFAULT_WASM = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')

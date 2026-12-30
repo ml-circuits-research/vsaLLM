@@ -26,9 +26,10 @@ import {vsaTarget} from '../src/vsa/contract.mjs'
 import {createKnowledgeBase, loadCommonsense} from '../src/kb/index.mjs'
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {replayConversation, createEpisodeFeatureExtractor} from '../training/replay-and-pack.mjs'
+import {resolveSopworldsRoot} from './workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 
 function extractRawDecisionIndices(config, enc, dec) {
   if (dec.stop) return {op: 0, args: []}

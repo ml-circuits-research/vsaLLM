@@ -9,9 +9,10 @@ import {createVsaModel, buildBootstrapArchive} from '../src/vsa/index.mjs'
 import {openSyntaxReader} from '../src/cognitive/reading.mjs'
 import {createCognitiveSession} from '../src/cognitive/loop.mjs'
 import {createKnowledgeBase} from '../src/kb/index.mjs'
+import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 
-const WASM_PATH = resolve(import.meta.dirname, '../../wireVM-webmeet/models/common/assets/kernels.wasm')
-const CHUNKER_PATH = resolve(import.meta.dirname, '../../wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
+const WASM_PATH = resolve(resolveSopworldsRoot(import.meta.dirname), 'wireVM-webmeet/models/common/assets/kernels.wasm')
+const CHUNKER_PATH = resolve(resolveSopworldsRoot(import.meta.dirname), 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
 
 test('standalone VSA policy loads its own word table and exposes all 5 research metrics on every step', async () => {
   const config = await compileVsaLlmMenu()

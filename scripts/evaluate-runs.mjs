@@ -19,9 +19,10 @@ import {createCognitiveSession} from '../src/cognitive/loop.mjs'
 import {createKnowledgeBase, loadCommonsense, createBrowserCatalog, parseQuantityPhrase} from '../src/kb/index.mjs'
 import {exportKbShards, resolveDefaultCatalogDir} from './export-kb-shards.mjs'
 import {evaluateConversationSuite, createTurnFirstItemDummyPolicy, matchesExpectedSubstring} from '../eval/harness.mjs'
+import {resolveSopworldsRoot} from './workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 
 const CHUNKER_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
 const WASM_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')

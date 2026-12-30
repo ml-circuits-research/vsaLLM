@@ -10,9 +10,10 @@ import {join, resolve} from 'node:path'
 import {gunzipSync, gzipSync} from 'node:zlib'
 import {DatabaseSync} from 'node:sqlite'
 import {parseSopRecord} from '../src/kb/catalog-node.mjs'
+import {resolveSopworldsRoot} from './workspace-root.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = resolveSopworldsRoot(import.meta.dirname)
 
 export const BROWSER_KB_DOMAINS = Object.freeze([
   'places',
