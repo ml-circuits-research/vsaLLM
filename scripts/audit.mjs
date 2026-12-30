@@ -32,7 +32,9 @@ import {
 } from '../src/tools/menu.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = existsSync(resolve(ROOT, '../wireVM-webmeet'))
+  ? resolve(ROOT, '..')
+  : resolve(ROOT, '../..')
 
 const REQUIRED_DOCS = [
   '.gitignore',

@@ -325,7 +325,7 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     if (findCache.has(cacheKey)) return findCache.get(cacheKey)
 
     const res = await cat.find(qClean, source)
-    if (res?.status === 'pending' || res?.status === 'unavailable') {
+    if (res?.status === 'pending' || res?.status === 'unavailable' || res?.degraded) {
       transientFailures++
       return res
     }
@@ -335,7 +335,7 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     }
     if (cat !== csFallbackCatalog) {
       const fallback = await csFallbackCatalog.find(qClean, source)
-      if (fallback?.status === 'pending' || fallback?.status === 'unavailable') {
+      if (fallback?.status === 'pending' || fallback?.status === 'unavailable' || fallback?.degraded) {
         transientFailures++
         return fallback
       }

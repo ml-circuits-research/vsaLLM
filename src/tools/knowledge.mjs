@@ -89,6 +89,32 @@ export function findLastResolvedKnowledgeField(sessionState = null, history = []
   return null
 }
 
+export function findLastResolvedKnowledgeSchemaSlot(sessionState = null, history = []) {
+  const kf = sessionState?.knowledgeFocus
+  if (Array.isArray(history) && history.length > 0) {
+    const prevEx = history.at(-1)
+    if (prevEx?.sameTurnPrefix) {
+      return kf?.schemaSlot && Number.isFinite(kf.turn) && kf.turn === prevEx.turn ? String(kf.schemaSlot) : null
+    }
+    const calls = prevEx?.calls ?? []
+    const outcomes = prevEx?.outcomes ?? []
+    for (let j = calls.length - 1; j >= 0; j--) {
+      if (calls[j]?.type === 'tool.knowledge-get' && outcomes[j]?.status === 'found') {
+        const slot = outcomes[j]?.knowledgeFocus?.schemaSlot || outcomes[j]?.matchedSchemaSlots?.[0]
+        if (slot) return String(slot)
+      }
+    }
+    return null
+  }
+  if (kf?.schemaSlot) {
+    if (Number.isFinite(sessionState?.turnIndex) && Number.isFinite(kf.turn) && kf.turn < sessionState.turnIndex) {
+      return null
+    }
+    return String(kf.schemaSlot)
+  }
+  return null
+}
+
 function isFunctionWordOnly(term) {
   const parts = String(term ?? '')
     .trim()
@@ -312,7 +338,45 @@ export async function executeKnowledgeGet(call, {kb, batchStore, reading = [], s
   let matchedSchemaSlots = null
   let activeBatch = batch
 
-  if (field === 'kb.other' && qCtx.isQuestion && qCtx.proj && !batch.episodicBlocked && !qCtx.isFirstPersonEpisodic) {
+  const activeSchemaSlot = findLastResolvedKnowledgeSchemaSlot(sessionState, history)
+  if (focusInherited && activeFocusField === 'kb.other' && activeSchemaSlot && !batch.episodicBlocked && !qCtx.isFirstPersonEpisodic) {
+    const hasSlot = recBatch =>
+      (recBatch?.records ?? []).some(r => {
+        const v = r?.fields?.[activeSchemaSlot]
+        return v !== '' && v !== null && v !== undefined
+      })
+    let foundInherited = hasSlot(activeBatch)
+    if (!foundInherited && Array.isArray(batch.alternateHits) && batch.alternateHits.length > 0) {
+      for (const alt of batch.alternateHits) {
+        if (hasSlot(alt)) {
+          const prevSrc = activeBatch.source || ''
+          activeBatch = {...alt, query: batch.query}
+          foundInherited = true
+          if (alt.source && alt.source !== prevSrc) {
+            resolutions.push({
+              slot: 'source',
+              from: prevSrc,
+              to: alt.source,
+              evidence: 'strong:cross-domain-schema-slot-match'
+            })
+          }
+          break
+        }
+      }
+    }
+    if (foundInherited) {
+      schemaSlotCandidateKeys = [activeSchemaSlot]
+      matchedSchemaSlots = [{key: activeSchemaSlot, score: 10, matchType: 'elliptical-followup-schema-slot'}]
+      resolutions.push({
+        slot: 'field',
+        from: requestedField,
+        to: `schema:${activeSchemaSlot}`,
+        evidence: 'strong:elliptical-followup-history-schema-slot'
+      })
+    }
+  }
+
+  if (!schemaSlotCandidateKeys && field === 'kb.other' && qCtx.isQuestion && qCtx.proj && !batch.episodicBlocked && !qCtx.isFirstPersonEpisodic) {
     if (typeof kb?.matchRecordSchemaSlots === 'function') {
       let slotMatch = await kb.matchRecordSchemaSlots(activeBatch, qCtx.proj, {
         entityTerms: [batch.query, batch.matched]
@@ -474,8 +538,9 @@ export async function executeKnowledgeGet(call, {kb, batchStore, reading = [], s
       queriedTerm: batch.query,
       queriedKind,
       field,
+      ...(schemaSlotCandidateKeys?.[0] ? {schemaSlot: schemaSlotCandidateKeys[0]} : {}),
       value: ansVal,
-      source: batch.source
+      source: activeBatch.source
     },
     origin: 'tool.knowledge-get',
     reply: out.body

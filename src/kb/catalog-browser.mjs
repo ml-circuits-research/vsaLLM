@@ -550,8 +550,8 @@ export function createBrowserCatalog({
       }
     }
 
-    if (!records.length && shardFailed) {
-      return {status: 'unavailable', total: 0, matchedTotal: 0, matched: '', minPriority: Infinity, domain, records: []}
+    if (shardFailed) {
+      return {status: 'unavailable', degraded: true, total: 0, matchedTotal: 0, matched: '', minPriority: Infinity, domain, records: []}
     }
     const isCsOnlyFallback = records.length > 0 && records.every(r => String(r.id ?? '').startsWith('cs.'))
     const out = !records.length

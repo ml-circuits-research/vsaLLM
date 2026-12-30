@@ -399,3 +399,83 @@ test('Track 4 (6): Schema-driven kb.other slot matching resolves exact encyclope
 
   browserCat.close()
 })
+
+test('Track 4 (7): BLOCKER 2 — transient index failure with commonsense loaded never caches degraded cs.* in kb.findCache', async () => {
+  const {cs, tmpDir, readGz, manifest} = await getEnv()
+  let failIndexOnce = true
+  const cat = createBrowserCatalog({
+    commonsense: cs,
+    manifest,
+    loadDomainIndex: async dom => {
+      if (dom === 'general' && failIndexOnce) {
+        failIndexOnce = false
+        throw Error('Simulated transient 503 on general.index.json.gz')
+      }
+      return readGz(join(tmpDir, `${dom}.index.json.gz`))
+    },
+    loadDomainBucket: async (dom, b) => readGz(join(tmpDir, `${dom}-b${String(b).padStart(2, '0')}.json.gz`)),
+    loadDomainShard: async dom => readGz(join(tmpDir, `${dom}.json.gz`))
+  })
+  const kb = createKnowledgeBase({commonsense: cs, catalog: cat})
+
+  // First call fails transiently even though `commonsense` is loaded — MUST return unavailable/degraded, NOT cs.general.gold.0!
+  const first = await kb.find('gold', 'knowledge.general')
+  assert.equal(first.status, 'unavailable')
+  assert.equal(first.degraded, true)
+
+  // Second call after network recovery MUST retry and return real PubChem record `k.encyclopedia.element.gold`!
+  const second = await kb.find('gold', 'knowledge.general')
+  assert.equal(second.status, 'found')
+  assert.ok(
+    second.records.some(r => r.id === 'k.encyclopedia.element.gold'),
+    `expected k.encyclopedia.element.gold after recovery, got ${second.records.map(r => r.id).join(', ')}`
+  )
+  assert.ok(!second.records.every(r => String(r.id).startsWith('cs.')))
+
+  cat.close()
+})
+
+test('Track 4 (8): LOW 1 — elliptical follow-up inherits schemaSlot from knowledgeFocus (atomic number of gold -> And of silver? -> 47)', async () => {
+  const {cs, makeBrowserCat} = await getEnv()
+  const chunkerPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
+  const wasmPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
+  const reader = await openSyntaxReader(readFileSync(chunkerPath), {wasm: existsSync(wasmPath) ? readFileSync(wasmPath) : null})
+  const browserCat = makeBrowserCat()
+  const kb = createKnowledgeBase({commonsense: cs, catalog: browserCat})
+
+  // Turn 1: "What is the atomic number of gold?"
+  const r1 = readVisitorMessage('What is the atomic number of gold?', reader).parts[0] ?? []
+  const bs1 = new Map()
+  const f1 = await executeKnowledgeFind(
+    {type: 'tool.knowledge-find', args: {query: 'gold', source: 'knowledge.general'}},
+    {kb, resolveWireText: x => String(x ?? ''), stepNumber: 1, batchStore: bs1, reading: r1}
+  )
+  const g1 = await executeKnowledgeGet(
+    {type: 'tool.knowledge-get', args: {batch: `@${f1.batchId}`, field: 'kb.other', direction: 'direction.out'}},
+    {kb, batchStore: bs1, reading: r1}
+  )
+  assert.equal(g1.status, 'found')
+  assert.equal(g1.items[0], '79')
+  assert.equal(g1.knowledgeFocus?.schemaSlot, 'atomic_number')
+
+  // Turn 2: elliptical follow-up "And of silver?" inheriting `schemaSlot: 'atomic_number'` (crossing over color `silver` in `basics`)
+  const r2 = readVisitorMessage('And of silver?', reader).parts[0] ?? []
+  const bs2 = new Map()
+  const f2 = await executeKnowledgeFind(
+    {type: 'tool.knowledge-find', args: {query: 'silver', source: 'knowledge.general'}},
+    {kb, resolveWireText: x => String(x ?? ''), stepNumber: 2, batchStore: bs2, reading: r2}
+  )
+  const history = [{turn: 0, calls: [{type: 'tool.knowledge-get', args: {field: 'kb.other'}}], outcomes: [g1]}]
+  const sessionState = {turnIndex: 1, knowledgeFocus: {...g1.knowledgeFocus, turn: 0}}
+  const g2 = await executeKnowledgeGet(
+    {type: 'tool.knowledge-get', args: {batch: `@${f2.batchId}`, field: 'kb.other', direction: 'direction.out'}},
+    {kb, batchStore: bs2, reading: r2, sessionState, history}
+  )
+  assert.equal(g2.status, 'found')
+  assert.deepEqual(g2.matchedSchemaSlots, ['atomic_number'])
+  assert.equal(g2.items[0], '47')
+  assert.equal(g2.knowledgeFocus?.schemaSlot, 'atomic_number')
+  assert.match(g2.reply, /atomic number.*47/i)
+
+  browserCat.close()
+})
