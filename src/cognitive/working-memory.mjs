@@ -9,6 +9,7 @@ import {wire, atom, ref, get} from '../vsa/wires.mjs'
 import {seed} from '../vsa/encoder.mjs'
 import {normalizeDialogueLabels, REASON_RELS, WM_SEM_CATS} from '../tools/menu.mjs'
 import {activeSessionFacts, unifiedActiveFacts, extractPreparedFactCandidates} from '../tools/session-facts.mjs'
+import {resolveKnowledgeFocusAnaphor} from '../tools/knowledge.mjs'
 import {solveReasonQuery, ensureReasonState, applyReasonAssert} from '../tools/reasoning.mjs'
 import {
   comparativeOf,
@@ -16,6 +17,7 @@ import {
   humanizeQuantity,
   humanizeNumber,
   lookupUnit,
+  parseNumberToken,
   parseClockTime,
   formatClockMinutes,
   parseEntityDesignator,
@@ -464,7 +466,42 @@ export async function retrieveFacts(sessionCtx, kb, partReading, history = []) {
   }
 
   const seenTerms = new Set()
-  for (const m of proj.nominalMentions) {
+  const focusResolvedEntities = []
+
+  // Resolve demonstrative focus anaphora ("that country", "this city" -> `sessionState.knowledgeFocus`, Opus §3.4)
+  if (sessionCtx.rawSessionState?.knowledgeFocus) {
+    for (const dem of proj.demonstrativeFocusNPs ?? []) {
+      const resolvedEnt = await resolveKnowledgeFocusAnaphor(dem.fullText, partReading, sessionCtx.rawSessionState, kb)
+      if (resolvedEnt) {
+        const cleanEnt = String(resolvedEnt).replace(/^(?:the|a|an)\s+/i, '').trim()
+        focusResolvedEntities.push({dem, entity: cleanEnt})
+        referents.push({
+          id: `wm.r${++rIdx}`,
+          spanLabel: dem.fullText,
+          normSpan: normKey(dem.fullText),
+          label: cleanEnt,
+          kind: 'focus.entity',
+          confidence: 'strong',
+          source: 'sessionState.knowledgeFocus'
+        })
+      }
+    }
+  }
+
+  const nominalQueue = [
+    ...focusResolvedEntities.map(fe => ({
+      kind: 'nominal',
+      text: fe.entity,
+      cleanText: fe.entity.toLowerCase(),
+      headLow: fe.dem.headNoun || '',
+      isCapitalized: /^[A-Z]/.test(fe.entity),
+      isProper: /^[A-Z]/.test(fe.entity),
+      fromFocusAnaphor: true
+    })),
+    ...proj.nominalMentions
+  ]
+
+  for (const m of nominalQueue) {
     if (m.kind !== 'nominal') continue
     const span = m.text
     const clean = stripLeadingArticles(m.cleanText || span)
@@ -1154,20 +1191,44 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
   }
   void compIndex
 
-  // 1b. Clock-Time + Duration Deduction (`9:15 + 40 minutes = 9:55`, `14:20 + 1 hour 15 minutes = 15:35` — Opus §3.4)
+  // 1b. Clock-Time + Duration Deduction (`9:15 + 40 minutes = 9:55`, `"starts at seven and lasts three hours" -> 10:00` — Opus §3.4)
   if (conclusions.length === 0) {
     const partClauses = extractReadingClauses(partReading)
     const clocks = [...(retrieved.clockTimes ?? [])]
     const durations = quantities.filter(q => q.scale === 'duration' && q.field !== 'stay')
 
+    const tryBareHourClock = rawText => {
+      const direct = parseClockTime(rawText)
+      if (direct) return direct
+      const hr = parseNumberToken(String(rawText ?? '').trim().toLowerCase().replace(/^at\s+/, ''))
+      if (hr !== null && Number.isInteger(hr) && hr >= 1 && hr <= 23) {
+        return parseClockTime(`${hr}:00`)
+      }
+      return null
+    }
+
+    for (const pf of [...(retrieved.preparedFacts ?? []), ...(retrieved.facts ?? [])]) {
+      if (pf.unit === 'clock' || pf.field === 'time') {
+        const clk = tryBareHourClock(pf.value)
+        if (clk && !clocks.some(c => c.clock.totalMinutes === clk.totalMinutes)) {
+          clocks.push({subject: pf.owner || pf.subject || 'start', field: 'time', clock: clk})
+        }
+      } else if (pf.field === 'duration') {
+        const q = parseQuantityPhrase(pf.value)
+        if (q && q.scale === 'duration' && !durations.some(d => d.value === q.value && d.unit === q.unit)) {
+          durations.push({subject: pf.owner || pf.subject || 'duration', field: 'duration', value: q.value, unit: q.unit, scale: 'duration', canonicalValue: q.canonicalValue, raw: pf.value})
+        }
+      }
+    }
+
     for (const cl of partClauses) {
       for (const comp of cl.complements) {
-        const clk = parseClockTime(comp.text)
+        const clk = comp.marker === 'at' ? tryBareHourClock(comp.text) : parseClockTime(comp.text)
         if (clk && !clocks.some(c => c.clock.totalMinutes === clk.totalMinutes)) {
           clocks.push({subject: cl.subjectNP?.rawText || 'start', field: 'time', clock: clk})
         } else if (!clk) {
           const q = parseQuantityPhrase(comp.text)
-          if (q && q.scale === 'duration' && !durations.some(d => d.raw === comp.text)) {
+          if (q && q.scale === 'duration' && !durations.some(d => d.value === q.value && d.unit === q.unit)) {
             durations.push({subject: cl.subjectNP?.rawText || 'duration', field: 'duration', value: q.value, unit: q.unit, scale: 'duration', canonicalValue: q.canonicalValue, raw: comp.text})
           }
         }
@@ -1212,8 +1273,37 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
     }
   }
 
-  // 1c. Story Delta Arithmetic Deduction (`bought/had N, ate/spent/gave M -> N - M left` — Opus §3.4)
-  if (conclusions.length === 0) {
+  // 1c. Multi-Turn & Multi-Clause Story Arithmetic Deduction + Mandatory `unused_quantity` Abstention (`Opus §3.4, §3.5`)
+  let hasUnusedQuantityDoubt = false
+  if (conclusions.length === 0 && isQuestion) {
+    const storyCalc = await deduceStoryArithmetic({
+      sessionState: retrieved.rawSessionState,
+      history,
+      partReading,
+      quantities,
+      kb
+    })
+    if (storyCalc?.isDoubt && storyCalc.kind === 'unused_quantity') {
+      hasUnusedQuantityDoubt = true
+      addDoubt({
+        id: `wm.d${doubts.length + 1}`,
+        kind: 'unused_quantity',
+        spanLabel: storyCalc.spanLabel || 'unused quantities',
+        candidates: storyCalc.candidates ?? [],
+        unusedNumbers: storyCalc.unusedNumbers ?? [],
+        reason: storyCalc.reason,
+        reply: storyCalc.reply
+      })
+    } else if (storyCalc) {
+      addConc({
+        id: `wm.c${conclusions.length + 1}`,
+        ...storyCalc
+      })
+    }
+  }
+
+  // 1d. Session-Quantity Delta Arithmetic Fallback (for multi-turn `sessionState.quantities` without `story` clauses)
+  if (conclusions.length === 0 && !hasUnusedQuantityDoubt) {
     const asksRemainingOrTotal =
       isQuestion &&
       (qSent?.howDegree === 'much' ||
@@ -1222,12 +1312,13 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
         proj.contentLemmas.some(l => l === 'leave' || l === 'remain' || l === 'total'))
 
     if (asksRemainingOrTotal) {
+      const qAskedU = (qSent?.contentLemmas ?? []).map(l => lookupUnit(l)).find(Boolean) ?? null
       const events = []
       for (const q of quantities) {
-        if (q.deltaSign === 1 || q.deltaSign === -1) {
+        if (q.deltaSign === 1 || q.deltaSign === -1 || (q.scale === 'duration' && q.field !== 'stay')) {
           events.push({
-            sign: q.deltaSign,
-            role: q.deltaRole,
+            sign: q.deltaSign || 1,
+            role: q.deltaRole || 'gain',
             value: q.value,
             unit: q.unit,
             countNoun: q.countNoun,
@@ -1236,58 +1327,44 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
           })
         }
       }
-      // Also inspect declarative story clauses inside `partReading` ("Kofi bought five pears and ate two. How many pears are left?")
-      const partClauses = extractReadingClauses(partReading)
-      let lastUnit = events.at(-1)?.unit || ''
-      let lastCountNoun = events.at(-1)?.countNoun || ''
-      let lastScale = events.at(-1)?.scale || 'amount'
-      for (const cl of partClauses) {
-        if (cl.form === 'interrogative') continue
-        const vp = kb?.verbSemanticProfile ? await kb.verbSemanticProfile(cl.verbLemma) : null
-        const dv = vp && vp.polarityDelta !== 0 ? {sign: vp.polarityDelta, role: vp.deltaRole} : null
-        if (!dv) continue
-        const numComp = cl.complements.find(c => !c.marker && parseQuantityPhrase(c.text)) || cl.complements.find(c => parseQuantityPhrase(c.text))
-        if (!numComp) continue
-        const pq = parseQuantityPhrase(numComp.text)
-        if (!pq) continue
-        const effUnit = pq.unit || (!pq.countNoun ? lastUnit : '')
-        const effCount = !effUnit ? pq.countNoun || lastCountNoun : ''
-        const effScale = pq.unit ? pq.scale : lastScale
-        if (effUnit) lastUnit = effUnit
-        if (effCount) lastCountNoun = effCount
-        if (pq.unit) lastScale = pq.scale
-        // Avoid double-counting if already in `quantities`
-        if (!quantities.some(q => q.deltaSign === dv.sign && q.value === pq.value)) {
-          events.push({
-            sign: dv.sign,
-            role: dv.role,
-            value: pq.value,
-            unit: effUnit,
-            countNoun: effCount,
-            scale: effScale,
-            label: numComp.text
-          })
-        }
-      }
 
-      if (events.length >= 2 && events.some(e => e.sign > 0) && events.some(e => e.sign < 0 || events.filter(x => x.role === 'gain').length >= 2)) {
+      if (events.length >= 2 && events.some(e => e.sign > 0)) {
         const anchor = events[0]
-        const compatible = events.filter(
-          e =>
-            (anchor.unit && (!e.unit || e.unit === anchor.unit)) ||
-            (!anchor.unit && (!e.countNoun || !anchor.countNoun || lemmaOf(e.countNoun) === lemmaOf(anchor.countNoun)))
-        )
-        if (compatible.length >= 2) {
+        const targetUnit =
+          qAskedU && anchor.scale && qAskedU.scale === anchor.scale ? qAskedU.unit : anchor.unit
+        const compatible = []
+        let hasIncompat = false
+        for (const ev of events) {
+          if (targetUnit && ev.unit && lookupUnit(ev.unit)) {
+            const conv = convertQuantity(ev.value, ev.unit, targetUnit)
+            if (conv === null) hasIncompat = true
+            else compatible.push({...ev, convValue: conv})
+          } else if (!targetUnit && (!ev.countNoun || !anchor.countNoun || lemmaOf(ev.countNoun) === lemmaOf(anchor.countNoun))) {
+            compatible.push({...ev, convValue: ev.value})
+          } else {
+            hasIncompat = true
+          }
+        }
+        if (hasIncompat) {
+          addDoubt({
+            id: `wm.d${doubts.length + 1}`,
+            kind: 'unused_quantity',
+            spanLabel: 'incompatible quantities',
+            candidates: events.map(e => String(e.label || e.value)),
+            reason: 'Stored quantities have incompatible units without a connecting rate.',
+            reply: "I can't safely combine those quantities because they measure incompatible units."
+          })
+        } else if (compatible.length >= 2) {
           let running = 0
           const stepParts = []
           for (const [idx, ev] of compatible.entries()) {
-            running += ev.sign * ev.value
+            running += ev.sign * ev.convValue
             const signedPrefix = idx === 0 ? '' : ev.sign < 0 ? '- ' : '+ '
-            stepParts.push(`${signedPrefix}${ev.value}`)
+            stepParts.push(`${signedPrefix}${ev.convValue}`)
           }
           const outVal = Math.round(running * 1e6) / 1e6
-          const outText = anchor.unit
-            ? humanizeQuantity(outVal, anchor.unit, {prose: false})
+          const outText = targetUnit
+            ? humanizeQuantity(outVal, targetUnit, {prose: false})
             : anchor.countNoun
               ? `${humanizeNumber(outVal)} ${Math.abs(outVal) === 1 ? lemmaOf(anchor.countNoun) : anchor.countNoun}`
               : humanizeNumber(outVal)
@@ -1295,14 +1372,14 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
             id: `wm.c${conclusions.length + 1}`,
             kind: 'story-arithmetic',
             verdict: 'value',
-            subjects: [anchor.unit || anchor.countNoun || 'total'],
-            subject: anchor.unit || anchor.countNoun || 'remaining',
+            subjects: [targetUnit || anchor.countNoun || 'total'],
+            subject: targetUnit || anchor.countNoun || 'remaining',
             rel: 'story_delta',
             answer: outText,
-            unit: anchor.unit || anchor.countNoun || '',
+            unit: targetUnit || anchor.countNoun || '',
             diff: outVal,
             scope: 'told',
-            summary: `${anchor.unit || anchor.countNoun || 'amount'} left remaining ${outText}`,
+            summary: `${targetUnit || anchor.countNoun || 'amount'} left remaining ${outText}`,
             shortAnswer: `${outText}.`,
             explanation: `${outText} (${stepParts.join(' ')} = ${outText}).`,
             sources: ['told', 'calculator'],
@@ -1310,19 +1387,6 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
           })
         }
       }
-    }
-  }
-
-  // 1d. Multi-Turn Story Arithmetic Deduction (unit-rate scaling, fractions, percentages, capacity ledgers & state equations)
-  if (conclusions.length === 0) {
-    const storyCalc = isQuestion
-      ? await deduceStoryArithmetic({sessionState: retrieved.rawSessionState, history, partReading, quantities, kb})
-      : null
-    if (storyCalc) {
-      addConc({
-        id: `wm.c${conclusions.length + 1}`,
-        ...storyCalc
-      })
     }
   }
 
@@ -2026,6 +2090,40 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
     const relConceptsInQ = kb?.relationConceptOf
       ? (await Promise.all(proj.contentLemmas.map(w => kb.relationConceptOf(w)))).filter(Boolean)
       : []
+    const focusRefs = (retrieved.referents ?? []).filter(r => r.kind === 'focus.entity' && r.label)
+    if (conclusions.length === 0 && hasWhWord && focusRefs.length > 0 && relConceptsInQ.length > 0) {
+      const fEnt = focusRefs[0].label
+      for (const rc of relConceptsInQ) {
+        const hitF = (retrieved.facts ?? []).find(
+          f => f.origin === 'public' && normKey(f.subject) === normKey(fEnt) && normKey(f.relation) === normKey(rc.concept)
+        )
+        if (hitF?.value) {
+          const sent =
+            rc.concept === 'capital'
+              ? `The capital of ${fEnt} is ${hitF.value}.`
+              : rc.concept === 'country'
+                ? `${fEnt} is in ${hitF.value}.`
+                : `${fEnt}: ${hitF.value}.`
+          addConc({
+            id: `wm.c${conclusions.length + 1}`,
+            kind: 'focus-knowledge',
+            verdict: 'value',
+            subjects: [fEnt, hitF.value],
+            subject: fEnt,
+            rel: rc.concept,
+            object: hitF.value,
+            answer: hitF.value,
+            scope: 'public',
+            summary: `${fEnt} ${rc.concept} ${hitF.value}`,
+            shortAnswer: sent,
+            explanation: sent,
+            sources: [hitF.source || 'knowledgeBase.places'],
+            premises: [`${focusRefs[0].spanLabel} = ${fEnt}`]
+          })
+          break
+        }
+      }
+    }
     if (conclusions.length === 0 && !retrieved.hasChoiceOptions && (relConceptsInQ.some(rc => rc.concept === 'antonym') || proj.quoteFrame?.asksAntonym)) {
       const antFacts = (retrieved.facts ?? []).filter(f => f.relation === 'antonym_of')
       if (antFacts.length > 0) {

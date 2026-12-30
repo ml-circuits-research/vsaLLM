@@ -521,8 +521,11 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
           return false
         }
       }
-      if (rootConcept === 'animal' && senses.some(s => Number(s.fields?.n ?? 1) <= 2 && s.fields?.supersense === 'noun.animal')) {
-        return true
+      if (rootConcept === 'animal' || rootConcept === 'domestic_animal') {
+        if (senses.length > 0 && primarySS && primarySS !== 'noun.animal') return false
+        if (rootConcept === 'animal' && senses.some(s => Number(s.fields?.n ?? 1) <= 2 && s.fields?.supersense === 'noun.animal')) {
+          return true
+        }
       }
       if (rootConcept === 'food_or_beverage') {
         if (
@@ -578,7 +581,14 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
         const curSenses = cur === clean ? senses : await lookupWordNetSenses(cur, {pos})
         const nextCandidates = []
 
-        for (const s of curSenses.slice(0, rootConcept === 'occupation' || rootConcept === 'person_or_group' ? 1 : 3)) {
+        const maxSensesAtHop =
+          rootConcept === 'occupation' ||
+          rootConcept === 'person_or_group' ||
+          rootConcept === 'animal' ||
+          rootConcept === 'domestic_animal'
+            ? 1
+            : 3
+        for (const s of curSenses.slice(0, maxSensesAtHop)) {
           if (
             rootConcept === 'occupation' &&
             s.fields?.supersense &&

@@ -3695,6 +3695,18 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
   if (op === 'time_add' || (op === 'add' && (oaTime?.kind === 'clock' || obTime?.kind === 'clock'))) {
     let oa = oaTime
     let ob = obTime
+    if (op === 'time_add' && !oa && ob?.kind === 'duration') {
+      const hrA = typeof aRaw === 'object' ? Number(aRaw.value) : parseNumberToken(aRaw)
+      if (hrA !== null && Number.isInteger(hrA) && hrA >= 0 && hrA <= 23) {
+        oa = {kind: 'clock', minutes: (hrA % 24) * 60, use12h: false, zeroPaddedHour: false}
+      }
+    } else if (op === 'time_add' && !ob && oa?.kind === 'duration') {
+      const hrB = typeof bRaw === 'object' ? Number(bRaw.value) : parseNumberToken(bRaw)
+      if (hrB !== null && Number.isInteger(hrB) && hrB >= 0 && hrB <= 23) {
+        oa = {kind: 'clock', minutes: (hrB % 24) * 60, use12h: false, zeroPaddedHour: false}
+        ob = oaTime
+      }
+    }
     if (oa?.kind === 'clock' && !ob) {
       const bareB = typeof bRaw === 'object' ? Number(bRaw.value) : parseNumberToken(bRaw)
       if (bareB !== null && Number.isFinite(bareB)) ob = {kind: 'duration', minutes: bareB}

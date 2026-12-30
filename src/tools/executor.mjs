@@ -351,7 +351,7 @@ export async function executeSelectedTool(
       }
       break
     case 'tool.knowledge-find':
-      outcome = await executeKnowledgeFind(call, {kb, resolveWireText, stepNumber, batchStore, reading})
+      outcome = await executeKnowledgeFind(call, {kb, resolveWireText, stepNumber, batchStore, reading, sessionState})
       break
     case 'tool.knowledge-get':
       outcome = executeKnowledgeGet(call, {kb, batchStore, reading, sessionState})

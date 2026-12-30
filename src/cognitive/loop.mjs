@@ -442,7 +442,28 @@ export function applyPartUpdatesToSessionState(prevState, {partCalls, partOutcom
       openQuestion = out.openQuestion
     }
     if (out.knowledgeFocus) {
-      knowledgeFocus = out.knowledgeFocus
+      knowledgeFocus = {...out.knowledgeFocus, turn: turnIndex}
+    } else if (
+      out.origin === 'tool.reason-render' &&
+      out.status === 'found' &&
+      Array.isArray(out.items) &&
+      out.items[0]?.scope === 'public' &&
+      out.items[0]?.answer
+    ) {
+      const it = out.items[0]
+      const ansEnt = String(it.answer ?? '').trim()
+      const relK = String(it.rel ?? '').trim()
+      knowledgeFocus = {
+        term: ansEnt || out.focus || '',
+        entity: ansEnt || out.focus || '',
+        kind: relK === 'country' ? 'country' : relK === 'capital' ? 'city' : relK || 'entity',
+        queriedTerm: String(it.subject ?? out.focus ?? '').trim(),
+        queriedKind: relK === 'country' ? 'city' : relK === 'capital' ? 'country' : 'entity',
+        field: relK ? `kb.${relK}` : 'kb.other',
+        value: ansEnt,
+        source: (out.sources ?? [])[0] || 'knowledge',
+        turn: turnIndex
+      }
     }
     if (out.talkUpdate) {
       talk = {...talk, ...out.talkUpdate}

@@ -54,3 +54,19 @@ Use the exact Cognitive Architecture vocabulary in all code, documentation, and 
 - Information stores: `knowledgeBase`, `sessionState`, `history`, `workingMemory`
 - Six-step loop: **1. Reading** → **2. Retrieval** ↔ **3. Deduction** → **4. Decision** (`vsaLLM`) → **5. Execution** → **6. Update**
 - Owner reports stay high-level in Cognitive Architecture terms (avoid internal file paths or low-level code identifiers unless explicitly requested).
+
+## 7. SOPLang Schema Discipline
+
+- Before adding or extending any `knowledgeBase`, `workingMemory`, or `Deduction` wire/atom type, inspect existing SOPLang schemas in `../sop-llm-dataset/schemas/common/worlds/*/schema.sop`, `wirevm.sop`, and `../soplang-nlu/schemas/*/schema.sop`.
+- Never duplicate an existing wire/record type under a second ad-hoc schema; when a genuinely new catalog domain or wire schema is approved by the owner, declare a coherent `closed=true` schema (such as `k.verbnet/schema.sop`), validate every record with `../soplang-nlu/lib/schema.mjs` and `SOPWorldInstance.fromSOP`, and reference catalog anchors by formal SOPLang wire IDs (`k.words.<word>.<pos>.<n>`, `k.verbnet.*`).
+- Keep `Deduction` typed atom predicate names (`is_a`, `has_prop`, `has_part`, `capable_of`, `at_loc`, `made_of`, `used_for`, `antonym_of`, `connected_to`, `reachable`, `neighbor_count`, `min_hops`, `min_weight`) coherent with existing SOPLang and `menu.mjs` relation conventions.
+
+## 8. Independent Review Trigger Protocol (Opus & Astra)
+
+Follow this exact 6-step sequence whenever opening an independent review round:
+1. **Commit & push all target repositories first:** verify `git status` is clean and record exact pushed commit SHAs across all touched repos.
+2. **Archive previous review files:** copy existing `../opus-review.md` and `../astra-review.md` into a git-ignored archive directory (`runs/reviews-archive/`) so historical feedback is preserved outside git.
+3. **Delete old review files (mandatory trigger signal):** delete `/home/salboaie/work/sopworlds/opus-review.md` and `/home/salboaie/work/sopworlds/astra-review.md`.
+4. **Write `responses.md` last:** write `/home/salboaie/work/sopworlds/responses.md` citing every pushed commit SHA, verification/benchmark tables, and specific questions for the reviewers.
+5. **Verify & notify:** confirm both old review files are absent on disk and notify the owner that the review trigger is live.
+6. **Freeze `main` during review:** keep `main` frozen until both fresh `opus-review.md` and `astra-review.md` arrive (do any parallel preparation only inside isolated git worktrees/branches).
