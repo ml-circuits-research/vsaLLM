@@ -14,7 +14,7 @@ import {
   JS_OP_SPECS
 } from './ir.mjs'
 
-export const JSMINIBRAIN_CONTRACT_VERSION = 'jsMiniBrain-v1'
+export const JSMINIBRAIN_CONTRACT_VERSION = 'jsMiniBrain-v2'
 
 export const JSMINIBRAIN_TOOLS = Object.freeze([
   'tool.js-fn-def',
@@ -61,6 +61,7 @@ const BASE_CLASSES = Object.freeze([
   'wm.js.deduction',
   'wm.js.doubt',
   'wm.js.summary',
+  'wm.js.state',
   ...JSMINIBRAIN_TOOLS,
   'vm.result',
   'host.rejection'
@@ -140,7 +141,23 @@ export const JSMINIBRAIN_EXTRA_WIRE_KEYS = Object.freeze([
   ['wm.js.summary', 'exampleCount', 'atom'],
   ['wm.js.summary', 'checkStatus', 'atom'],
   ['wm.js.summary', 'hasAmbiguity', 'atom'],
-  ['wm.js.summary', 'hasUnitMismatch', 'atom']
+  ['wm.js.summary', 'hasUnitMismatch', 'atom'],
+  ['wm.js.summary', 'phase', 'atom'],
+  ['wm.js.summary', 'paramProgress', 'atom'],
+  ['wm.js.summary', 'hasReturn', 'atom'],
+  ['wm.js.summary', 'counterexampleKind', 'atom'],
+  ['wm.js.state', 'phase', 'atom'],
+  ['wm.js.state', 'hasFnDef', 'atom'],
+  ['wm.js.state', 'paramProgress', 'atom'],
+  ['wm.js.state', 'nextParamSpec', 'ref'],
+  ['wm.js.state', 'expectedParamType', 'atom'],
+  ['wm.js.state', 'expectedReturnType', 'atom'],
+  ['wm.js.state', 'activeFn', 'ref'],
+  ['wm.js.state', 'openHelperFn', 'ref'],
+  ['wm.js.state', 'hasReturn', 'atom'],
+  ['wm.js.state', 'lastCheckStatus', 'atom'],
+  ['wm.js.state', 'counterexampleKind', 'atom'],
+  ['wm.js.state', 'isSubmitted', 'atom']
 ])
 
 async function sha256Json(value) {

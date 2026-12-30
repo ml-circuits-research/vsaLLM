@@ -1,26 +1,31 @@
-// Canonical Program Graph Decomposer, Replay Equivalence Verifier & Single-Mutation Repair Generator
-// (`src/jsminibrain/decompose.mjs`) — jsMiniBrain.md §1, §3, §4, §7.
+// Canonical Demand-Ordered Program Graph Decomposer, Replay Equivalence Verifier &
+// Multi-Wire Draft-Check-Repair Trajectory Generator (`src/jsminibrain/decompose.mjs`) — jsMiniBrain.md §1, §3, §4, §7.
 // Browser-safe ES module (zero `node:` imports, zero open-class word lists).
 //
-// 1. `decomposeProgramGraphToCalls(prog, {reading, includeCheckAndSubmit})`:
+// 1. `decomposeProgramGraphToCalls(prog, {reading, visibleExamples, includeCheckAndSubmit})`:
 //    Deterministically decomposes ANY verified `ProgramGraph` (or parsed SOPLang `js-ir` `.sop` circuit!)
-//    into its canonical sequence of typed `jsMiniBrain` tool calls (`tool.js-fn-def`, `tool.js-param-add`,
-//    `tool.js-literal-add`, `tool.js-node-add`, `tool.js-bind-arg`, `tool.js-run-checks`, `tool.js-submit`).
-// 2. `verifyDecompositionReplay(prog, examples, {reading})`:
+//    into a phase-consistent sequence of typed `jsMiniBrain` tool calls:
+//      - Step 1: `tool.js-fn-def(fnkind.entry, entryReturnType)`
+//      - Steps 2..K+1: `tool.js-param-add(fn.1, paramType_i, @spec.in*)` for all entry parameters
+//      - Demand-ordered body construction: emits `fn.1` expressions in topological order, defining any
+//        helper/closure `@fn.M` (`fn-def(helper)` -> `param-add` -> helper body -> helper `op.return`)
+//        right after its captured `fn.1` dependencies and right before its first consumer node!
+//      - Final verification & export: `tool.js-run-checks(fn.1)` -> `tool.js-submit(fn.1)`.
+// 2. `verifyDecompositionReplay(prog, allTests, {reading, visibleExamples})`:
 //    Replays the canonical edit sequence step-by-step through `executeJsMiniBrainTool` from a blank
-//    `sessionState` and verifies 100% behavioral equivalence (`preview` + `native JS` vs reference outputs).
-// 3. `generateSingleMutationRepairCases(prog, examples, {reading})`:
-//    Produces single-mutation repair trajectories (spoiling 1 operator, sort order, comparison, rank, or
-//    filter polarity on a passing training program, executing `tool.js-run-checks` so `workingMemory`
-//    captures the REAL intermediate & output mismatch wires, and labelling the exact repair tool + re-check + submit!).
+//    `sessionState` and verifies 100.00% 3-way behavioral equivalence (`SOPLang wires <-> readable JS <-> instrumented JS`).
+// 3. `generateDraftCheckRepairTrajectories` & `generateSingleMutationRepairCases`:
+//    Produces verified 1-to-3-wire draft-check-repair trajectories (where an imperfect draft fails `tool.js-run-checks`
+//    on a visible counterexample and repairs 1–3 wires before re-checking and submitting) and standalone
+//    continuation repair episodes!
 
 import {
   JS_CONST_DEFS,
   JS_CONST_BY_ID,
   parseProgramFromSop
 } from './ir.mjs'
-import {deepEqualValues} from './preview.mjs'
-import {runProgramChecks, runNativeExportOnInput} from './runner.mjs'
+import {deepEqualValues, classifyRuntimeType} from './preview.mjs'
+import {runProgramChecks} from './runner.mjs'
 import {
   createEmptyJsSessionState,
   buildJsMiniBrainWorkingMemory,
@@ -29,7 +34,6 @@ import {
   appendJsStepResultWires
 } from './loop.mjs'
 
-// Map exact primitive JS values to `const.*` structural handles when available.
 export function findConstPrimitiveHandle(val) {
   for (const c of JS_CONST_DEFS) {
     if (typeof val === 'number' && typeof c.value === 'number' && Object.is(val, c.value)) return c.id
@@ -50,23 +54,73 @@ export function findConstPrimitiveHandle(val) {
   return null
 }
 
-// Construct an arbitrary integer literal strictly from structural primitive constants (`const.0`, `const.1`, `const.2`, `const.10`, `const.neg1`)
-// via balanced decimal/binary arithmetic when the request text itself did not write that literal in a `code.span`!
+const RATIONAL_DENOMINATORS = Object.freeze([2, 4, 5, 8, 10, 16, 20, 25, 40, 50, 100, 125, 200, 250, 500, 1000, 10000])
+
+// Construct an integer or exact decimal literal from closed structural primitives (`const.0/1/2/3/10/100/neg1/half`)
+// when the request text itself did not write that literal in a `code.span`!
 function emitConstructedNumberNodes(numVal, fnId, nextNodeIdFn, outCalls, memoByNum) {
   const prim = findConstPrimitiveHandle(numVal)
   if (prim) return prim
   if (memoByNum.has(numVal)) return memoByNum.get(numVal)
 
-  if (Number.isInteger(numVal) && Math.abs(numVal) <= 1_000_000_000) {
+  if (typeof numVal === 'number' && Number.isFinite(numVal) && !Number.isInteger(numVal)) {
+    for (const den of RATIONAL_DENOMINATORS) {
+      const scaled = Math.round(numVal * den)
+      if (Math.abs(scaled / den - numVal) <= 1e-9 && Math.abs(scaled) <= 1_000_000_000) {
+        const numH = emitConstructedNumberNodes(scaled, fnId, nextNodeIdFn, outCalls, memoByNum)
+        const denH = emitConstructedNumberNodes(den, fnId, nextNodeIdFn, outCalls, memoByNum)
+        if (numH && denH) {
+          const divId = nextNodeIdFn()
+          outCalls.push({
+            type: 'tool.js-node-add',
+            args: {fn: fnId, op: 'op.arith_div', a: numH, b: denH, c: 'arg.none'}
+          })
+          memoByNum.set(numVal, divId)
+          return divId
+        }
+      }
+    }
+    return null
+  }
+
+  if (Number.isInteger(numVal) && Math.abs(numVal) <= 1_000_000_000_000) {
     if (numVal < 0) {
       const posH = emitConstructedNumberNodes(-numVal, fnId, nextNodeIdFn, outCalls, memoByNum)
+      if (!posH) return null
       const nid = nextNodeIdFn()
-      outCalls.push({type: 'tool.js-node-add', args: {fn: fnId, op: 'op.arith_neg', a: posH, b: 'arg.none', c: 'arg.none'}})
+      outCalls.push({
+        type: 'tool.js-node-add',
+        args: {fn: fnId, op: 'op.arith_neg', a: posH, b: 'arg.none', c: 'arg.none'}
+      })
       memoByNum.set(numVal, nid)
       return nid
     }
     if (numVal < 10) {
-      // Binary decomposition: `2 * q + r` (`<= 4` steps for `3..9`)
+      // Compact decomposition using `const.3`, `const.2`, `const.1`
+      if (numVal === 4) {
+        const nid = nextNodeIdFn()
+        outCalls.push({type: 'tool.js-node-add', args: {fn: fnId, op: 'op.arith_add', a: 'const.2', b: 'const.2', c: 'arg.none'}})
+        memoByNum.set(numVal, nid)
+        return nid
+      }
+      if (numVal === 5) {
+        const nid = nextNodeIdFn()
+        outCalls.push({type: 'tool.js-node-add', args: {fn: fnId, op: 'op.arith_add', a: 'const.3', b: 'const.2', c: 'arg.none'}})
+        memoByNum.set(numVal, nid)
+        return nid
+      }
+      if (numVal === 6) {
+        const nid = nextNodeIdFn()
+        outCalls.push({type: 'tool.js-node-add', args: {fn: fnId, op: 'op.arith_mul', a: 'const.3', b: 'const.2', c: 'arg.none'}})
+        memoByNum.set(numVal, nid)
+        return nid
+      }
+      if (numVal === 9) {
+        const nid = nextNodeIdFn()
+        outCalls.push({type: 'tool.js-node-add', args: {fn: fnId, op: 'op.arith_mul', a: 'const.3', b: 'const.3', c: 'arg.none'}})
+        memoByNum.set(numVal, nid)
+        return nid
+      }
       const q = Math.floor(numVal / 2)
       const r = numVal % 2
       const qH = emitConstructedNumberNodes(q, fnId, nextNodeIdFn, outCalls, memoByNum)
@@ -81,7 +135,23 @@ function emitConstructedNumberNodes(numVal, fnId, nextNodeIdFn, outCalls, memoBy
       memoByNum.set(numVal, addId)
       return addId
     }
-    // Base-10 decomposition: `10 * q + r`
+    if (numVal >= 100) {
+      // Base-100 decomposition (`100 * q + r`) halves step count on multi-digit integers
+      const q = Math.floor(numVal / 100)
+      const r = numVal % 100
+      const qH = emitConstructedNumberNodes(q, fnId, nextNodeIdFn, outCalls, memoByNum)
+      const mulId = nextNodeIdFn()
+      outCalls.push({type: 'tool.js-node-add', args: {fn: fnId, op: 'op.arith_mul', a: qH, b: 'const.100', c: 'arg.none'}})
+      if (r === 0) {
+        memoByNum.set(numVal, mulId)
+        return mulId
+      }
+      const rH = emitConstructedNumberNodes(r, fnId, nextNodeIdFn, outCalls, memoByNum)
+      const addId = nextNodeIdFn()
+      outCalls.push({type: 'tool.js-node-add', args: {fn: fnId, op: 'op.arith_add', a: mulId, b: rH, c: 'arg.none'}})
+      memoByNum.set(numVal, addId)
+      return addId
+    }
     const q = Math.floor(numVal / 10)
     const r = numVal % 10
     const qH = emitConstructedNumberNodes(q, fnId, nextNodeIdFn, outCalls, memoByNum)
@@ -100,14 +170,13 @@ function emitConstructedNumberNodes(numVal, fnId, nextNodeIdFn, outCalls, memoBy
   return null
 }
 
-// Construct a short ASCII string literal from character codes (`op.from_char_code` + `op.combine_concat`) when absent from `reading.codeSpans`.
 function emitConstructedStringNodes(strVal, fnId, nextNodeIdFn, outCalls, memoByNum, memoByStr) {
   const prim = findConstPrimitiveHandle(strVal)
   if (prim) return prim
   if (memoByStr.has(strVal)) return memoByStr.get(strVal)
   const chars = [...String(strVal)]
   if (chars.length === 0) return 'const.empty_str'
-  if (chars.length > 16) return null
+  if (chars.length > 32) return null
   const charHandles = []
   for (const ch of chars) {
     const cPrim = findConstPrimitiveHandle(ch)
@@ -123,25 +192,32 @@ function emitConstructedStringNodes(strVal, fnId, nextNodeIdFn, outCalls, memoBy
     const cpH = emitConstructedNumberNodes(cp, fnId, nextNodeIdFn, outCalls, memoByNum)
     if (!cpH) return null
     const chNode = nextNodeIdFn()
-    outCalls.push({type: 'tool.js-node-add', args: {fn: fnId, op: 'op.from_char_code', a: cpH, b: 'arg.none', c: 'arg.none'}})
+    outCalls.push({
+      type: 'tool.js-node-add',
+      args: {fn: fnId, op: 'op.from_char_code', a: cpH, b: 'arg.none', c: 'arg.none'}
+    })
     memoByStr.set(ch, chNode)
     charHandles.push(chNode)
   }
   let acc = charHandles[0]
   for (let i = 1; i < charHandles.length; i++) {
     const catNode = nextNodeIdFn()
-    outCalls.push({type: 'tool.js-node-add', args: {fn: fnId, op: 'op.combine_concat', a: acc, b: charHandles[i], c: 'arg.none'}})
+    outCalls.push({
+      type: 'tool.js-node-add',
+      args: {fn: fnId, op: 'op.combine_concat', a: acc, b: charHandles[i], c: 'arg.none'}
+    })
     acc = catNode
   }
   memoByStr.set(strVal, acc)
   return acc
 }
 
-// Deterministically decompose a `ProgramGraph` (or `js-ir` `.sop` text) into executable `jsMiniBrain` calls!
+// Deterministically decompose a `ProgramGraph` (or `js-ir` `.sop` text) into phase-aligned `jsMiniBrain` calls!
 export function decomposeProgramGraphToCalls(
   progOrSop,
   {
     reading = null,
+    visibleExamples = null,
     includeCheckAndSubmit = true,
     hasVisibleExamples = true
   } = {}
@@ -151,6 +227,11 @@ export function decomposeProgramGraphToCalls(
   if ((prog.nodes ?? []).some(n => !n.deleted && n.isNative)) {
     return {ok: false, reason: 'contains_native_node', calls: []}
   }
+
+  const activeEx =
+    visibleExamples ??
+    ((reading?.examples?.length ?? 0) > 0 ? reading.examples : [])
+  const ex0 = activeEx?.[0] ?? null
 
   const calls = []
   const fnRemap = new Map()
@@ -164,40 +245,60 @@ export function decomposeProgramGraphToCalls(
   let simNodeSeq = 1
   const nextNodeIdFn = () => `node.${simNodeSeq++}`
 
-  // 1. Declare all functions up front (`tool.js-fn-def`) so mutual recursion & helper references are in scope!
-  for (const fn of prog.functions) {
-    const newFnId = `fn.${simFnSeq++}`
-    fnRemap.set(fn.id, newFnId)
+  const entryFn = prog.functions[0]
+  const fnById = new Map(prog.functions.map(f => [f.id, f]))
+  const activeNodes = (prog.nodes ?? []).filter(n => !n.deleted)
+  const nodesByFn = new Map()
+  for (const f of prog.functions) {
+    nodesByFn.set(f.id, activeNodes.filter(n => n.fnId === f.id))
+  }
+  const entryNodeMap = new Map((nodesByFn.get(entryFn.id) ?? []).map(n => [n.id, n]))
+
+  // Infer entry returnType & parameter types aligned with `summarizeProgramObligations` in `loop.mjs`
+  const entryReturnType =
+    entryFn.returnType && entryFn.returnType !== 'type.any'
+      ? entryFn.returnType
+      : ex0 && ex0.output !== undefined
+        ? classifyRuntimeType(ex0.output)
+        : reading?.specOut?.ptype || 'type.any'
+
+  // 1. Step 1: ALWAYS define entry function `fn.1` first!
+  const newEntryFnId = `fn.${simFnSeq++}`
+  fnRemap.set(entryFn.id, newEntryFnId)
+  calls.push({
+    type: 'tool.js-fn-def',
+    args: {
+      kind: 'fnkind.entry',
+      returnType: entryReturnType
+    }
+  })
+
+  // 2. Steps 2..K+1: ALWAYS declare entry parameters of `fn.1` in index order!
+  const entryParams = (prog.params ?? [])
+    .filter(p => p.fnId === entryFn.id)
+    .sort((a, b) => a.index - b.index)
+  for (let idx = 0; idx < entryParams.length; idx++) {
+    const p = entryParams[idx]
+    const newVarId = `var.${simVarSeq++}`
+    paramRemap.set(p.id, newVarId)
+    const hintSpan = reading?.specInputs?.[idx]?.id ?? 'arg.none'
+    const ptype =
+      p.ptype && p.ptype !== 'type.any'
+        ? p.ptype
+        : ex0 && Array.isArray(ex0.inputs) && idx < ex0.inputs.length
+          ? classifyRuntimeType(ex0.inputs[idx])
+          : reading?.specInputs?.[idx]?.ptype || 'type.any'
     calls.push({
-      type: 'tool.js-fn-def',
+      type: 'tool.js-param-add',
       args: {
-        kind: fn.kind || 'fnkind.entry',
-        returnType: fn.returnType || 'type.any'
+        fn: newEntryFnId,
+        ptype,
+        hint: hintSpan
       }
     })
   }
 
-  // 2. Declare parameters per function in index order (`tool.js-param-add`)
-  for (const fn of prog.functions) {
-    const newFnId = fnRemap.get(fn.id)
-    const fParams = (prog.params ?? []).filter(p => p.fnId === fn.id).sort((a, b) => a.index - b.index)
-    for (const p of fParams) {
-      const newVarId = `var.${simVarSeq++}`
-      paramRemap.set(p.id, newVarId)
-      const hintSpan =
-        reading?.specInputs?.[p.index]?.id ?? 'arg.none'
-      calls.push({
-        type: 'tool.js-param-add',
-        args: {
-          fn: newFnId,
-          ptype: p.ptype || 'type.any',
-          hint: hintSpan
-        }
-      })
-    }
-  }
-
-  // Index any `code.span` literals available in `reading` by value so `tool.js-literal-add` or `@code.*` binds directly!
+  // Index `code.span` literals available in `reading`
   const readingSpanByValue = []
   for (const sp of reading?.codeSpans ?? []) {
     if (sp.parsedOk) {
@@ -205,12 +306,96 @@ export function decomposeProgramGraphToCalls(
     }
   }
 
-  // 3. Emit nodes per function in dependency order (`tool.js-literal-add` / `tool.js-node-add`)
-  for (const fn of prog.functions) {
-    const newFnId = fnRemap.get(fn.id)
-    const fnNodes = (prog.nodes ?? []).filter(n => !n.deleted && n.fnId === fn.id)
-    const memoByNum = new Map()
-    const memoByStr = new Map()
+  // Detect any mutually recursive helper pairs (rare; pre-declared only when a cycle between helpers exists)
+  const helperGraph = new Map()
+  for (const hFn of prog.functions.slice(1)) {
+    const deps = new Set()
+    for (const hn of nodesByFn.get(hFn.id) ?? []) {
+      for (const sk of ['a', 'b', 'c']) {
+        const r = hn.args[sk]
+        if (r && r !== hFn.id && fnById.has(r) && r !== entryFn.id) deps.add(r)
+      }
+    }
+    helperGraph.set(hFn.id, deps)
+  }
+  const helperReaches = (src, dst, seen = new Set()) => {
+    if (src === dst) return true
+    if (seen.has(src)) return false
+    seen.add(src)
+    for (const nxt of helperGraph.get(src) ?? []) {
+      if (helperReaches(nxt, dst, seen)) return true
+    }
+    return false
+  }
+  const mutuallyRecursiveHelpers = new Set()
+  for (const h1 of prog.functions.slice(1)) {
+    for (const h2 of helperGraph.get(h1.id) ?? []) {
+      if (helperReaches(h2, h1.id)) {
+        mutuallyRecursiveHelpers.add(h1.id)
+        mutuallyRecursiveHelpers.add(h2)
+      }
+    }
+  }
+  for (const mhId of mutuallyRecursiveHelpers) {
+    const mh = fnById.get(mhId)
+    const newId = `fn.${simFnSeq++}`
+    fnRemap.set(mhId, newId)
+    calls.push({
+      type: 'tool.js-fn-def',
+      args: {kind: 'fnkind.helper', returnType: mh.returnType || 'type.any'}
+    })
+    const hParams = (prog.params ?? []).filter(p => p.fnId === mhId).sort((a, b) => a.index - b.index)
+    for (const p of hParams) {
+      const nv = `var.${simVarSeq++}`
+      paramRemap.set(p.id, nv)
+      calls.push({
+        type: 'tool.js-param-add',
+        args: {fn: newId, ptype: p.ptype || 'type.any', hint: 'arg.none'}
+      })
+    }
+  }
+
+  const emittedHelperBodies = new Set()
+  const emittingHelpersInProgress = new Set()
+  const memoNumByFn = new Map()
+  const memoStrByFn = new Map()
+  const getMemoNum = fid => {
+    if (!memoNumByFn.has(fid)) memoNumByFn.set(fid, new Map())
+    return memoNumByFn.get(fid)
+  }
+  const getMemoStr = fid => {
+    if (!memoStrByFn.has(fid)) memoStrByFn.set(fid, new Map())
+    return memoStrByFn.get(fid)
+  }
+
+  function emitSingleNode(n, targetNewFnId) {
+    if (nodeRemap.has(n.id)) return {ok: true, handle: nodeRemap.get(n.id)}
+
+    // First ensure any in-function node dependencies or captured `entryFn` node dependencies are emitted!
+    for (const sk of ['a', 'b', 'c']) {
+      const depH = n.args[sk]
+      if (!depH || depH === 'arg.none') continue
+      if (entryNodeMap.has(depH) && !nodeRemap.has(depH)) {
+        const er = emitSingleNode(entryNodeMap.get(depH), newEntryFnId)
+        if (!er.ok) return er
+      } else if (n.fnId !== entryFn.id) {
+        const sameFnNode = (nodesByFn.get(n.fnId) ?? []).find(x => x.id === depH)
+        if (sameFnNode && !nodeRemap.has(depH)) {
+          const sr = emitSingleNode(sameFnNode, targetNewFnId)
+          if (!sr.ok) return sr
+        }
+      }
+      // If operand is an unemitted helper function, emit that helper function completely on demand right now!
+      if (
+        fnById.has(depH) &&
+        depH !== entryFn.id &&
+        !emittedHelperBodies.has(depH) &&
+        !emittingHelpersInProgress.has(depH)
+      ) {
+        const hr = emitHelperFunctionComplete(depH)
+        if (!hr.ok) return hr
+      }
+    }
 
     const resolveOperand = rawH => {
       if (!rawH || rawH === 'arg.none') return {ok: true, handle: 'arg.none'}
@@ -222,11 +407,9 @@ export function decomposeProgramGraphToCalls(
 
       const litObj = prog.literals?.[rawH]
       if (litObj) {
-        // a) Structural primitive constant (`0, 1, 2, -1, 10, true, false, null, "", " ", [], {}`)
         const prim = findConstPrimitiveHandle(litObj.value)
         if (prim) return {ok: true, handle: prim}
 
-        // b) Exact `code.span` present in `reading` -> bind via `tool.js-literal-add` into `@lit.K`!
         if (reading?.codeSpans?.some(s => s.spanId === rawH && s.parsedOk)) {
           const newLitId = `lit.${simLitSeq++}`
           calls.push({
@@ -247,14 +430,25 @@ export function decomposeProgramGraphToCalls(
           return {ok: true, handle: newLitId}
         }
 
-        // c) Construct integer or short string from smaller primitive units (`jsMiniBrain.md §3`:
-        //    "Permit the model to build fresh names and literals from smaller units when the request supplies no suitable reference.")
-        if (typeof litObj.value === 'number' && Number.isInteger(litObj.value)) {
-          const builtNum = emitConstructedNumberNodes(litObj.value, newFnId, nextNodeIdFn, calls, memoByNum)
+        if (typeof litObj.value === 'number' && Number.isFinite(litObj.value)) {
+          const builtNum = emitConstructedNumberNodes(
+            litObj.value,
+            targetNewFnId,
+            nextNodeIdFn,
+            calls,
+            getMemoNum(targetNewFnId)
+          )
           if (builtNum) return {ok: true, handle: builtNum}
         }
         if (typeof litObj.value === 'string') {
-          const builtStr = emitConstructedStringNodes(litObj.value, newFnId, nextNodeIdFn, calls, memoByNum, memoByStr)
+          const builtStr = emitConstructedStringNodes(
+            litObj.value,
+            targetNewFnId,
+            nextNodeIdFn,
+            calls,
+            getMemoNum(targetNewFnId),
+            getMemoStr(targetNewFnId)
+          )
           if (builtStr) return {ok: true, handle: builtStr}
         }
         return {ok: false, reason: `unconstructible_literal:${rawH}=${JSON.stringify(litObj.value)}`}
@@ -263,40 +457,104 @@ export function decomposeProgramGraphToCalls(
       return {ok: false, reason: `unresolved_operand:${rawH}`}
     }
 
-    for (const n of fnNodes) {
-      const ra = resolveOperand(n.args.a)
-      if (!ra.ok) return {ok: false, reason: ra.reason, calls: []}
-      const rb = resolveOperand(n.args.b)
-      if (!rb.ok) return {ok: false, reason: rb.reason, calls: []}
-      const rc = resolveOperand(n.args.c)
-      if (!rc.ok) return {ok: false, reason: rc.reason, calls: []}
+    const ra = resolveOperand(n.args.a)
+    if (!ra.ok) return ra
+    const rb = resolveOperand(n.args.b)
+    if (!rb.ok) return rb
+    const rc = resolveOperand(n.args.c)
+    if (!rc.ok) return rc
 
-      const newNodeId = nextNodeIdFn()
-      nodeRemap.set(n.id, newNodeId)
+    const newNodeId = nextNodeIdFn()
+    nodeRemap.set(n.id, newNodeId)
+    calls.push({
+      type: 'tool.js-node-add',
+      args: {
+        fn: targetNewFnId,
+        op: n.op,
+        a: ra.handle,
+        b: rb.handle,
+        c: rc.handle
+      }
+    })
+    return {ok: true, handle: newNodeId}
+  }
+
+  function emitHelperFunctionComplete(hFnId) {
+    if (emittedHelperBodies.has(hFnId)) return {ok: true}
+    emittingHelpersInProgress.add(hFnId)
+
+    // Pre-emit any `entryFn` nodes captured by `hFnId` so they are in scope before `hFnId` begins!
+    for (const hn of nodesByFn.get(hFnId) ?? []) {
+      for (const sk of ['a', 'b', 'c']) {
+        const r = hn.args[sk]
+        if (r && entryNodeMap.has(r) && !nodeRemap.has(r)) {
+          const er = emitSingleNode(entryNodeMap.get(r), newEntryFnId)
+          if (!er.ok) return er
+        }
+      }
+    }
+
+    const hFn = fnById.get(hFnId)
+    let newHelperId = fnRemap.get(hFnId)
+    if (!newHelperId) {
+      newHelperId = `fn.${simFnSeq++}`
+      fnRemap.set(hFnId, newHelperId)
       calls.push({
-        type: 'tool.js-node-add',
+        type: 'tool.js-fn-def',
         args: {
-          fn: newFnId,
-          op: n.op,
-          a: ra.handle,
-          b: rb.handle,
-          c: rc.handle
+          kind: 'fnkind.helper',
+          returnType: hFn.returnType || 'type.any'
         }
       })
+      const hParams = (prog.params ?? []).filter(p => p.fnId === hFnId).sort((a, b) => a.index - b.index)
+      for (const p of hParams) {
+        const nv = `var.${simVarSeq++}`
+        paramRemap.set(p.id, nv)
+        calls.push({
+          type: 'tool.js-param-add',
+          args: {
+            fn: newHelperId,
+            ptype: p.ptype || 'type.any',
+            hint: 'arg.none'
+          }
+        })
+      }
+    }
+
+    for (const hn of nodesByFn.get(hFnId) ?? []) {
+      const r = emitSingleNode(hn, newHelperId)
+      if (!r.ok) return r
+    }
+
+    emittingHelpersInProgress.delete(hFnId)
+    emittedHelperBodies.add(hFnId)
+    return {ok: true}
+  }
+
+  // 3. Emit entry function `fn.1` body nodes (which demand-emits any referenced helpers!)
+  for (const en of nodesByFn.get(entryFn.id) ?? []) {
+    const r = emitSingleNode(en, newEntryFnId)
+    if (!r.ok) return {ok: false, reason: r.reason, calls: []}
+  }
+
+  // Emit any remaining pre-declared mutually recursive helper bodies
+  for (const mhId of mutuallyRecursiveHelpers) {
+    if (!emittedHelperBodies.has(mhId)) {
+      const r = emitHelperFunctionComplete(mhId)
+      if (!r.ok) return {ok: false, reason: r.reason, calls: []}
     }
   }
 
   if (includeCheckAndSubmit) {
-    const entryFnId = fnRemap.get(prog.functions[0].id) || 'fn.1'
     if (hasVisibleExamples) {
       calls.push({
         type: 'tool.js-run-checks',
-        args: {fn: entryFnId}
+        args: {fn: newEntryFnId}
       })
     }
     calls.push({
       type: 'tool.js-submit',
-      args: {fn: entryFnId}
+      args: {fn: newEntryFnId}
     })
   }
 
@@ -308,7 +566,7 @@ export function decomposeProgramGraphToCalls(
   }
 }
 
-// Replay decomposed tool calls step-by-step through `executeJsMiniBrainTool` and verify 100% behavioral equivalence!
+// Replay decomposed tool calls step-by-step through `executeJsMiniBrainTool` and verify 100% 3-way equivalence!
 export async function verifyDecompositionReplay(
   progOrSop,
   allTests = [],
@@ -321,6 +579,7 @@ export async function verifyDecompositionReplay(
   const visEx = visibleExamples ?? allTests.slice(0, Math.min(2, allTests.length))
   const decomp = decomposeProgramGraphToCalls(progOrSop, {
     reading,
+    visibleExamples: visEx,
     includeCheckAndSubmit: true,
     hasVisibleExamples: visEx.length > 0
   })
@@ -347,7 +606,14 @@ export async function verifyDecompositionReplay(
     const call = decomp.calls[i]
     const knownIds = encoded
       ? new Set(encoded.enc.handles.filter(Boolean))
-      : new Set(['arg.none', ...JS_CONST_DEFS.map(c => c.id), ...Object.keys(state.program.literals), ...state.program.functions.map(f => f.id), ...state.program.params.map(p => p.id), ...state.program.nodes.map(n => n.id)])
+      : new Set([
+          'arg.none',
+          ...JS_CONST_DEFS.map(c => c.id),
+          ...Object.keys(state.program.literals),
+          ...state.program.functions.map(f => f.id),
+          ...state.program.params.map(p => p.id),
+          ...state.program.nodes.map(n => n.id)
+        ])
     const res = await executeJsMiniBrainTool(call, {
       stepNumber: i + 1,
       sessionState: state,
@@ -372,9 +638,9 @@ export async function verifyDecompositionReplay(
     return {ok: false, stage: 'missing_submission', reason: 'no_submitted_code'}
   }
 
-  // Verify 100% behavioral equivalence + preview-vs-native parity on ALL tests!
+  // Verify 100.00% 3-way behavioral equivalence (`SOPLang wires <-> clean readable JS <-> instrumented JS`) on ALL tests!
   const fullCheck = runProgramChecks(state.program, allTests)
-  if (fullCheck.status !== 'all_passed' || !fullCheck.previewNativeParity) {
+  if (fullCheck.status !== 'all_passed' || !fullCheck.previewNativeParity || !fullCheck.readableJsParity) {
     return {
       ok: false,
       stage: 'behavioral_verification',
@@ -382,19 +648,21 @@ export async function verifyDecompositionReplay(
       passedCount: fullCheck.passedCount,
       failedCount: fullCheck.failedCount,
       previewNativeParity: fullCheck.previewNativeParity,
-      firstFailure: fullCheck.exampleResults.find(r => !r.passed) ?? null
+      readableJsParity: fullCheck.readableJsParity,
+      firstFailure: fullCheck.exampleResults.find(r => !r.passed || !r.parityOk) ?? null
     }
   }
 
   return {
     ok: true,
-    decisionCount: decomp.calls.length + 1, // +1 for final STOP
+    decisionCount: decomp.calls.length + 1,
     calls: decomp.calls,
     replayedProgram: state.program,
     submittedCode: state.submittedCode,
     submittedSop: state.submittedSop,
     passedTests: fullCheck.passedCount,
-    previewNativeParity: fullCheck.previewNativeParity
+    previewNativeParity: fullCheck.previewNativeParity,
+    readableJsParity: fullCheck.readableJsParity
   }
 }
 
@@ -405,15 +673,20 @@ const OP_MUTATION_PAIRS = Object.freeze([
   ['op.arith_sub', 'op.arith_add'],
   ['op.arith_mul', 'op.arith_add'],
   ['op.arith_idiv', 'op.arith_sub'],
+  ['op.arith_mod', 'op.arith_idiv'],
   ['op.cmp_lt', 'op.cmp_gt'],
-  ['op.cmp_lte', 'op.cmp_gt'],
+  ['op.cmp_lte', 'op.cmp_lt'],
   ['op.cmp_gt', 'op.cmp_lt'],
-  ['op.cmp_gte', 'op.cmp_lt'],
+  ['op.cmp_gte', 'op.cmp_gt'],
   ['op.cmp_eq', 'op.cmp_neq'],
   ['op.cmp_neq', 'op.cmp_eq'],
+  ['op.logic_and', 'op.logic_or'],
+  ['op.logic_or', 'op.logic_and'],
   ['op.agg_max', 'op.agg_min'],
   ['op.agg_min', 'op.agg_max'],
   ['op.agg_sum', 'op.agg_product'],
+  ['op.agg_every', 'op.agg_some'],
+  ['op.agg_some', 'op.agg_every'],
   ['op.filter_keep', 'op.filter_reject'],
   ['op.filter_reject', 'op.filter_keep'],
   ['op.str_upper', 'op.str_lower'],
@@ -423,33 +696,51 @@ const OP_MUTATION_PAIRS = Object.freeze([
   ['op.math_max2', 'op.math_min2'],
   ['op.math_min2', 'op.math_max2'],
   ['op.math_floor', 'op.math_ceil'],
-  ['op.math_ceil', 'op.math_floor']
+  ['op.math_ceil', 'op.math_floor'],
+  ['op.combine_intersect', 'op.combine_union'],
+  ['op.combine_union', 'op.combine_intersect'],
+  ['op.combine_append', 'op.combine_prepend']
 ])
 
 const ARG_MUTATION_PAIRS = Object.freeze([
   ['const.1', 'const.2'],
   ['const.2', 'const.1'],
+  ['const.2', 'const.3'],
+  ['const.3', 'const.2'],
   ['const.0', 'const.1'],
   ['const.1', 'const.0'],
   ['const.true', 'const.false'],
   ['const.false', 'const.true']
 ])
 
-// Generate verified single-mutation execution-feedback repair trajectories (`jsMiniBrain.md §4 & §7.6`)!
-// Spoils 1 operator or constant argument on a passing decomposed call sequence, verifies that `tool.js-run-checks`
-// genuinely observes a failure on visible examples (`failedCount >= 1`, not infinite timeout), and appends:
-//   `tool.js-replace-op` / `tool.js-replace-arg` -> `tool.js-run-checks` (`all_passed`) -> `tool.js-submit`!
-export async function generateSingleMutationRepairCases(
+const NON_COMMUTATIVE_BINARY_OPS = new Set([
+  'op.arith_sub',
+  'op.arith_div',
+  'op.arith_idiv',
+  'op.arith_mod',
+  'op.arith_pow',
+  'op.cmp_lt',
+  'op.cmp_lte',
+  'op.cmp_gt',
+  'op.cmp_gte',
+  'op.combine_diff',
+  'op.str_starts_with',
+  'op.str_ends_with'
+])
+
+// Generate verified 1-to-3-wire Draft -> Check (counterexample failure) -> Repair -> Check (pass) -> Submit trajectories!
+export async function generateDraftCheckRepairTrajectories(
   progOrSop,
   visibleExamples,
   {
     reading = null,
-    maxVariants = 2
+    maxVariants = 3
   } = {}
 ) {
   if (!Array.isArray(visibleExamples) || visibleExamples.length === 0) return []
   const baseDecomp = decomposeProgramGraphToCalls(progOrSop, {
     reading,
+    visibleExamples,
     includeCheckAndSubmit: false,
     hasVisibleExamples: true
   })
@@ -459,7 +750,6 @@ export async function generateSingleMutationRepairCases(
   const entryFnId = 'fn.1'
   const variants = []
 
-  // Track which `@node.K` each `tool.js-node-add` creates
   let nodeCounter = 0
   const nodeAddSites = []
   for (let idx = 0; idx < constructionCalls.length; idx++) {
@@ -470,77 +760,157 @@ export async function generateSingleMutationRepairCases(
     }
   }
 
-  // Candidate 1: single operator mutation (`tool.js-replace-op`)
+  const opCandidates = []
   for (const site of nodeAddSites) {
-    if (variants.length >= maxVariants) break
     const origOp = site.call.args.op
     const pair = OP_MUTATION_PAIRS.find(([from]) => from === origOp)
-    if (!pair) continue
-    const spoiledOp = pair[1]
+    if (pair) opCandidates.push({site, origOp, spoiledOp: pair[1]})
+  }
 
-    const spoiledCalls = constructionCalls.map((c, idx) =>
-      idx === site.callIdx ? {type: c.type, args: {...c.args, op: spoiledOp}} : c
-    )
-    const repairCall = {
-      type: 'tool.js-replace-op',
-      args: {target: site.nodeId, op: origOp}
+  const argCandidates = []
+  for (const site of nodeAddSites) {
+    if (site.call.args.op === 'op.return') continue
+    for (const sk of ['a', 'b', 'c']) {
+      const origArg = site.call.args[sk]
+      const argPair = ARG_MUTATION_PAIRS.find(([from]) => from === origArg)
+      if (argPair) {
+        argCandidates.push({site, slotKey: sk, origArg, spoiledArg: argPair[1]})
+      }
     }
+  }
 
+  // Collect balanced draft-check-repair variants across 1-wire (`replace-op`, `replace-arg`)
+  // and 2-wire (`swap-args-2wire`, `compound-op-and-arg-2wire`) bug classes!
+  const perClassCap = Math.max(1, Math.ceil(maxVariants / 3))
+
+  // 1. Single-operator draft bug (`replace-op`)
+  let opAdded = 0
+  for (const cand of opCandidates) {
+    if (variants.length >= maxVariants || opAdded >= perClassCap) break
+    const spoiledCalls = constructionCalls.map((c, idx) =>
+      idx === cand.site.callIdx ? {type: c.type, args: {...c.args, op: cand.spoiledOp}} : c
+    )
+    const repairCalls = [{type: 'tool.js-replace-op', args: {target: cand.site.nodeId, op: cand.origOp}}]
     const fullCalls = [
       ...spoiledCalls,
       {type: 'tool.js-run-checks', args: {fn: entryFnId}},
-      repairCall,
+      ...repairCalls,
       {type: 'tool.js-run-checks', args: {fn: entryFnId}},
       {type: 'tool.js-submit', args: {fn: entryFnId}}
     ]
-
     const verified = await verifyRepairTrajectory(fullCalls, visibleExamples, reading)
     if (verified.ok) {
+      opAdded++
       variants.push({
         mutationKind: 'replace-op',
-        targetNodeId: site.nodeId,
-        spoiledOp,
-        repairedOp: origOp,
+        repairSteps: 1,
+        targetNodeId: cand.site.nodeId,
+        spoiledOp: cand.spoiledOp,
+        repairedOp: cand.origOp,
         calls: fullCalls,
         failedObservedCount: verified.firstCheckFailed
       })
     }
   }
 
-  // Candidate 2: single constant/rank/base-case argument mutation (`tool.js-replace-arg`)
+  // 2. Single-argument off-by-one / polarity draft bug (`replace-arg`)
+  let argAdded = 0
+  for (const cand of argCandidates) {
+    if (variants.length >= maxVariants || argAdded >= perClassCap) break
+    const spoiledCalls = constructionCalls.map((c, idx) =>
+      idx === cand.site.callIdx ? {type: c.type, args: {...c.args, [cand.slotKey]: cand.spoiledArg}} : c
+    )
+    const repairCalls = [
+      {
+        type: 'tool.js-replace-arg',
+        args: {target: cand.site.nodeId, slot: `slot.${cand.slotKey}`, value: cand.origArg}
+      }
+    ]
+    const fullCalls = [
+      ...spoiledCalls,
+      {type: 'tool.js-run-checks', args: {fn: entryFnId}},
+      ...repairCalls,
+      {type: 'tool.js-run-checks', args: {fn: entryFnId}},
+      {type: 'tool.js-submit', args: {fn: entryFnId}}
+    ]
+    const verified = await verifyRepairTrajectory(fullCalls, visibleExamples, reading)
+    if (verified.ok) {
+      argAdded++
+      variants.push({
+        mutationKind: 'replace-arg',
+        repairSteps: 1,
+        targetNodeId: cand.site.nodeId,
+        slot: `slot.${cand.slotKey}`,
+        spoiledArg: cand.spoiledArg,
+        repairedArg: cand.origArg,
+        calls: fullCalls,
+        failedObservedCount: verified.firstCheckFailed
+      })
+    }
+  }
+
+  // 3. 2-wire non-commutative operand swap (`a <-> b` on `sub`, `idiv`, `mod`, `<`, `>`, `diff`)
   for (const site of nodeAddSites) {
     if (variants.length >= maxVariants) break
-    if (site.call.args.op === 'op.return') continue
-    for (const sk of ['a', 'b', 'c']) {
-      if (variants.length >= maxVariants) break
-      const origArg = site.call.args[sk]
-      const argPair = ARG_MUTATION_PAIRS.find(([from]) => from === origArg)
-      if (!argPair) continue
-      const spoiledArg = argPair[1]
+    const op = site.call.args.op
+    const a = site.call.args.a
+    const b = site.call.args.b
+    if (!NON_COMMUTATIVE_BINARY_OPS.has(op) || !a || !b || a === 'arg.none' || b === 'arg.none' || a === b) {
+      continue
+    }
+    const spoiledCalls = constructionCalls.map((c, idx) =>
+      idx === site.callIdx ? {type: c.type, args: {...c.args, a: b, b: a}} : c
+    )
+    const repairCalls = [
+      {type: 'tool.js-replace-arg', args: {target: site.nodeId, slot: 'slot.a', value: a}},
+      {type: 'tool.js-replace-arg', args: {target: site.nodeId, slot: 'slot.b', value: b}}
+    ]
+    const fullCalls = [
+      ...spoiledCalls,
+      {type: 'tool.js-run-checks', args: {fn: entryFnId}},
+      ...repairCalls,
+      {type: 'tool.js-run-checks', args: {fn: entryFnId}},
+      {type: 'tool.js-submit', args: {fn: entryFnId}}
+    ]
+    const verified = await verifyRepairTrajectory(fullCalls, visibleExamples, reading)
+    if (verified.ok) {
+      variants.push({
+        mutationKind: 'swap-args-2wire',
+        repairSteps: 2,
+        targetNodeId: site.nodeId,
+        calls: fullCalls,
+        failedObservedCount: verified.firstCheckFailed
+      })
+    }
+  }
 
-      const spoiledCalls = constructionCalls.map((c, idx) =>
-        idx === site.callIdx ? {type: c.type, args: {...c.args, [sk]: spoiledArg}} : c
-      )
-      const repairCall = {
-        type: 'tool.js-replace-arg',
-        args: {target: site.nodeId, slot: `slot.${sk}`, value: origArg}
-      }
+  // 4. 2-wire compound draft bug (1 wrong operator + 1 wrong constant argument on distinct nodes)
+  if (variants.length < maxVariants && opCandidates.length > 0 && argCandidates.length > 0) {
+    const oc = opCandidates[0]
+    const ac = argCandidates.find(x => x.site.callIdx !== oc.site.callIdx)
+    if (ac) {
+      const spoiledCalls = constructionCalls.map((c, idx) => {
+        if (idx === oc.site.callIdx) return {type: c.type, args: {...c.args, op: oc.spoiledOp}}
+        if (idx === ac.site.callIdx) return {type: c.type, args: {...c.args, [ac.slotKey]: ac.spoiledArg}}
+        return c
+      })
+      const repairCalls = [
+        {type: 'tool.js-replace-op', args: {target: oc.site.nodeId, op: oc.origOp}},
+        {type: 'tool.js-replace-arg', args: {target: ac.site.nodeId, slot: `slot.${ac.slotKey}`, value: ac.origArg}}
+      ]
       const fullCalls = [
         ...spoiledCalls,
         {type: 'tool.js-run-checks', args: {fn: entryFnId}},
-        repairCall,
+        ...repairCalls,
         {type: 'tool.js-run-checks', args: {fn: entryFnId}},
         {type: 'tool.js-submit', args: {fn: entryFnId}}
       ]
-
       const verified = await verifyRepairTrajectory(fullCalls, visibleExamples, reading)
       if (verified.ok) {
         variants.push({
-          mutationKind: 'replace-arg',
-          targetNodeId: site.nodeId,
-          slot: `slot.${sk}`,
-          spoiledArg,
-          repairedArg: origArg,
+          mutationKind: 'compound-op-and-arg-2wire',
+          repairSteps: 2,
+          targetNodeId: `${oc.site.nodeId}+${ac.site.nodeId}`,
           calls: fullCalls,
           failedObservedCount: verified.firstCheckFailed
         })
@@ -549,6 +919,22 @@ export async function generateSingleMutationRepairCases(
   }
 
   return variants
+}
+
+// Single-mutation repair generator (used for held-out single-mutation repair suite & continuation episodes)
+export async function generateSingleMutationRepairCases(
+  progOrSop,
+  visibleExamples,
+  {
+    reading = null,
+    maxVariants = 2
+  } = {}
+) {
+  const all = await generateDraftCheckRepairTrajectories(progOrSop, visibleExamples, {
+    reading,
+    maxVariants: maxVariants + 2
+  })
+  return all.filter(v => v.repairSteps === 1).slice(0, maxVariants)
 }
 
 async function verifyRepairTrajectory(calls, visibleExamples, reading) {
@@ -590,7 +976,6 @@ async function verifyRepairTrajectory(calls, visibleExamples, reading) {
     if (call.type === 'tool.js-run-checks') {
       checkIdx++
       if (checkIdx === 1) {
-        // First check MUST fail with real mismatch (`failed`) and NOT interrupt/hang
         if (res.outcome.checkStatus !== 'failed' || !(res.outcome.failedCount >= 1)) return {ok: false}
         firstCheckFailed = res.outcome.failedCount
       } else if (checkIdx === 2) {

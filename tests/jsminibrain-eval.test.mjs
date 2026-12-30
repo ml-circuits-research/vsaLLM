@@ -111,7 +111,7 @@ test('stageJsMiniBrainWebBundle stages standalone bundle without Node-only modul
       policyArchivePath: existsSync(soupArchive) ? soupArchive : null
     })
     assert.equal(manifest.application, 'jsMiniBrain')
-    assert.equal(manifest.contractVersion, 'jsMiniBrain-v1')
+    assert.equal(manifest.contractVersion, 'jsMiniBrain-v2')
     assert(existsSync(join(targetDir, 'index.html')))
     assert(existsSync(join(targetDir, 'worker.mjs')))
     assert(existsSync(join(targetDir, 'app.mjs')))

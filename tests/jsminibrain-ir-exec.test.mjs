@@ -65,7 +65,7 @@ test('kb-code.mjs derives degree->radian unit mismatch + bridging formula and pr
 test('jsMiniBrain menu compiles cleanly and standalone bootstrap policy runs with successive argument conditioning', async () => {
   const config = await compileJsMiniBrainMenu()
   assert.equal(config.mode, 'jsMiniBrain')
-  assert.equal(config.contractVersion, 'jsMiniBrain-v1')
+  assert.equal(config.contractVersion, 'jsMiniBrain-v2')
   assert.equal(config.argConditioning, 'successive')
   assert(config.ops.includes('tool.js-node-add'))
   assert(config.ops.includes('tool.js-replace-op'))

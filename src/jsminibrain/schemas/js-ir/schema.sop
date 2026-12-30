@@ -12,7 +12,7 @@
 # sources: jsMiniBrain.md Revision 4 (30 December 2026); hand-core 1
 # license: MIT
 
-@js-ir core.module name=js-ir version=1 exports=module exports=fn exports=param exports=const_prim exports=literal exports=node exports=native exports=return exports=code_span exports=spec_in exports=spec_out exports=spec_constraint exports=spec_ex exports=check exports=trace exports=mismatch exports=wm_deduction exports=wm_doubt exports=wm_summary exports=tool_fn_def exports=tool_param_add exports=tool_literal_add exports=tool_node_add exports=tool_native_add exports=tool_bind_arg exports=tool_replace_arg exports=tool_replace_op exports=tool_wrap_branch exports=tool_delete_node exports=tool_knowledge_find exports=tool_knowledge_get exports=tool_run_checks exports=tool_ask exports=tool_submit
+@js-ir core.module name=js-ir version=2 exports=module exports=fn exports=param exports=const_prim exports=literal exports=node exports=native exports=return exports=code_span exports=spec_in exports=spec_out exports=spec_constraint exports=spec_ex exports=check exports=trace exports=mismatch exports=wm_deduction exports=wm_doubt exports=wm_summary exports=wm_state exports=tool_fn_def exports=tool_param_add exports=tool_literal_add exports=tool_node_add exports=tool_native_add exports=tool_bind_arg exports=tool_replace_arg exports=tool_replace_op exports=tool_wrap_branch exports=tool_delete_node exports=tool_knowledge_find exports=tool_knowledge_get exports=tool_run_checks exports=tool_ask exports=tool_submit
 
 # Abstract base types for static reference checking across values and inquiry targets.
 @js-ir.about_ref core.type of=js-ir.about_ref closed=true
@@ -137,6 +137,24 @@
 @js-ir.wm_summary.check_status core.slot of=js-ir.wm_summary key=check_status kind=atom required=true present=true
 @js-ir.wm_summary.has_ambiguity core.slot of=js-ir.wm_summary key=has_ambiguity enum=true enum=false required=true present=true
 @js-ir.wm_summary.has_unit_mismatch core.slot of=js-ir.wm_summary key=has_unit_mismatch enum=true enum=false required=true present=true
+@js-ir.wm_summary.phase core.slot of=js-ir.wm_summary key=phase kind=atom
+@js-ir.wm_summary.param_progress core.slot of=js-ir.wm_summary key=param_progress kind=atom
+@js-ir.wm_summary.has_return core.slot of=js-ir.wm_summary key=has_return enum=true enum=false
+@js-ir.wm_summary.counterexample_kind core.slot of=js-ir.wm_summary key=counterexample_kind kind=atom
+
+@js-ir.wm_state core.type of=js-ir.wm_state closed=true content=phase
+@js-ir.wm_state.phase core.slot of=js-ir.wm_state key=phase kind=atom required=true present=true
+@js-ir.wm_state.has_fn_def core.slot of=js-ir.wm_state key=has_fn_def enum=true enum=false required=true present=true
+@js-ir.wm_state.param_progress core.slot of=js-ir.wm_state key=param_progress kind=atom required=true present=true
+@js-ir.wm_state.next_param_spec core.slot of=js-ir.wm_state key=next_param_spec kind=ref type=js-ir.about_ref
+@js-ir.wm_state.expected_param_type core.slot of=js-ir.wm_state key=expected_param_type kind=atom required=true present=true
+@js-ir.wm_state.expected_return_type core.slot of=js-ir.wm_state key=expected_return_type kind=atom required=true present=true
+@js-ir.wm_state.active_fn core.slot of=js-ir.wm_state key=active_fn kind=ref type=js-ir.fn
+@js-ir.wm_state.open_helper_fn core.slot of=js-ir.wm_state key=open_helper_fn kind=ref type=js-ir.fn
+@js-ir.wm_state.has_return core.slot of=js-ir.wm_state key=has_return enum=true enum=false required=true present=true
+@js-ir.wm_state.last_check_status core.slot of=js-ir.wm_state key=last_check_status kind=atom required=true present=true
+@js-ir.wm_state.counterexample_kind core.slot of=js-ir.wm_state key=counterexample_kind kind=atom required=true present=true
+@js-ir.wm_state.is_submitted core.slot of=js-ir.wm_state key=is_submitted enum=true enum=false required=true present=true
 
 # 4. Edit, check, and repair tool call wires (`tool.js-*`)
 @js-ir.tool_fn_def core.type of=js-ir.tool_fn_def closed=true content=kind

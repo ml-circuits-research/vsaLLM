@@ -23,9 +23,11 @@ import {
   applyProgramEdit,
   buildProgramStateWires,
   serializeProgramToSop,
+  findReturnNode,
   findUnfilledHoles
 } from './ir.mjs'
 import {exportProgramToJavaScript} from './exporter.mjs'
+import {classifyRuntimeType} from './preview.mjs'
 import {runProgramChecks} from './runner.mjs'
 import {createCodeKnowledgeBase} from './kb-code.mjs'
 
@@ -45,6 +47,160 @@ export function createEmptyJsSessionState({modulePath = 'src/solution.mjs', expo
 
 export function createEmptyJsHistory() {
   return []
+}
+
+// Compute de-lexicalized construction-phase & pending-obligation attributes from `sessionState` + `reading`
+// (strictly 100% model integrity: pure structured summary of live program & specification state, zero raw text, zero scripted calls!).
+export function summarizeProgramObligations(
+  sessionState,
+  reading,
+  activeExamples = [],
+  knownIds = null
+) {
+  const prog = sessionState?.program ?? createEmptyProgramGraph()
+  const entryFn = prog.functions?.[0] ?? null
+  const hasFnDef = Boolean(entryFn)
+  const holes = findUnfilledHoles(prog)
+
+  // Expected entry arity & parameter types from structured examples (`@ex.*`) or specification wires (`@spec.in*`)
+  const ex0 = activeExamples?.[0] ?? null
+  const specInputs = reading?.specInputs ?? []
+  const expectedEntryArity =
+    ex0 && Array.isArray(ex0.inputs)
+      ? ex0.inputs.length
+      : specInputs.length > 0
+        ? specInputs.length
+        : 1
+
+  const entryParams = entryFn ? (prog.params ?? []).filter(p => p.fnId === entryFn.id) : []
+  const declaredEntryParams = entryParams.length
+
+  // Check if any helper function currently lacks an `op.return` node
+  let openHelper = null
+  for (let i = (prog.functions?.length ?? 0) - 1; i >= 1; i--) {
+    const hFn = prog.functions[i]
+    if (!findReturnNode(prog, hFn.id)) {
+      openHelper = hFn
+      break
+    }
+  }
+  const openHelperParams = openHelper ? (prog.params ?? []).filter(p => p.fnId === openHelper.id).length : 0
+
+  let paramProgress = 'no_fn'
+  if (hasFnDef) {
+    if (openHelper && openHelperParams === 0) {
+      paramProgress = 'need_helper_param'
+    } else if (!openHelper && declaredEntryParams < expectedEntryArity) {
+      paramProgress = 'need_entry_param'
+    } else {
+      paramProgress = 'params_ready'
+    }
+  }
+
+  let nextParamSpec = 'arg.none'
+  let expectedParamType = 'type.any'
+  if (paramProgress === 'need_entry_param') {
+    const candSpec = specInputs[declaredEntryParams]
+    if (candSpec?.id && (!knownIds || knownIds.has(candSpec.id))) {
+      nextParamSpec = candSpec.id
+    }
+    if (ex0 && Array.isArray(ex0.inputs) && declaredEntryParams < ex0.inputs.length) {
+      expectedParamType = classifyRuntimeType(ex0.inputs[declaredEntryParams])
+    } else if (candSpec?.ptype) {
+      expectedParamType = candSpec.ptype
+    }
+  }
+
+  let expectedReturnType = 'type.any'
+  if (ex0 && ex0.output !== undefined) {
+    expectedReturnType = classifyRuntimeType(ex0.output)
+  } else if (reading?.specOut?.ptype) {
+    expectedReturnType = reading.specOut.ptype
+  }
+
+  const hasEntryReturn = Boolean(entryFn && findReturnNode(prog, entryFn.id))
+  const lastCheckStatus = prog.lastCheck?.status || 'unchecked'
+  const isSubmitted = Boolean(sessionState?.submittedFnId)
+
+  let counterexampleKind = 'none'
+  const mis0 = prog.lastCheck?.mismatches?.[0] ?? null
+  if (mis0) {
+    if (mis0.kind === 'scalar_mismatch') {
+      counterexampleKind =
+        mis0.orderHint === 'negated'
+          ? 'scalar_negated'
+          : mis0.actualSign === 'too_small'
+            ? 'scalar_too_small'
+            : 'scalar_too_large'
+    } else if (mis0.kind === 'list_elements_mismatch') {
+      counterexampleKind = mis0.orderHint === 'reversed_order' ? 'list_reversed' : 'list_elements'
+    } else if (mis0.kind === 'list_length_mismatch') {
+      counterexampleKind = mis0.actualSign === 'shorter' ? 'list_shorter' : 'list_longer'
+    } else if (mis0.kind === 'value_mismatch' && (mis0.actualSign === 'true' || mis0.actualSign === 'false')) {
+      counterexampleKind = mis0.actualSign === 'true' ? 'bool_true_expected_false' : 'bool_false_expected_true'
+    } else {
+      counterexampleKind = mis0.kind || 'value_mismatch'
+    }
+  }
+
+  let phase = 'need_entry_fn'
+  if (!hasFnDef) {
+    phase = 'need_entry_fn'
+  } else if (isSubmitted) {
+    phase = 'submitted_done'
+  } else if (openHelper) {
+    phase = openHelperParams === 0 ? 'need_helper_params' : 'build_helper_body'
+  } else if (declaredEntryParams < expectedEntryArity) {
+    phase = 'need_entry_params'
+  } else if (!hasEntryReturn) {
+    phase = 'build_entry_body'
+  } else if (holes.length > 0) {
+    phase = 'fill_open_holes'
+  } else if (lastCheckStatus === 'failed') {
+    phase = 'repair_counterexample'
+  } else if (activeExamples.length > 0 && lastCheckStatus === 'unchecked') {
+    phase = 'need_check'
+  } else {
+    phase = 'ready_to_submit'
+  }
+
+  const safeFnRef = fnObj =>
+    fnObj?.id && (!knownIds || knownIds.has(fnObj.id)) ? fnObj.id : 'arg.none'
+
+  return {
+    holes,
+    phase,
+    hasFnDef,
+    paramProgress,
+    nextParamSpec,
+    expectedParamType,
+    expectedReturnType,
+    activeFnRef: safeFnRef(openHelper ?? entryFn),
+    openHelperRef: safeFnRef(openHelper),
+    hasEntryReturn,
+    lastCheckStatus,
+    counterexampleKind,
+    isSubmitted
+  }
+}
+
+export function buildObligationStateWire(wireId, ob) {
+  return wire(
+    wireId,
+    'wm.js.state',
+    atom('phase', ob.phase),
+    atom('hasFnDef', ob.hasFnDef ? 'true' : 'false'),
+    atom('paramProgress', ob.paramProgress),
+    ref('nextParamSpec', ob.nextParamSpec),
+    atom('expectedParamType', ob.expectedParamType),
+    atom('expectedReturnType', ob.expectedReturnType),
+    ref('activeFn', ob.activeFnRef),
+    ref('openHelperFn', ob.openHelperRef),
+    atom('hasReturn', ob.hasEntryReturn ? 'true' : 'false'),
+    atom('lastCheckStatus', ob.lastCheckStatus),
+    atom('counterexampleKind', ob.counterexampleKind),
+    atom('isSubmitted', ob.isSubmitted ? 'true' : 'false')
+  )
 }
 
 export async function buildJsMiniBrainWorkingMemory({
@@ -70,30 +226,40 @@ export async function buildJsMiniBrainWorkingMemory({
     }
   }
 
-  const holes = findUnfilledHoles(prog)
-  const checkStatus = prog.lastCheck?.status || 'unchecked'
+  const knownInitIds = new Set([
+    'arg.none',
+    ...(prog.functions ?? []).map(f => f.id),
+    ...((reading?.wires ?? []).map(w => w.id))
+  ])
+  const ob = summarizeProgramObligations(sessionState, reading, activeExamples, knownInitIds)
   const hasUnitMismatch = kbResult.deductions.some(d => d.kind === 'unit_mismatch')
   const hasAmbiguity = kbResult.ambiguities.length > 0
 
   const summaryWire = wire(
     'wm.summary',
     'wm.js.summary',
-    atom('hasProgram', prog.functions.length > 0 ? 'true' : 'false'),
+    atom('hasProgram', ob.hasFnDef ? 'true' : 'false'),
     atom('fnCount', String(prog.functions.length)),
-    atom('holeCount', String(holes.length)),
+    atom('holeCount', String(ob.holes.length)),
     atom('exampleCount', String(activeExamples.length)),
-    atom('checkStatus', checkStatus),
+    atom('checkStatus', ob.lastCheckStatus),
     atom('hasAmbiguity', hasAmbiguity ? 'true' : 'false'),
-    atom('hasUnitMismatch', hasUnitMismatch ? 'true' : 'false')
+    atom('hasUnitMismatch', hasUnitMismatch ? 'true' : 'false'),
+    atom('phase', ob.phase),
+    atom('paramProgress', ob.paramProgress),
+    atom('hasReturn', ob.hasEntryReturn ? 'true' : 'false'),
+    atom('counterexampleKind', ob.counterexampleKind)
   )
+  const initStateWire = buildObligationStateWire('wm.state.s0', ob)
 
   return {
     activeExamples,
-    holes,
+    holes: ob.holes,
+    obligations: ob,
     retrievedRecords: kbResult.retrievedRecords,
     deductions: kbResult.deductions,
     ambiguities: kbResult.ambiguities,
-    summaryWires: [summaryWire],
+    summaryWires: [summaryWire, initStateWire],
     selectableWires: kbResult.kbWires
   }
 }
@@ -282,12 +448,22 @@ export async function executeJsMiniBrainTool(
       )
     )
 
+    const nextSessionState = {
+      ...sessionState,
+      program: nextProg,
+      submittedFnId: null
+    }
+    const postKnown = new Set([...knownCircuitIds, ...emitWires.map(w => w.id)])
+    const postOb = summarizeProgramObligations(
+      nextSessionState,
+      reading,
+      workingMemory?.activeExamples ?? sessionState.examples ?? [],
+      postKnown
+    )
+    emitWires.push(buildObligationStateWire(`wm.state.${stepTag}`, postOb))
+
     return {
-      nextSessionState: {
-        ...sessionState,
-        program: nextProg,
-        submittedFnId: null
-      },
+      nextSessionState,
       wires: emitWires,
       outcome: {
         status: 'ok',
@@ -425,12 +601,17 @@ export async function executeJsMiniBrainTool(
       )
     }
 
+    const nextSessionState = {
+      ...sessionState,
+      program: nextProg,
+      examples
+    }
+    const postKnown = new Set([...knownCircuitIds, ...stepWires.map(w => w.id)])
+    const postOb = summarizeProgramObligations(nextSessionState, reading, examples, postKnown)
+    stepWires.push(buildObligationStateWire(`wm.state.${stepTag}`, postOb))
+
     return {
-      nextSessionState: {
-        ...sessionState,
-        program: nextProg,
-        examples
-      },
+      nextSessionState,
       wires: stepWires,
       outcome: {
         status: 'ok',
@@ -509,17 +690,27 @@ export async function executeJsMiniBrainTool(
         : `Program exported (${prog.lastCheck.passedCount}/${prog.lastCheck.passedCount + prog.lastCheck.failedCount} visible checks passed).`
       : 'Program exported (not yet tested on visible examples).'
 
+    const nextSessionState = {
+      ...sessionState,
+      submittedFnId: fnId,
+      submittedProgram: cloneProgramGraph(prog),
+      submittedCode: exported.code,
+      submittedInstrumentedCode: exportedInst.code,
+      submittedSop: sopText,
+      openQuestion: null
+    }
+    const postKnown = new Set([...knownCircuitIds, resWire.id])
+    const postOb = summarizeProgramObligations(
+      nextSessionState,
+      reading,
+      workingMemory?.activeExamples ?? sessionState.examples ?? [],
+      postKnown
+    )
+    const stateWire = buildObligationStateWire(`wm.state.${stepTag}`, postOb)
+
     return {
-      nextSessionState: {
-        ...sessionState,
-        submittedFnId: fnId,
-        submittedProgram: cloneProgramGraph(prog),
-        submittedCode: exported.code,
-        submittedInstrumentedCode: exportedInst.code,
-        submittedSop: sopText,
-        openQuestion: null
-      },
-      wires: [resWire],
+      nextSessionState,
+      wires: [resWire, stateWire],
       outcome: {
         status: 'ok',
         tool,
