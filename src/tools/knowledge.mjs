@@ -178,9 +178,22 @@ export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumbe
     }
   }
 
-  const res = await kb.find(query, source)
+  const res = typeof kb.findAcrossDomains === 'function'
+    ? await kb.findAcrossDomains(query, source)
+    : await kb.find(query, source)
+  const resolvedSource = res.source || source
+  const resolvedDomain = res.resolvedDomain || resolvedSource.replace(/^knowledge\./, '')
+  const crossDomainFallback = Boolean(res.crossDomainFallback && resolvedSource !== source)
   const batchId = `batch.t${stepNumber}`
-  const stored = {...res, query, source, batchId}
+  const stored = {
+    ...res,
+    query,
+    source: resolvedSource,
+    requestedSource: source,
+    resolvedDomain,
+    crossDomainFallback,
+    batchId
+  }
   batchStore.set(batchId, stored)
   // Also allow legacy `batch.N` and `@bN` shorthand lookup
   batchStore.set(`batch.${stepNumber}`, stored)
@@ -193,7 +206,10 @@ export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumbe
       total: 0,
       batchId,
       query,
-      source,
+      source: resolvedSource,
+      requestedSource: source,
+      resolvedDomain,
+      crossDomainFallback,
       origin: 'tool.knowledge-find'
     }
   }
@@ -204,22 +220,34 @@ export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumbe
       total: 0,
       batchId,
       query,
-      source,
+      source: resolvedSource,
+      requestedSource: source,
+      resolvedDomain,
+      crossDomainFallback,
       origin: 'tool.knowledge-find',
       reply: `I don't know — I don't have a public record for “${query}” in ${source.replace(/^knowledge\./, '')}.`
     }
+  }
+  const resolutions = []
+  if (focusResolved && focusResolved !== rawQuery) {
+    resolutions.push({slot: 'query', from: rawQuery, to: focusResolved, evidence: 'strong:session-knowledge-focus-anaphora'})
+  }
+  if (crossDomainFallback) {
+    resolutions.push({slot: 'source', from: source, to: resolvedSource, evidence: 'strong:cross-domain-kb-priority'})
   }
   return {
     status: 'found',
     count: res.total,
     total: res.total,
     matched: res.matched,
+    minPriority: Number.isFinite(res.minPriority) ? res.minPriority : undefined,
     batchId,
     query,
-    ...(focusResolved && focusResolved !== rawQuery
-      ? {resolutions: [{slot: 'query', from: rawQuery, to: focusResolved, evidence: 'strong:session-knowledge-focus-anaphora'}]}
-      : {}),
-    source,
+    ...(resolutions.length ? {resolutions} : {}),
+    source: resolvedSource,
+    requestedSource: source,
+    resolvedDomain,
+    crossDomainFallback,
     items: res.records,
     origin: 'tool.knowledge-find'
   }

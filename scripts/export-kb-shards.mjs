@@ -1,18 +1,26 @@
-// Export compact gzipped JSON domain shards (`assets/knowledge/<domain>.json.gz`) for browser Chat (`vsaLLM-proposal.md` §3 & §7).
+// Export compact gzipped JSON domain shards for browser Chat (`vsaLLM-proposal.md` §3 & §7).
 // Reads the sourced SQLite catalog read-only (`sop-llm-dataset/worlds/common/catalog` or fallback path),
-// strips unused multi-script/telemetry `*_source` columns and diagram flags, and writes lazy-loadable
-// gzipped domain shards matching `openNodeCatalog` query ranking 100%.
+// strips unused multi-script/telemetry `*_source` columns and diagram flags, and emits:
+//   - v1 monolithic `<domain>.json.gz` when compressed size <= `--bucket-threshold-bytes` (default 2 MB)
+//   - v2 bucket-indexed shard set (`<domain>.index.json.gz` + `<domain>-b00..b63.json.gz`) when > threshold,
+//     with per-bucket sorted FNV-1a 32-bit hash presence filters so misses trigger 0 bucket fetches.
+// Guarantees 100% identical query ranking with `openNodeCatalog`.
 
 import {createHash} from 'node:crypto'
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join, resolve} from 'node:path'
 import {gunzipSync, gzipSync} from 'node:zlib'
 import {DatabaseSync} from 'node:sqlite'
 import {parseSopRecord} from '../src/kb/catalog-node.mjs'
+import {KB_BUCKET_COUNT, fnv1a32} from '../src/kb/catalog-browser.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = existsSync(resolve(ROOT, '../wireVM-webmeet'))
+  ? resolve(ROOT, '..')
+  : resolve(ROOT, '../..')
+
+export const DEFAULT_BUCKET_THRESHOLD_BYTES = 2 * 1024 * 1024
 
 export const BROWSER_KB_DOMAINS = Object.freeze([
   'places',
@@ -27,6 +35,34 @@ export const BROWSER_KB_DOMAINS = Object.freeze([
 const DROP_RECORD_FIELDS = new Set(['core.source', 'drawing', 'named'])
 
 const sha256 = buf => createHash('sha256').update(buf).digest('hex')
+
+function padBucket(b) {
+  return String(b).padStart(2, '0')
+}
+
+function encodeSortedUint32Base64(hashes) {
+  const sorted = Uint32Array.from(hashes)
+  sorted.sort()
+  const buf = Buffer.allocUnsafe(sorted.length * 4)
+  for (let i = 0; i < sorted.length; i++) {
+    buf.writeUInt32LE(sorted[i], i * 4)
+  }
+  return buf.toString('base64')
+}
+
+function cleanupStaleDomainFiles(outDir, domain, keepV2) {
+  if (!existsSync(outDir)) return
+  const v1File = `${domain}.json.gz`
+  const v2Index = `${domain}.index.json.gz`
+  const bucketRe = new RegExp(`^${domain}-b\\d{2}\\.json\\.gz$`)
+  for (const name of readdirSync(outDir)) {
+    if (keepV2 && name === v1File) {
+      rmSync(join(outDir, name), {force: true})
+    } else if (!keepV2 && (name === v2Index || bucketRe.test(name))) {
+      rmSync(join(outDir, name), {force: true})
+    }
+  }
+}
 
 export function resolveDefaultCatalogDir() {
   const primary = resolve(SOPWORLDS, 'sop-llm-dataset/worlds/common/catalog')
@@ -51,7 +87,9 @@ function cleanRecordFields(rawFields) {
 export function exportKbShards({
   catalogDir = resolveDefaultCatalogDir(),
   outDir = resolve(ROOT, 'runs/staged-web/vsaLLM/assets/knowledge'),
-  domains = BROWSER_KB_DOMAINS
+  domains = BROWSER_KB_DOMAINS,
+  bucketThresholdBytes = DEFAULT_BUCKET_THRESHOLD_BYTES,
+  bucketCount = KB_BUCKET_COUNT
 } = {}) {
   const catPath = join(catalogDir, 'catalog.json')
   if (!existsSync(catPath)) {
@@ -113,7 +151,9 @@ export function exportKbShards({
 
       const maxFacts = Math.max(Number(catalog.maxFacts) || 0, 64)
       const terms = {}
-      for (const [key, list] of termHits.entries()) {
+      const termKeys = [...termHits.keys()].sort()
+      for (const key of termKeys) {
+        const list = termHits.get(key)
         const minPByFi = new Map()
         for (const [fi, p] of list) {
           const prev = minPByFi.get(fi)
@@ -134,7 +174,8 @@ export function exportKbShards({
         .filter(entry => entry[0] === domain)
         .map(entry => [entry[1], entry[2], entry[3]])
 
-      const payloadJson = JSON.stringify({
+      // Compute monolithic v1 payload first to check against threshold
+      const v1PayloadJson = JSON.stringify({
         version: 1,
         domain,
         maxFacts,
@@ -142,21 +183,119 @@ export function exportKbShards({
         facts,
         terms
       })
-      const rawBuf = Buffer.from(payloadJson, 'utf8')
-      const gzBuf = gzipSync(rawBuf, {level: 9})
-      const fileName = `${domain}.json.gz`
-      writeFileSync(join(outDir, fileName), gzBuf)
+      const v1RawBuf = Buffer.from(v1PayloadJson, 'utf8')
+      const v1GzBuf = gzipSync(v1RawBuf, {level: 9})
 
-      totalUncompressedBytes += rawBuf.length
-      totalCompressedBytes += gzBuf.length
-      shardSummary[domain] = {
-        file: fileName,
-        facts: facts.length,
-        terms: Object.keys(terms).length,
-        labels: labels.length,
-        uncompressedBytes: rawBuf.length,
-        bytes: gzBuf.length,
-        sha256: sha256(gzBuf)
+      if (v1GzBuf.length <= bucketThresholdBytes) {
+        cleanupStaleDomainFiles(outDir, domain, false)
+        const fileName = `${domain}.json.gz`
+        writeFileSync(join(outDir, fileName), v1GzBuf)
+        totalUncompressedBytes += v1RawBuf.length
+        totalCompressedBytes += v1GzBuf.length
+        shardSummary[domain] = {
+          version: 1,
+          file: fileName,
+          facts: facts.length,
+          terms: termKeys.length,
+          labels: labels.length,
+          uncompressedBytes: v1RawBuf.length,
+          bytes: v1GzBuf.length,
+          sha256: sha256(v1GzBuf)
+        }
+      } else {
+        // Emit v2 bucket-indexed shard set (`<domain>.index.json.gz` + `<domain>-b00..bXX.json.gz`)
+        cleanupStaleDomainFiles(outDir, domain, true)
+        const buckets = Array.from({length: bucketCount}, () => ({
+          terms: {},
+          localFacts: [],
+          globalToLocal: new Map(),
+          hashes: []
+        }))
+
+        for (const key of termKeys) {
+          const h = fnv1a32(key)
+          const b = buckets[h % bucketCount]
+          const [minP, rawTotal, topIndices] = terms[key]
+          const localIndices = []
+          for (const gIdx of topIndices) {
+            let lIdx = b.globalToLocal.get(gIdx)
+            if (lIdx === undefined) {
+              lIdx = b.localFacts.length
+              b.globalToLocal.set(gIdx, lIdx)
+              b.localFacts.push(facts[gIdx])
+            }
+            localIndices.push(lIdx)
+          }
+          b.terms[key] = [minP, rawTotal, localIndices]
+          b.hashes.push(h)
+        }
+
+        const bucketFiles = []
+        const bucketPresence = []
+        let totalBucketBytes = 0
+        let domUncompressed = 0
+
+        for (let bi = 0; bi < bucketCount; bi++) {
+          const b = buckets[bi]
+          bucketPresence.push(encodeSortedUint32Base64(b.hashes))
+          const bPayload = JSON.stringify({
+            version: 2,
+            domain,
+            bucket: bi,
+            maxFacts,
+            facts: b.localFacts,
+            terms: b.terms
+          })
+          const bRaw = Buffer.from(bPayload, 'utf8')
+          const bGz = gzipSync(bRaw, {level: 9})
+          const bFile = `${domain}-b${padBucket(bi)}.json.gz`
+          writeFileSync(join(outDir, bFile), bGz)
+          domUncompressed += bRaw.length
+          totalBucketBytes += bGz.length
+          bucketFiles.push({
+            file: bFile,
+            bucket: bi,
+            facts: b.localFacts.length,
+            terms: Object.keys(b.terms).length,
+            bytes: bGz.length,
+            sha256: sha256(bGz)
+          })
+        }
+
+        const indexPayload = JSON.stringify({
+          version: 2,
+          domain,
+          bucketCount,
+          maxFacts,
+          labels,
+          bucketPresence
+        })
+        const idxRaw = Buffer.from(indexPayload, 'utf8')
+        const idxGz = gzipSync(idxRaw, {level: 9})
+        const indexFile = `${domain}.index.json.gz`
+        writeFileSync(join(outDir, indexFile), idxGz)
+        domUncompressed += idxRaw.length
+        const totalDomGz = idxGz.length + totalBucketBytes
+
+        totalUncompressedBytes += domUncompressed
+        totalCompressedBytes += totalDomGz
+        shardSummary[domain] = {
+          version: 2,
+          indexFile,
+          indexBytes: idxGz.length,
+          indexSha256: sha256(idxGz),
+          bucketCount,
+          bucketThresholdBytes,
+          totalBucketBytes,
+          avgBucketBytes: Math.round(totalBucketBytes / bucketCount),
+          maxBucketBytes: Math.max(...bucketFiles.map(x => x.bytes)),
+          bucketFiles,
+          facts: facts.length,
+          terms: termKeys.length,
+          labels: labels.length,
+          uncompressedBytes: domUncompressed,
+          bytes: totalDomGz
+        }
       }
     }
   } finally {
@@ -164,7 +303,9 @@ export function exportKbShards({
   }
 
   const indexManifest = {
-    version: 1,
+    version: 2,
+    bucketCount,
+    bucketThresholdBytes,
     totalDomains: Object.keys(shardSummary).length,
     totalCompressedBytes,
     totalUncompressedBytes,
@@ -182,6 +323,20 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   }
   const outDir = resolve(opt('--out', resolve(ROOT, 'runs/kb-shards')))
   const catalogDir = resolve(opt('--catalog-dir', resolveDefaultCatalogDir()))
-  const manifest = exportKbShards({catalogDir, outDir})
-  console.log(JSON.stringify(manifest, null, 2))
+  const threshold = Number(opt('--bucket-threshold-bytes', String(DEFAULT_BUCKET_THRESHOLD_BYTES)))
+  const domainsArg = opt('--domains', '')
+  const domains = domainsArg ? domainsArg.split(',').map(s => s.trim()).filter(Boolean) : BROWSER_KB_DOMAINS
+  const manifest = exportKbShards({catalogDir, outDir, domains, bucketThresholdBytes: threshold})
+  // Print compact summary (omit full 64-entry bucketFiles array in stdout)
+  const compact = {
+    ...manifest,
+    domains: Object.fromEntries(
+      Object.entries(manifest.domains).map(([d, info]) => {
+        if (info.version !== 2) return [d, info]
+        const {bucketFiles, ...rest} = info
+        return [d, {...rest, bucketFileCount: bucketFiles.length}]
+      })
+    )
+  }
+  console.log(JSON.stringify(compact, null, 2))
 }

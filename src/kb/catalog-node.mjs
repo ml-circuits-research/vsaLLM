@@ -149,7 +149,7 @@ export function openNodeCatalog(catalogDir) {
     }
 
     if (!matched) {
-      const miss = {status: 'miss', total: 0, matched: '', records: [], domain}
+      const miss = {status: 'miss', total: 0, matchedTotal: 0, matched: '', minPriority: Infinity, records: [], domain}
       memo.set(cacheKey, miss)
       return miss
     }
@@ -193,6 +193,7 @@ export function openNodeCatalog(catalogDir) {
       total: records.length,
       matchedTotal,
       matched,
+      minPriority: Number.isFinite(bestRank) ? bestRank : Infinity,
       domain,
       records
     }

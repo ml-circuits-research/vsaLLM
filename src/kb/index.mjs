@@ -60,7 +60,7 @@ import {
   loadCommonsense,
   emptyCommonsense
 } from './commonsense.mjs'
-import {createBrowserCatalog} from './catalog-browser.mjs'
+import {KB_BUCKET_COUNT, fnv1a32, bucketForKey, createBrowserCatalog} from './catalog-browser.mjs'
 import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
 import {irregular as IRREGULAR_EN_FORMS} from '../vendor/nlu/english-forms.mjs'
 import {looksPlural, baseForms} from '../vendor/nlu/words.mjs'
@@ -109,6 +109,9 @@ export {
   buildCommonsenseIndex,
   loadCommonsense,
   emptyCommonsense,
+  KB_BUCKET_COUNT,
+  fnv1a32,
+  bucketForKey,
   createBrowserCatalog
 }
 
@@ -126,9 +129,29 @@ const OTHER_RECORD_KEYS = Object.freeze([
   'industry',
   'birthplace',
   'birth_year',
+  'birth_place',
+  'death_year',
+  'death_place',
+  'nationality',
+  'notable_work',
+  'award',
+  'creator',
+  'director',
+  'symbol',
+  'atomic_number',
+  'official_language',
+  'located_in',
   'class',
   'covering',
   'group'
+])
+
+export const ENCYCLOPEDIC_DOMAINS = Object.freeze([
+  'knowledge.biography',
+  'knowledge.places',
+  'knowledge.general',
+  'knowledge.basics',
+  'knowledge.taxonomy'
 ])
 
 const KB_FIELD_MAP = Object.freeze({
@@ -335,6 +358,110 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     }
     findCache.set(cacheKey, res)
     return res
+  }
+
+  // Unified cross-domain encyclopedic lookup priority (task #63):
+  // Queries `preferredSource` first; if it misses OR is `knowledge.general`, also queries
+  // the other encyclopedic domains (`biography`, `places`, `general`, `basics`, `taxonomy`)
+  // and returns the hit with best `(MIN(priority) ASC, exact form match, preferredSource first)`,
+  // recording actual resolved domain transparently in provenance.
+  async function findAcrossDomains(query, preferredSource = 'knowledge.general') {
+    const qClean = String(query ?? '').trim()
+    const normPreferred = String(preferredSource || 'knowledge.general').startsWith('knowledge.')
+      ? String(preferredSource || 'knowledge.general')
+      : `knowledge.${preferredSource}`
+    if (!qClean) {
+      return {
+        status: 'miss',
+        query: '',
+        records: [],
+        requestedSource: normPreferred,
+        source: normPreferred,
+        resolvedDomain: normPreferred.slice(10),
+        crossDomainFallback: false
+      }
+    }
+
+    const qNorm = normalizeTerm(qClean.replace(/^literal\./, '').replace(/_20/g, ' '))
+    const primary = await find(qClean, normPreferred)
+    const primaryIsCsOnly =
+      primary?.status === 'found' &&
+      primary.records?.length > 0 &&
+      primary.records.every(r => String(r.id ?? '').startsWith('cs.'))
+    const primaryMinP = Number.isFinite(primary?.minPriority) ? primary.minPriority : Infinity
+    const shouldExpand =
+      primary?.status === 'miss' ||
+      normPreferred === 'knowledge.general' ||
+      primaryIsCsOnly ||
+      primaryMinP >= 2
+
+    if (!shouldExpand) {
+      const dom = primary?.domain || normPreferred.slice(10)
+      return {
+        ...primary,
+        requestedSource: normPreferred,
+        source: normPreferred,
+        resolvedDomain: dom,
+        crossDomainFallback: false
+      }
+    }
+
+    const candidates = []
+    if (primary?.status === 'found' && primary.records?.length) {
+      candidates.push({source: normPreferred, domain: primary.domain || normPreferred.slice(10), res: primary, orderIdx: -1})
+    }
+
+    let anyTransient = primary?.status === 'pending' || primary?.status === 'unavailable'
+    const otherDomains = ENCYCLOPEDIC_DOMAINS.filter(d => d !== normPreferred)
+    const otherResults = await Promise.all(otherDomains.map(d => find(qClean, d)))
+    for (let i = 0; i < otherDomains.length; i++) {
+      const src = otherDomains[i]
+      const r = otherResults[i]
+      if (r?.status === 'pending' || r?.status === 'unavailable') {
+        anyTransient = true
+        continue
+      }
+      if (r?.status === 'found' && r.records?.length) {
+        candidates.push({source: src, domain: r.domain || src.slice(10), res: r, orderIdx: i})
+      }
+    }
+
+    if (!candidates.length) {
+      const status = anyTransient ? 'pending' : primary?.status || 'miss'
+      return {
+        ...primary,
+        status,
+        requestedSource: normPreferred,
+        source: normPreferred,
+        resolvedDomain: normPreferred.slice(10),
+        crossDomainFallback: false
+      }
+    }
+
+    const rankCandidate = c => {
+      const minP = Number.isFinite(c.res.minPriority) ? c.res.minPriority : 0
+      const exact = normalizeTerm(c.res.matched) === qNorm ? 0 : 1
+      const isPref = c.source === normPreferred ? 0 : 1
+      return [minP, exact, isPref, c.orderIdx]
+    }
+    candidates.sort((a, b) => {
+      const ra = rankCandidate(a)
+      const rb = rankCandidate(b)
+      for (let i = 0; i < ra.length; i++) {
+        if (ra[i] !== rb[i]) return ra[i] - rb[i]
+      }
+      return 0
+    })
+
+    const win = candidates[0]
+    const crossDomainFallback = win.source !== normPreferred
+    return {
+      ...win.res,
+      requestedSource: normPreferred,
+      source: win.source,
+      resolvedDomain: win.domain,
+      crossDomainFallback
+    }
   }
 
   // 1. Ordered Cycles directly from `@k.time.cycle` & `@k.time.*` (`next=...`) in `knowledge.basics`
@@ -2958,6 +3085,7 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     grammar,
     lexicon,
     find,
+    findAcrossDomains,
     get: getFieldFromBatch,
     lookupCommonsense: (subject, rel = null) => cs.lookup(subject, rel),
     hasTerm: term => cs.hasTerm(term),

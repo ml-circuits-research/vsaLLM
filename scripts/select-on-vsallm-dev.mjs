@@ -22,7 +22,9 @@ import {farewellGuardStats} from '../src/tools/converse.mjs'
 import {exportKbShards, resolveDefaultCatalogDir} from './export-kb-shards.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = existsSync(resolve(ROOT, '../wireVM-webmeet'))
+  ? resolve(ROOT, '..')
+  : resolve(ROOT, '../..')
 
 const CHUNKER_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
 const WASM_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
@@ -353,7 +355,7 @@ function diagnoseVsallmDevChain(conv, exchanges) {
   }
 }
 
-async function loadEnv() {
+async function loadEnv({catalogDirOverride = null, shardsDirOverride = null} = {}) {
   assert(existsSync(CHUNKER_PATH), `Missing chunker at ${CHUNKER_PATH}`)
   const config = await compileVsaLlmMenu()
   const chunkerBuf = readFileSync(CHUNKER_PATH)
@@ -362,35 +364,40 @@ async function loadEnv() {
   const reader = await openSyntaxReader(chunkerBuf, {wasm: wasmBuf, allowTestChunker: false})
   const cs = csBuf ? await loadCommonsense(csBuf) : null
 
-  const catalogDir = resolveDefaultCatalogDir()
-  const catalogJsonSha = `v2-max64:${sha256File(join(catalogDir, 'catalog.json'))}`
-  const kbShardsDir = resolve(ROOT, 'runs/eval-kb-shards')
+  const catalogDir = catalogDirOverride ? resolve(catalogDirOverride) : resolveDefaultCatalogDir()
+  const catalogJsonSha = `v2-bucket64-max64:${catalogDir}:${sha256File(join(catalogDir, 'catalog.json'))}`
+  const kbShardsDir = shardsDirOverride ? resolve(shardsDirOverride) : resolve(ROOT, 'runs/eval-kb-shards')
   const indexPath = join(kbShardsDir, 'index.json')
   const stampPath = join(kbShardsDir, '.catalog-sha256')
   const currentStamp = existsSync(stampPath) ? readFileSync(stampPath, 'utf8').trim() : ''
   if (
     !existsSync(indexPath) ||
-    !existsSync(join(kbShardsDir, 'procedures.json.gz')) ||
     currentStamp !== catalogJsonSha
   ) {
     mkdirSync(kbShardsDir, {recursive: true})
     exportKbShards({catalogDir, outDir: kbShardsDir})
     writeFileSync(stampPath, catalogJsonSha + '\n')
   }
+  const shardManifest = JSON.parse(readFileSync(indexPath, 'utf8'))
+  const readGzipJson = async p => {
+    if (!existsSync(p)) return null
+    const gz = readFileSync(p)
+    const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'))
+    const payload = JSON.parse(await new Response(stream).text())
+    return {payload, bytes: gz.length}
+  }
   const makeKb = () => {
     const browserCat = createBrowserCatalog({
       commonsense: cs,
-      loadDomainShard: async domain => {
-        const p = join(kbShardsDir, `${domain}.json.gz`)
-        if (!existsSync(p)) return null
-        const gz = readFileSync(p)
-        const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'))
-        return JSON.parse(await new Response(stream).text())
-      }
+      manifest: shardManifest,
+      loadDomainIndex: async domain => readGzipJson(join(kbShardsDir, `${domain}.index.json.gz`)),
+      loadDomainBucket: async (domain, bucket) =>
+        readGzipJson(join(kbShardsDir, `${domain}-b${String(bucket).padStart(2, '0')}.json.gz`)),
+      loadDomainShard: async domain => readGzipJson(join(kbShardsDir, `${domain}.json.gz`))
     })
     return createKnowledgeBase({commonsense: cs, catalog: browserCat})
   }
-  return {config, reader, wasmBuf, makeKb}
+  return {config, reader, wasmBuf, makeKb, catalogDir, kbShardsDir}
 }
 
 async function rolloutCases(cases, model, env, enableDeduction, scoreOneFn = null) {
@@ -578,7 +585,10 @@ async function main() {
   assert(existsSync(scorerPath), `Missing official scorer at ${scorerPath}`)
   mkdirSync(outDir, {recursive: true})
 
-  const env = await loadEnv()
+  const env = await loadEnv({
+    catalogDirOverride: opt('--catalog-dir', null),
+    shardsDirOverride: opt('--shards-dir', null)
+  })
   const cases = readJsonl(casesPath)
   const scorerMod = await import(pathToFileURL(scorerPath).href)
   const scoreOneFn = (c, p) => {
