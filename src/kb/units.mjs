@@ -385,13 +385,54 @@ export function parseQuantityPhrase(raw) {
   if (!s) return null
   if (isEntityDesignator(s)) return null
 
-  // Prefix currency symbol ("$20", "€12.50", "£45")
-  const symMatch = s.replace(/[.,;!?]+$/g, '').match(/^([€$£])\s*(\d+(?:\.\d+)?)$/)
+  const cleanNoTrail = s.replace(/[.,;!?]+$/g, '').trim()
+
+  // Prefix currency symbol ("$20", "€12.50", "£45", "$12 an hour", "$18.00 per day")
+  const symMatch = cleanNoTrail.match(/^([€$£])\s*(\d+(?:\.\d+)?)(?:\s+(?:per|a|an|every|each)\s+([a-z]+))?$/i)
   if (symMatch) {
     const curName = CURRENCY_LEXICON[symMatch[1]]
     const u = lookupUnit(curName) || {unit: curName, plural: curName + 's', scale: 'money', baseUnit: curName, factor: 1}
     const n = Number(symMatch[2])
-    return {value: n, unit: u.unit, plural: u.plural, scale: 'money', canonicalValue: n * u.factor, baseUnit: u.baseUnit, raw: s}
+    const rawPer = symMatch[3] ? symMatch[3].toLowerCase() : ''
+    const perU = rawPer ? lookupUnit(rawPer) : null
+    return {
+      value: n,
+      unit: u.unit,
+      plural: u.plural,
+      scale: 'money',
+      canonicalValue: n * u.factor,
+      baseUnit: u.baseUnit,
+      ...(rawPer
+        ? {
+            perUnit: perU ? perU.unit : rawPer,
+            perScale: perU ? perU.scale : 'count',
+            isRate: true
+          }
+        : {}),
+      raw: s
+    }
+  }
+
+  // Hyphenated number-noun attributives ("120-page book", "a 120-page book", "4-star hotel")
+  const hyphMatch = cleanNoTrail.replace(/^(?:a|an|the)\s+/i, '').match(/^(\d+(?:\.\d+)?)-([a-z]{2,})(?:\s+[a-z]+)?$/i)
+  if (hyphMatch) {
+    const n = Number(hyphMatch[1])
+    const stem = hyphMatch[2].toLowerCase()
+    const u = lookupUnit(stem)
+    if (u) {
+      return {value: n, unit: u.unit, plural: u.plural, scale: u.scale, canonicalValue: n * u.factor, baseUnit: u.baseUnit, raw: s}
+    }
+    const pluralNoun = stem.endsWith('s') ? stem : `${stem}s`
+    return {
+      value: n,
+      unit: '',
+      countNoun: pluralNoun,
+      singularCount: stem,
+      scale: 'amount',
+      canonicalValue: n,
+      baseUnit: 'count',
+      raw: s
+    }
   }
 
   const lowerClean = s.toLowerCase().replace(/[.,;!?]+$/g, '').trim()
@@ -470,25 +511,43 @@ export function parseQuantityPhrase(raw) {
     return null
   }
 
-  // Strip trailing frequency rate modifier ("850 euros a month" / "850 euros per month" -> "850 euros")
+  // Strip trailing frequency/per-unit rate modifier ("850 euros a month" / "60 miles per hour" / "7 hours per room")
+  // while preserving `perUnit` & `perScale` metadata for dimensional rate scaling!
   let coreTokens = tokens
+  let rateMeta = null
   if (
     tokens.length >= 4 &&
-    (tokens.at(-2) === 'per' || tokens.at(-2) === 'a' || tokens.at(-2) === 'an') &&
-    ['month', 'week', 'day', 'year', 'hour', 'night'].includes(tokens.at(-1))
+    (tokens.at(-2) === 'per' || tokens.at(-2) === 'a' || tokens.at(-2) === 'an' || tokens.at(-2) === 'each' || tokens.at(-2) === 'every')
   ) {
-    const maybeU = lookupUnit(tokens.at(-3))
-    if (maybeU && maybeU.scale === 'money') {
+    const rawDenom = tokens.at(-1)
+    const denomU = lookupUnit(rawDenom)
+    const maybeNumU = lookupUnit(tokens.at(-3))
+    if (maybeNumU || denomU || tokens.at(-2) === 'per') {
       coreTokens = tokens.slice(0, -2)
+      rateMeta = {
+        perUnit: denomU ? denomU.unit : rawDenom,
+        perScale: denomU ? denomU.scale : 'count',
+        isRate: true
+      }
     }
   }
 
-  // e.g. "two nights", "a week", "25 days", "twenty-five km", "12 euros"
+  // e.g. "two nights", "a week", "25 days", "twenty-five km", "12 euros", "25 mph"
   const lastU = lookupUnit(coreTokens.at(-1))
   if (lastU) {
     const numPart = coreTokens.slice(0, -1).join(' ')
     const n = parseNumberToken(numPart)
     if (n !== null) {
+      const speedRateMeta =
+        !rateMeta && lastU.scale === 'speed'
+          ? lastU.unit === 'mph'
+            ? {perUnit: 'hour', perScale: 'duration', numUnit: 'mile', numScale: 'length', isRate: true}
+            : lastU.unit === 'km/h'
+              ? {perUnit: 'hour', perScale: 'duration', numUnit: 'km', numScale: 'length', isRate: true}
+              : lastU.unit === 'm/s'
+                ? {perUnit: 'second', perScale: 'duration', numUnit: 'm', numScale: 'length', isRate: true}
+                : null
+          : null
       return {
         value: n,
         unit: lastU.unit,
@@ -496,6 +555,7 @@ export function parseQuantityPhrase(raw) {
         scale: lastU.scale,
         canonicalValue: n * lastU.factor,
         baseUnit: lastU.baseUnit,
+        ...(rateMeta ?? speedRateMeta ?? {}),
         raw: s
       }
     }
@@ -503,7 +563,7 @@ export function parseQuantityPhrase(raw) {
   // Plain multi-token number ("twenty five") without unit
   const plainNum = parseNumberToken(coreTokens.join(' '))
   if (plainNum !== null) {
-    return {value: plainNum, unit: '', scale: 'amount', canonicalValue: plainNum, baseUnit: '', raw: s}
+    return {value: plainNum, unit: '', scale: 'amount', canonicalValue: plainNum, baseUnit: '', ...(rateMeta ?? {}), raw: s}
   }
   // Counted noun phrase ("3 apples", "six pears") — discrete count (`scale: 'amount'`).
   // Note: indefinite articles "a"/"an" are only numeric 1 before genuine units ("a week", "an hour"),
@@ -521,10 +581,90 @@ export function parseQuantityPhrase(raw) {
           scale: 'amount',
           canonicalValue: n,
           baseUnit: 'count',
+          ...(rateMeta ?? {}),
           raw: s
         }
       }
     }
+  }
+  return null
+}
+
+const ORDINAL_DENOMINATORS = Object.freeze({
+  half: 2,
+  halves: 2,
+  third: 3,
+  thirds: 3,
+  quarter: 4,
+  quarters: 4,
+  fourth: 4,
+  fourths: 4,
+  fifth: 5,
+  fifths: 5,
+  sixth: 6,
+  sixths: 6,
+  eighth: 8,
+  eighths: 8,
+  tenth: 10,
+  tenths: 10
+})
+
+export function parseFractionPhrase(raw) {
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[.,;!?]+$/g, '')
+    .replace(/\s+of$/i, '')
+    .trim()
+  if (!s) return null
+  const slash = s.match(/^(\d+)\s*\/\s*(\d+)$/)
+  if (slash) {
+    const num = Number(slash[1])
+    const den = Number(slash[2])
+    if (den > 0 && Number.isFinite(num)) return {numerator: num, denominator: den, factor: num / den, raw: s}
+  }
+  const toks = s.replace(/-/g, ' ').split(/\s+/).filter(Boolean)
+  if (toks.length === 1 && Object.hasOwn(ORDINAL_DENOMINATORS, toks[0])) {
+    const den = ORDINAL_DENOMINATORS[toks[0]]
+    return {numerator: 1, denominator: den, factor: 1 / den, raw: s}
+  }
+  if (toks.length === 2 && Object.hasOwn(ORDINAL_DENOMINATORS, toks[1])) {
+    const den = ORDINAL_DENOMINATORS[toks[1]]
+    const num = toks[0] === 'a' || toks[0] === 'an' || toks[0] === 'one' ? 1 : parseNumberToken(toks[0])
+    if (num !== null && den > 0) {
+      return {numerator: num, denominator: den, factor: num / den, raw: s}
+    }
+  }
+  return null
+}
+
+export function parsePercentagePhrase(raw) {
+  const s = String(raw ?? '').trim().toLowerCase().replace(/[.,;!?]+$/g, '').trim()
+  if (!s) return null
+  const m = s.match(/^([+-]?\d+(?:\.\d+)?)\s*(?:%|\s+percent)\s*(more|higher|increase|extra|less|fewer|lower|off|discount|of|as\s+many|as\s+much)?$/i)
+  if (!m) return null
+  const pct = Number(m[1])
+  if (!Number.isFinite(pct)) return null
+  const mod = (m[2] || '').replace(/\s+/g, ' ').toLowerCase()
+  const kind =
+    mod === 'more' || mod === 'higher' || mod === 'increase' || mod === 'extra'
+      ? 'more'
+      : mod === 'less' || mod === 'fewer' || mod === 'lower' || mod === 'off' || mod === 'discount'
+        ? 'less'
+        : 'of'
+  const factor = kind === 'more' ? 1 + pct / 100 : kind === 'less' ? 1 - pct / 100 : pct / 100
+  return {percent: pct, kind, factor, raw: s}
+}
+
+export function parseMultiplierPhrase(raw) {
+  const s = String(raw ?? '').trim().toLowerCase().replace(/[.,;!?]+$/g, '').trim()
+  if (!s) return null
+  if (s === 'twice' || s === 'double' || s === 'doubled') return {factor: 2, raw: s}
+  if (s === 'thrice' || s === 'triple' || s === 'tripled') return {factor: 3, raw: s}
+  const m = s.match(/^([a-z0-9-]+)\s+times(?:\s+as\s+(?:many|much))?$/i)
+  if (m) {
+    const n = parseNumberToken(m[1])
+    if (n !== null) return {factor: n, raw: s}
   }
   return null
 }

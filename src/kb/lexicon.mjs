@@ -149,10 +149,46 @@ export const BOOKING_ACTION_VERBS = freezeSet(['book', 'reserve', 'dine'])
 
 export const BOOKING_VENUE_TERMS = freezeSet([
   'reservation', 'booking', 'table', 'hotel', 'guesthouse', 'restaurant', 'restaurants',
-  'bistro', 'brasserie', 'trattoria', 'pizzeria', 'steakhouse', 'diner', 'cafe', 'motel', 'inn'
+  'bistro', 'brasserie', 'trattoria', 'pizzeria', 'steakhouse', 'diner', 'cafe', 'motel', 'inn',
+  'train', 'trains', 'flight', 'flights', 'taxi', 'cab', 'ticket', 'tickets', 'venue', 'attraction'
 ])
 
-export const TOWN_AREA_TERMS = freezeSet(['north', 'south', 'east', 'west', 'centre', 'center'])
+export const TOWN_AREA_TERMS = freezeSet(['north', 'south', 'east', 'west', 'centre', 'center', 'downtown', 'midtown', 'uptown'])
+
+export const PRICE_RANGE_TERMS = Object.freeze({
+  cheap: 'cheap',
+  inexpensive: 'cheap',
+  budget: 'cheap',
+  affordable: 'cheap',
+  moderate: 'moderate',
+  moderately: 'moderate',
+  'mid-range': 'moderate',
+  midrange: 'moderate',
+  expensive: 'expensive',
+  pricey: 'expensive',
+  upscale: 'expensive',
+  'high-end': 'expensive',
+  luxury: 'expensive'
+})
+
+export function parseNarrativeTimeAnchor(raw) {
+  const s = String(raw ?? '').trim().toLowerCase().replace(/[.,;!?]+$/g, '').replace(/\s+/g, ' ')
+  if (!s) return null
+  if (/\bbefore\s+that\b|\bearlier\b|\bpreviously\b/.test(s)) return {relative: 'before_prev', label: s}
+  if (/\bafter\s+that\b|\blater\b|\bafterwards\b/.test(s)) return {relative: 'after_prev', label: s}
+  if (/\bday\s+before\s+yesterday\b/.test(s)) return {rank: 5, label: 'day before yesterday'}
+  if (/\byesterday\s+morning\b/.test(s)) return {rank: 8, label: 'yesterday morning'}
+  if (/\byesterday\s+afternoon\b/.test(s)) return {rank: 9, label: 'yesterday afternoon'}
+  if (/\byesterday\s+evening\b|\blast\s+night\b/.test(s)) return {rank: 11, label: 'last night'}
+  if (/\byesterday\b/.test(s)) return {rank: 10, label: 'yesterday'}
+  if (/\bthis\s+morning\b|\bin\s+the\s+morning\b|^morning$/.test(s)) return {rank: 20, label: 'this morning'}
+  if (/\bat\s+noon\b|^noon$/.test(s)) return {rank: 25, label: 'noon'}
+  if (/\bthis\s+afternoon\b|\bin\s+the\s+afternoon\b|^afternoon$/.test(s)) return {rank: 30, label: 'this afternoon'}
+  if (/\bthis\s+evening\b|\bin\s+the\s+evening\b|^evening$/.test(s)) return {rank: 40, label: 'this evening'}
+  if (/\btonight\b|\bat\s+night\b|^night$/.test(s)) return {rank: 50, label: 'tonight'}
+  if (/\btomorrow\b/.test(s)) return {rank: 60, label: 'tomorrow'}
+  return null
+}
 
 export const CUISINE_STYLE_TERMS = freezeSet([
   'african', 'american', 'asian', 'australian', 'austrian', 'barbecue', 'basque', 'belgian',
@@ -620,18 +656,30 @@ const KINSHIP_COMPOSITION_MAP = Object.freeze({
   'grandchild|child': 'great-grandchild',
   'sibling|sibling': 'sibling',
   'child|parent': 'sibling',
+  'parent|child': 'spouse',
   'parent|sibling': 'parent',
+  'grandparent|sibling': 'grandparent',
   'sibling|child': 'child',
+  'sibling|grandchild': 'grandchild',
   'sibling|parent': 'pibling',
+  'pibling|sibling': 'pibling',
+  'parent|pibling': 'grandparent',
   'sibling|grandparent': 'great-pibling',
   'pibling|parent': 'great-pibling',
   'child|sibling': 'nibling',
+  'sibling|nibling': 'nibling',
   'grandchild|sibling': 'great-nibling',
-  'nibling|child': 'great-nibling',
+  'child|nibling': 'great-nibling',
+  'nibling|child': 'grandchild',
   'child|pibling': 'cousin',
   'nibling|parent': 'cousin',
+  'sibling|cousin': 'cousin',
+  'cousin|sibling': 'cousin',
   'spouse|parent': 'parent',
+  'spouse|grandparent': 'grandparent',
   'spouse|pibling': 'pibling',
+  'child|spouse': 'child',
+  'grandchild|spouse': 'grandchild',
   'parent|spouse': 'parent-in-law',
   'spouse|child': 'child-in-law',
   'sibling|spouse': 'sibling-in-law',
@@ -661,7 +709,7 @@ export function composeKinshipPair(r1, r2) {
   return KINSHIP_COMPOSITION_MAP[`${r1}|${r2}`] ?? null
 }
 
-export function inferKinshipClosure(seedEdges, maxHops = 3) {
+export function inferKinshipClosure(seedEdges, maxHops = 5) {
   const norm = s => String(s ?? '').trim().toLowerCase()
   const displayByKey = new Map()
   const genderByKey = new Map()
@@ -769,11 +817,31 @@ export function inferKinshipClosure(seedEdges, maxHops = 3) {
 // 2D / 3D Spatial & Containment Relational Algebra (`knowledgeBase` Lexicon)
 // ============================================================================
 
+export function canonicalizeSpatialEntity(raw) {
+  let s = String(raw ?? '')
+    .trim()
+    .replace(/^[.,;:!?()[\]{}"'“”‘’]+|[.,;:!?()[\]{}"'“”‘’]+$/g, '')
+    .replace(/\s+/g, ' ')
+  s = s.replace(/^(?:the|a|an)\s+/i, '').trim()
+  const wrapper = s.match(
+    /^(?:(?:object|entity|item|node|point|agent|letter|marker)\s+(?:labeled|labelled|named|called)\s+|(?:agent|object|entity|letter)\s+)([A-Za-z0-9]{1,4})$/i
+  )
+  if (wrapper) return wrapper[1]
+  const namedBox = s.match(/^(?:another\s+)?(box|block|circle|triangle|square|rectangle)\s+(?:named|called|labeled|labelled)\s+([A-Za-z0-9]+)$/i)
+  if (namedBox) return `${namedBox[1]} ${namedBox[2]}`
+  return s
+}
+
 export const SPATIAL_RELATION_DEFS = Object.freeze([
-  {canonical: 'left', phrases: ['to the left of', 'on the left of', 'left of', 'left'], kind: 'vector', vec: {dx: -1, dy: 0, dz: 0, dew: 0, dns: 0}, inverse: 'right', display: 'to the left of'},
-  {canonical: 'right', phrases: ['to the right of', 'on the right of', 'right of', 'right'], kind: 'vector', vec: {dx: 1, dy: 0, dz: 0, dew: 0, dns: 0}, inverse: 'left', display: 'to the right of'},
-  {canonical: 'above', phrases: ['directly above', 'above', 'over', 'on top of', 'higher than'], kind: 'vector', vec: {dx: 0, dy: 1, dz: 0, dew: 0, dns: 0}, inverse: 'below', display: 'above'},
-  {canonical: 'below', phrases: ['directly below', 'below', 'under', 'beneath', 'underneath'], kind: 'vector', vec: {dx: 0, dy: -1, dz: 0, dew: 0, dns: 0}, inverse: 'above', display: 'below'},
+  {canonical: 'left', phrases: ['directly to the left of', 'horizontally to the left of', 'to the left side of', 'on the left side of', 'to the left of', 'on the left of', 'left to', 'left of', '9 o\'clock', '9 o’clock', 'left'], kind: 'vector', vec: {dx: -1, dy: 0, dz: 0, dew: 0, dns: 0}, inverse: 'right', display: 'to the left of'},
+  {canonical: 'right', phrases: ['directly to the right of', 'horizontally to the right of', 'to the right side of', 'on the right side of', 'to the right of', 'on the right of', 'right to', 'right of', '3 o\'clock', '3 o’clock', 'right'], kind: 'vector', vec: {dx: 1, dy: 0, dz: 0, dew: 0, dns: 0}, inverse: 'left', display: 'to the right of'},
+  {canonical: 'above', phrases: ['directly above', 'at the top of', 'on the top of', 'on top of', 'top of', 'above', 'over', 'higher than', '12 o\'clock', '12 o’clock'], kind: 'vector', vec: {dx: 0, dy: 1, dz: 0, dew: 0, dns: 0}, inverse: 'below', display: 'above'},
+  {canonical: 'below', phrases: ['directly below', 'at the bottom of', 'on the bottom of', 'bottom of', 'below', 'under', 'beneath', 'underneath', 'lower than', '6 o\'clock', '6 o’clock'], kind: 'vector', vec: {dx: 0, dy: -1, dz: 0, dew: 0, dns: 0}, inverse: 'above', display: 'below'},
+  {canonical: 'upper-left', phrases: ['diagonally to the upper left of', 'diagonally to the upper-left of', 'at the upper left of', 'to the upper left of', 'on the upper left of', 'upper left of', 'upper-left of', 'upper left to', 'upper-left to', 'top left of', 'top-left of', 'above and to the left of', 'to the left of and above', 'to the left and above', 'diagonally left and above', 'diagonally above and to the left of', '10 o\'clock', '11 o\'clock', 'upper-left', 'upper left', 'top-left', 'top left'], kind: 'vector', vec: {dx: -1, dy: 1, dz: 0, dew: 0, dns: 0}, inverse: 'lower-right', display: 'upper-left'},
+  {canonical: 'upper-right', phrases: ['diagonally to the upper right of', 'diagonally to the upper-right of', 'at the upper right of', 'to the upper right of', 'on the upper right of', 'upper right of', 'upper-right of', 'upper right to', 'upper-right to', 'top right of', 'top-right of', 'above and to the right of', 'to the right of and above', 'to the right and above', 'diagonally right and above', 'diagonally above and to the right of', '1 o\'clock', '2 o\'clock', 'upper-right', 'upper right', 'top-right', 'top right'], kind: 'vector', vec: {dx: 1, dy: 1, dz: 0, dew: 0, dns: 0}, inverse: 'lower-left', display: 'upper-right'},
+  {canonical: 'lower-left', phrases: ['diagonally to the lower left of', 'diagonally to the lower-left of', 'at the lower left of', 'to the lower left of', 'on the lower left of', 'lower left of', 'lower-left of', 'lower left to', 'lower-left to', 'bottom left of', 'bottom-left of', 'below and to the left of', 'to the left of and below', 'to the left and below', 'diagonally left and below', 'diagonally below and to the left of', '7 o\'clock', '8 o\'clock', 'lower-left', 'lower left', 'bottom-left', 'bottom left'], kind: 'vector', vec: {dx: -1, dy: -1, dz: 0, dew: 0, dns: 0}, inverse: 'upper-right', display: 'lower-left'},
+  {canonical: 'lower-right', phrases: ['diagonally to the lower right of', 'diagonally to the lower-right of', 'at the lower right of', 'to the lower right of', 'on the lower right of', 'lower right of', 'lower-right of', 'lower right to', 'lower-right to', 'bottom right of', 'bottom-right of', 'below and to the right of', 'to the right of and below', 'to the right and below', 'diagonally right and below', 'diagonally below and to the right of', '4 o\'clock', '5 o\'clock', 'lower-right', 'lower right', 'bottom-right', 'bottom right'], kind: 'vector', vec: {dx: 1, dy: -1, dz: 0, dew: 0, dns: 0}, inverse: 'upper-left', display: 'lower-right'},
+  {canonical: 'overlap', phrases: ['overlapping with', 'overlapping', 'at the same position as', 'in the same place as', 'overlap'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: 0, dns: 0}, inverse: 'overlap', display: 'overlap'},
   {canonical: 'front', phrases: ['in front of', 'ahead of', 'front of', 'front'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 1, dew: 0, dns: 0}, inverse: 'behind', display: 'in front of'},
   {canonical: 'behind', phrases: ['in back of', 'behind', 'back of'], kind: 'vector', vec: {dx: 0, dy: 0, dz: -1, dew: 0, dns: 0}, inverse: 'front', display: 'behind'},
   {canonical: 'north', phrases: ['to the north of', 'north of', 'north'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: 0, dns: 1}, inverse: 'south', display: 'north of'},
@@ -784,8 +852,8 @@ export const SPATIAL_RELATION_DEFS = Object.freeze([
   {canonical: 'northwest', phrases: ['to the northwest of', 'to the north-west of', 'northwest of', 'north-west of', 'northwest', 'north-west'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: -1, dns: 1}, inverse: 'southeast', display: 'northwest of'},
   {canonical: 'southeast', phrases: ['to the southeast of', 'to the south-east of', 'southeast of', 'south-east of', 'southeast', 'south-east'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: 1, dns: -1}, inverse: 'northwest', display: 'southeast of'},
   {canonical: 'southwest', phrases: ['to the southwest of', 'to the south-west of', 'southwest of', 'south-west of', 'southwest', 'south-west'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: -1, dns: -1}, inverse: 'northeast', display: 'southwest of'},
-  {canonical: 'inside', phrases: ['inside of', 'inside', 'within'], kind: 'containment', sign: 1, inverse: 'contains', display: 'inside'},
-  {canonical: 'outside', phrases: ['outside of', 'outside'], kind: 'containment', sign: -1, inverse: 'outside', display: 'outside'}
+  {canonical: 'inside', phrases: ['inside and touching', 'inside of', 'inside', 'within'], kind: 'containment', sign: 1, inverse: 'contains', display: 'inside'},
+  {canonical: 'outside', phrases: ['disconnected from', 'outside of', 'outside'], kind: 'containment', sign: -1, inverse: 'outside', display: 'outside'}
 ])
 
 const SPATIAL_BY_PHRASE = (() => {
@@ -798,7 +866,15 @@ const SPATIAL_BY_PHRASE = (() => {
 })()
 
 const SPATIAL_PREFIXES_SORTED = SPATIAL_RELATION_DEFS
-  .flatMap(def => def.phrases.filter(p => p.includes(' ') || ['above', 'below', 'behind', 'inside', 'outside', 'under', 'over', 'beneath', 'underneath', 'within'].includes(p)).map(p => ({phrase: p, def})))
+  .flatMap(def =>
+    def.phrases
+      .filter(
+        p =>
+          p.includes(' ') ||
+          ['above', 'below', 'behind', 'inside', 'outside', 'under', 'over', 'beneath', 'underneath', 'within'].includes(p)
+      )
+      .map(p => ({phrase: p, def}))
+  )
   .sort((a, b) => b.phrase.length - a.phrase.length)
 
 export function lookupSpatialRelation(raw) {
@@ -810,35 +886,304 @@ export function lookupSpatialRelation(raw) {
   return SPATIAL_BY_PHRASE.get(clean) ?? null
 }
 
+export function clockHourToSpatialRelation(h1, h2 = null) {
+  const h = h2 !== null ? (Number(h1) + Number(h2)) / 2 : Number(h1)
+  if (!Number.isFinite(h) || h <= 0 || h > 12) return null
+  if (h === 12) return lookupSpatialRelation('above')
+  if (h > 0 && h < 3) return lookupSpatialRelation('upper-right')
+  if (h === 3) return lookupSpatialRelation('right')
+  if (h > 3 && h < 6) return lookupSpatialRelation('lower-right')
+  if (h === 6) return lookupSpatialRelation('below')
+  if (h > 6 && h < 9) return lookupSpatialRelation('lower-left')
+  if (h === 9) return lookupSpatialRelation('left')
+  if (h > 9 && h < 12) return lookupSpatialRelation('upper-left')
+  return null
+}
+
 export function parseSpatialComplement(rawText) {
-  const clean = String(rawText ?? '').trim().replace(/[.,;!?]+$/g, '').trim()
+  let clean = String(rawText ?? '')
+    .trim()
+    .replace(/[.,;!?]+$/g, '')
+    .replace(/,?\s+too$/i, '')
+    .replace(/^(?:on\s+the\s+same\s+(?:horizontal|vertical)\s+plane\s+)?(?:positioned|placed|located|situated|sitting|standing|lying|directly|immediately)\s+/i, '')
+    .replace(/^on\s+the\s+same\s+(?:horizontal|vertical)\s+plane\s+(?:directly\s+)?/i, '')
+    .replace(/\s+(?:with\s+a\s+small\s+gap\s+between\s+them|and\s+is\s+on\s+the\s+same\s+(?:horizontal|vertical)\s+plane|at\s+(?:approximately\s+|about\s+)?an?\s+(?:angle\s+of\s+(?:about\s+|approximately\s+)?)?45[- ]degrees?(?:\s+angle)?)$/i, '')
+    .trim()
   const low = clean.toLowerCase().replace(/\s+/g, ' ')
+
+  // "at a 45 degree angle to Q, in the lower lefthand corner"
+  const angleCorner = clean.match(
+    /^at\s+an?\s+45[- ]degrees?\s+angle\s+(?:to|from|of)\s+(.+?)\s*,\s*in\s+the\s+(upper|lower|top|bottom)[-\s]*(left|right)(?:hand)?\s+corner$/i
+  )
+  if (angleCorner) {
+    const v = angleCorner[2].toLowerCase()
+    const h = angleCorner[3].toLowerCase()
+    const dir = (v === 'upper' || v === 'top' ? 'upper-' : 'lower-') + h
+    return {spatial: lookupSpatialRelation(dir), object: canonicalizeSpatialEntity(angleCorner[1])}
+  }
+
+  // Clock-face complement: "at [the] 9 o'clock [position] relative to Z" / "above Z at 2 o'clock" / "at the 10 position of a clock face [from U]"
+  const clkRel = clean.match(
+    /^(?:at\s+)?(?:the\s+)?(\d{1,2})(?:\s*(?:o['’]clock|position))?(?:\s+position)?(?:\s+of\s+a\s+clock\s+face)?\s+(?:relative\s+to|from|of)\s+(.+)$/i
+  )
+  if (clkRel) {
+    const sp = clockHourToSpatialRelation(Number(clkRel[1]))
+    if (sp) return {spatial: sp, object: canonicalizeSpatialEntity(clkRel[2])}
+  }
+  const aboveAtClk = clean.match(/^(?:above|below|over|under|near|beside)\s+(.+?)\s+at\s+(?:the\s+)?(\d{1,2})\s*(?:o['’]clock|position)\b/i)
+  if (aboveAtClk) {
+    const sp = clockHourToSpatialRelation(Number(aboveAtClk[2]))
+    if (sp) return {spatial: sp, object: canonicalizeSpatialEntity(aboveAtClk[1])}
+  }
+
+  // Dual-axis same-anchor complement: "above Q and to the right of Q", "above object Q and to the right of it", "above X and to the left"
+  const dualSame = clean.match(
+    /^(?:diagonally\s+)?(above|over|higher|upper|below|under|lower)\s+(?!and\b)(.+?)\s+(?:and\s+)?(?:slightly\s+|diagonally\s+)?(?:(?:to|on)\s+the\s+)?(left|right)(?:\s+side)?(?:\s+of\s+(.+))?$/i
+  )
+  if (dualSame) {
+    const v = dualSame[1].toLowerCase()
+    const h = dualSame[3].toLowerCase()
+    const objA = canonicalizeSpatialEntity(dualSame[2])
+    const rawB = dualSame[4] ? dualSame[4].trim() : ''
+    const objB = rawB ? canonicalizeSpatialEntity(rawB) : objA
+    if (objA && (!rawB || ['it', 'them', 'that', 'him', 'her'].includes(rawB.toLowerCase()) || objA.toLowerCase() === objB.toLowerCase())) {
+      const dir = (['above', 'over', 'higher', 'upper'].includes(v) ? 'upper-' : 'lower-') + h
+      return {spatial: lookupSpatialRelation(dir), object: objA}
+    }
+  }
+
+  // Horizontal-first same-anchor complement: "to the left of S and below S", "on the left side of A and above it"
+  const dualSameHV = clean.match(
+    /^(?:diagonally\s+)?(?:(?:to|on)\s+the\s+)?(left|right)(?:\s+side)?\s+(?:of|to)\s+(.+?)\s+and\s+(?:slightly\s+|diagonally\s+)?(above|over|higher|upper|below|under|lower)(?:\s+(?:of\s+)?(.+))?$/i
+  )
+  if (dualSameHV) {
+    const h = dualSameHV[1].toLowerCase()
+    const v = dualSameHV[3].toLowerCase()
+    const objA = canonicalizeSpatialEntity(dualSameHV[2])
+    const rawB = dualSameHV[4] ? dualSameHV[4].trim() : ''
+    const objB = rawB ? canonicalizeSpatialEntity(rawB) : objA
+    if (objA && (!rawB || ['it', 'them', 'that', 'him', 'her'].includes(rawB.toLowerCase()) || objA.toLowerCase() === objB.toLowerCase())) {
+      const dir = (['above', 'over', 'higher', 'upper'].includes(v) ? 'upper-' : 'lower-') + h
+      return {spatial: lookupSpatialRelation(dir), object: objA}
+    }
+  }
+
+  // Dual-direction-first (vertical + horizontal): "lower and slightly to the left of the object M", "above and to the right of O"
+  const dualVH = clean.match(
+    /^(?:diagonally\s+)?(above|over|higher|upper|below|under|lower)\s+and\s+(?:slightly\s+|diagonally\s+)?(?:(?:to|on)\s+the\s+)?(left|right)(?:\s+side)?\s+(?:of|to|from)\s+(.+)$/i
+  )
+  if (dualVH) {
+    const v = dualVH[1].toLowerCase()
+    const h = dualVH[2].toLowerCase()
+    const dir = (['above', 'over', 'higher', 'upper'].includes(v) ? 'upper-' : 'lower-') + h
+    return {spatial: lookupSpatialRelation(dir), object: canonicalizeSpatialEntity(dualVH[3])}
+  }
+
+  // Dual-direction-first (horizontal + vertical): "on the right side and below J", "to the right and above C", "diagonally right and above P"
+  const dualHV = clean.match(
+    /^(?:diagonally\s+)?(?:(?:to|on)\s+the\s+)?(left|right)(?:\s+side)?\s+and\s+(?:slightly\s+|diagonally\s+)?(above|over|higher|upper|below|under|lower)\s+(?:of\s+)?(.+)$/i
+  )
+  if (dualHV) {
+    const h = dualHV[1].toLowerCase()
+    const v = dualHV[2].toLowerCase()
+    const dir = (['above', 'over', 'higher', 'upper'].includes(v) ? 'upper-' : 'lower-') + h
+    return {spatial: lookupSpatialRelation(dir), object: canonicalizeSpatialEntity(dualHV[3])}
+  }
+
+  // "in the left/right/upper/lower/top/bottom direction of X"
+  const dirNoun = clean.match(/^(?:in\s+)?the\s+(left|right|top|bottom|upper|lower|north|south|east|west)\s+direction\s+(?:of|from|to)\s+(.+)$/i)
+  if (dirNoun) {
+    const dWord = dirNoun[1].toLowerCase()
+    const mapped = dWord === 'top' || dWord === 'upper' ? 'above' : dWord === 'bottom' || dWord === 'lower' ? 'below' : dWord
+    const sp = lookupSpatialRelation(mapped)
+    if (sp) return {spatial: sp, object: canonicalizeSpatialEntity(dirNoun[2])}
+  }
+
   for (const {phrase, def} of SPATIAL_PREFIXES_SORTED) {
     if (low.startsWith(phrase + ' ')) {
-      const rest = clean.slice(phrase.length).trim().replace(/^(?:of\s+)/i, '').trim()
-      if (rest) return {spatial: def, object: rest}
+      const rest = clean.slice(phrase.length).trim().replace(/^(?:of|to)\s+/i, '').trim()
+      if (rest) return {spatial: def, object: canonicalizeSpatialEntity(rest)}
     }
   }
   return null
 }
 
-function combineMonotoneAxis(steps, key) {
-  let sawPos = false
-  let sawNeg = false
-  for (const v of steps) {
-    const d = v[key] ?? 0
-    if (d > 0) sawPos = true
-    if (d < 0) sawNeg = true
+// Extract structured 2D/containment spatial edges `[{from, to, spatial}]` from multi-pattern spatial prose
+// (including clock-face centers, `"presents <dir> to"`, `"Z is at the bottom and H is on the top"`,
+//  `"U and F are horizontal and U is to the left of F"`, and inverted PP-first clauses).
+export function extractSpatialEdgesFromText(rawText) {
+  const edges = []
+  const sentences = String(rawText ?? '')
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map(s => s.trim().replace(/[.!?]+$/, '').trim())
+    .filter(Boolean)
+
+  for (const sent of sentences) {
+    // 1. "If O is the center of a clock face, Z is located between 4 and 5" / "at 10"
+    const centerClk = sent.match(
+      /^if\s+(.+?)\s+is\s+(?:at\s+)?the\s+cent(?:er|re)\s+of\s+a\s+clock(?:\s+face)?\s*,\s*(.+?)\s+is\s+(?:located\s+|positioned\s+|placed\s+)?(?:between\s+(\d{1,2})\s+and\s+(\d{1,2})|at\s+(?:the\s+)?(\d{1,2}))/i
+    )
+    if (centerClk) {
+      const center = canonicalizeSpatialEntity(centerClk[1])
+      const target = canonicalizeSpatialEntity(centerClk[2])
+      const sp = centerClk[3]
+        ? clockHourToSpatialRelation(Number(centerClk[3]), Number(centerClk[4]))
+        : clockHourToSpatialRelation(Number(centerClk[5]))
+      if (center && target && sp) {
+        edges.push({from: target, to: center, rawFrom: target, rawTo: center, spatial: sp})
+        continue
+      }
+    }
+
+    // 2. "U is there and B is at the 10 position of a clock face"
+    const thereClk = sent.match(
+      /^(.+?)\s+is\s+there\s+and\s+(.+?)\s+is\s+(?:located\s+|placed\s+)?(?:between\s+(\d{1,2})\s+and\s+(\d{1,2})|at\s+(?:the\s+)?(\d{1,2}))(?:\s*(?:o['’]clock|position))?(?:\s+of\s+a\s+clock(?:\s+face)?)?/i
+    )
+    if (thereClk) {
+      const center = canonicalizeSpatialEntity(thereClk[1])
+      const target = canonicalizeSpatialEntity(thereClk[2])
+      const sp = thereClk[3]
+        ? clockHourToSpatialRelation(Number(thereClk[3]), Number(thereClk[4]))
+        : clockHourToSpatialRelation(Number(thereClk[5]))
+      if (center && target && sp) {
+        edges.push({from: target, to: center, rawFrom: target, rawTo: center, spatial: sp})
+        continue
+      }
+    }
+
+    // 2b. "B is [over] there and I is on the left/right/top/bottom"
+    const thereDir = sent.match(
+      /^(.+?)\s+is\s+(?:over\s+)?there\s+and\s+(.+?)\s+is\s+(?:on|at|to)\s+the\s+(left|right|top|bottom|upper\s+left|upper\s+right|lower\s+left|lower\s+right)$/i
+    )
+    if (thereDir) {
+      const anchor = canonicalizeSpatialEntity(thereDir[1])
+      const target = canonicalizeSpatialEntity(thereDir[2])
+      const dRaw = thereDir[3].toLowerCase()
+      const sp = lookupSpatialRelation(dRaw === 'top' ? 'above' : dRaw === 'bottom' ? 'below' : dRaw)
+      if (anchor && target && sp) {
+        edges.push({from: target, to: anchor, rawFrom: target, rawTo: anchor, spatial: sp})
+        continue
+      }
+    }
+
+    // 3. "Z is at the bottom and H is on the top" / "Z is on the left and H is on the right"
+    const oppPair = sent.match(
+      /^(.+?)\s+is\s+(?:at|on)\s+the\s+(bottom|top|left|right)\s+and\s+(.+?)\s+is\s+(?:at|on)\s+the\s+(bottom|top|left|right)$/i
+    )
+    if (oppPair) {
+      const a = canonicalizeSpatialEntity(oppPair[1])
+      const dirA = oppPair[2].toLowerCase()
+      const b = canonicalizeSpatialEntity(oppPair[3])
+      const dirB = oppPair[4].toLowerCase()
+      if (dirA === 'bottom' && dirB === 'top') {
+        edges.push({from: a, to: b, rawFrom: a, rawTo: b, spatial: lookupSpatialRelation('below')})
+        continue
+      }
+      if (dirA === 'top' && dirB === 'bottom') {
+        edges.push({from: a, to: b, rawFrom: a, rawTo: b, spatial: lookupSpatialRelation('above')})
+        continue
+      }
+      if (dirA === 'left' && dirB === 'right') {
+        edges.push({from: a, to: b, rawFrom: a, rawTo: b, spatial: lookupSpatialRelation('left')})
+        continue
+      }
+      if (dirA === 'right' && dirB === 'left') {
+        edges.push({from: a, to: b, rawFrom: a, rawTo: b, spatial: lookupSpatialRelation('right')})
+        continue
+      }
+    }
+
+    // 3b. "Y and S are in a vertical/horizontal line with Y on top" / "A and V are both there with the object V below the object A"
+    const lineWith = sent.match(
+      /^(.+?)\s+and\s+(.+?)\s+are\s+(?:in\s+a\s+(?:vertical|horizontal)\s+line|both\s+there)\s+with\s+(.+?)\s+(on\s+top|at\s+the\s+top|at\s+the\s+bottom|on\s+the\s+bottom|on\s+the\s+left|on\s+the\s+right|(?:above|below|under|over|left\s+of|right\s+of)\s+.+)$/i
+    )
+    if (lineWith) {
+      const pair1 = canonicalizeSpatialEntity(lineWith[1])
+      const pair2 = canonicalizeSpatialEntity(lineWith[2])
+      const x = canonicalizeSpatialEntity(lineWith[3])
+      const pred = lineWith[4].trim()
+      const predLow = pred.toLowerCase()
+      const other = x.toLowerCase() === pair1.toLowerCase() ? pair2 : pair1
+      if (/^(?:on|at\s+the)\s+top$/.test(predLow)) {
+        edges.push({from: x, to: other, rawFrom: x, rawTo: other, spatial: lookupSpatialRelation('above')})
+        continue
+      }
+      if (/^(?:on|at)\s+the\s+bottom$/.test(predLow)) {
+        edges.push({from: x, to: other, rawFrom: x, rawTo: other, spatial: lookupSpatialRelation('below')})
+        continue
+      }
+      if (predLow === 'on the left') {
+        edges.push({from: x, to: other, rawFrom: x, rawTo: other, spatial: lookupSpatialRelation('left')})
+        continue
+      }
+      if (predLow === 'on the right') {
+        edges.push({from: x, to: other, rawFrom: x, rawTo: other, spatial: lookupSpatialRelation('right')})
+        continue
+      }
+      const parsedP = parseSpatialComplement(pred)
+      if (x && parsedP?.spatial && parsedP?.object) {
+        edges.push({from: x, to: parsedP.object, rawFrom: x, rawTo: parsedP.object, spatial: parsedP.spatial})
+        continue
+      }
+    }
+
+    // 4. Strip leading symmetric alignment prefix: "M and G are parallel, and M [is] on the right of G" / "U and F are horizontal and ..."
+    let coreSent = sent.replace(
+      /^.+?\s+and\s+.+?\s+are\s+(?:parallel|horizontal|vertical|next\s+to\s+each\s+other|aligned)(?:\s*,\s*|\s+)and\s+/i,
+      ''
+    )
+
+    // 5. "<A> presents <dir> [to|of] <B>"
+    const presMatch = coreSent.match(/^(.+?)\s+presents\s+(.+?)\s+(?:to|of)\s+(.+)$/i)
+    if (presMatch) {
+      const a = canonicalizeSpatialEntity(presMatch[1])
+      const sp = lookupSpatialRelation(presMatch[2])
+      const b = canonicalizeSpatialEntity(presMatch[3])
+      if (a && b && sp) {
+        edges.push({from: a, to: b, rawFrom: a, rawTo: b, spatial: sp})
+        continue
+      }
+    }
+    const presDirect = coreSent.match(/^(.+?)\s+presents\s+(above|below|over|under|left|right)\s+(.+)$/i)
+    if (presDirect) {
+      const a = canonicalizeSpatialEntity(presDirect[1])
+      const sp = lookupSpatialRelation(presDirect[2])
+      const b = canonicalizeSpatialEntity(presDirect[3])
+      if (a && b && sp) {
+        edges.push({from: a, to: b, rawFrom: a, rawTo: b, spatial: sp})
+        continue
+      }
+    }
+
+    // 6. Inverted PP-first spatial sentence: "To the south of X is Y" / "Behind X there is Y"
+    const invMatch = coreSent.match(/^(to\s+the\s+[a-z-]+\s+of|in\s+front\s+of|behind|above|below|over|under|inside|within)\s+(.+?)\s+(?:there\s+)?(?:is|are)\s+(.+)$/i)
+    if (invMatch) {
+      const sp = lookupSpatialRelation(invMatch[1].replace(/\s+of$/i, '')) || lookupSpatialRelation(invMatch[1])
+      const anchor = canonicalizeSpatialEntity(invMatch[2])
+      const subj = canonicalizeSpatialEntity(invMatch[3])
+      if (sp && anchor && subj) {
+        edges.push({from: subj, to: anchor, rawFrom: subj, rawTo: anchor, spatial: sp})
+        continue
+      }
+    }
+
+    // 7. Standard "<A> [is|are] <spatialComplement>" (including verbless ellipsis after parallel prefix: "M on the right of G")
+    const copMatch = coreSent.match(/^(.+?)\s+(?:is|are|was|were)\s+(.+)$/i) || coreSent.match(/^([A-Za-z0-9]{1,3})\s+((?:on|to|at|in)\s+.+)$/i)
+    if (copMatch) {
+      const a = canonicalizeSpatialEntity(copMatch[1])
+      const parsed = parseSpatialComplement(copMatch[2])
+      if (a && parsed?.spatial && parsed?.object) {
+        edges.push({from: a, to: parsed.object, rawFrom: a, rawTo: parsed.object, spatial: parsed.spatial})
+      }
+    }
   }
-  if (sawPos && sawNeg) return null
-  if (sawPos) return 1
-  if (sawNeg) return -1
-  return 0
+
+  return edges
 }
 
 export function describeSpatialVector(vec) {
-  const {dx = 0, dy = 0, dz = 0, dew = 0, dns = 0} = vec ?? {}
-  if (dns !== 0 || dew !== 0) {
+  const {dx = 0, dy = 0, dz = 0, dew = 0, dns = 0, pureCompass = false} = vec ?? {}
+  if (pureCompass && (dns !== 0 || dew !== 0) && dx === 0 && dy === 0) {
     if (dns > 0 && dew === 0) return lookupSpatialRelation('north')
     if (dns < 0 && dew === 0) return lookupSpatialRelation('south')
     if (dns === 0 && dew > 0) return lookupSpatialRelation('east')
@@ -848,37 +1193,33 @@ export function describeSpatialVector(vec) {
     if (dns < 0 && dew > 0) return lookupSpatialRelation('southeast')
     if (dns < 0 && dew < 0) return lookupSpatialRelation('southwest')
   }
-  const parts = []
-  if (dy > 0) parts.push('above')
-  else if (dy < 0) parts.push('below')
-  if (dx < 0) parts.push('to the left of')
-  else if (dx > 0) parts.push('to the right of')
-  if (dz > 0) parts.push('in front of')
-  else if (dz < 0) parts.push('behind')
-  if (!parts.length) return null
-  if (parts.length === 1) return lookupSpatialRelation(parts[0])
-  return {
-    canonical: parts.join(' and '),
-    kind: 'vector',
-    vec: {dx, dy, dz, dew, dns},
-    display: parts.join(' and ')
-  }
+  const ex = dx + dew
+  const ey = dy + dns
+  if (ey > 0 && ex < 0) return lookupSpatialRelation('upper-left')
+  if (ey > 0 && ex > 0) return lookupSpatialRelation('upper-right')
+  if (ey < 0 && ex < 0) return lookupSpatialRelation('lower-left')
+  if (ey < 0 && ex > 0) return lookupSpatialRelation('lower-right')
+  if (ey > 0 && ex === 0) return lookupSpatialRelation('above')
+  if (ey < 0 && ex === 0) return lookupSpatialRelation('below')
+  if (ey === 0 && ex < 0) return lookupSpatialRelation('left')
+  if (ey === 0 && ex > 0) return lookupSpatialRelation('right')
+  if (dz > 0) return lookupSpatialRelation('front')
+  if (dz < 0) return lookupSpatialRelation('behind')
+  if (ex === 0 && ey === 0 && dz === 0 && vec?.hasPath) return lookupSpatialRelation('overlap')
+  return null
 }
 
-export function inferSpatialClosure(seedEdges, maxHops = 5) {
-  const norm = s =>
-    String(s ?? '')
-      .trim()
-      .toLowerCase()
-      .replace(/^(?:the|a|an)\s+/i, '')
-      .replace(/\s+/g, ' ')
+export function inferSpatialClosure(seedEdges, maxHops = 8) {
+  const norm = s => canonicalizeSpatialEntity(s).toLowerCase()
   const displayByKey = new Map()
   const vecAdj = new Map()
   const insideAdj = new Map()
   const outsidePairs = new Map()
+  let sawXY = false
+  let sawCompass = false
 
   const recordNode = (k, raw) => {
-    const clean = String(raw ?? '').trim().replace(/^(?:the|a|an)\s+/i, '').trim()
+    const clean = canonicalizeSpatialEntity(raw)
     if (clean && (!displayByKey.has(k) || /^[A-Z]/.test(clean))) displayByKey.set(k, clean)
   }
   const pushAdj = (map, u, entry) => {
@@ -896,6 +1237,8 @@ export function inferSpatialClosure(seedEdges, maxHops = 5) {
     recordNode(b, e.rawTo || e.to)
     const step = e.step || `${displayByKey.get(a)} is ${def.display} ${displayByKey.get(b)}`
     if (def.kind === 'vector') {
+      if ((def.vec.dx || 0) !== 0 || (def.vec.dy || 0) !== 0) sawXY = true
+      if ((def.vec.dew || 0) !== 0 || (def.vec.dns || 0) !== 0) sawCompass = true
       pushAdj(vecAdj, a, {to: b, vec: def.vec, step})
       const invVec = {
         dx: -(def.vec.dx || 0),
@@ -909,8 +1252,11 @@ export function inferSpatialClosure(seedEdges, maxHops = 5) {
       pushAdj(insideAdj, a, {to: b, step})
     } else if (def.canonical === 'outside') {
       outsidePairs.set(`${a}|${b}`, step)
+      outsidePairs.set(`${b}|${a}`, step)
     }
   }
+
+  const pureCompass = sawCompass && !sawXY
 
   const isInside = (a, b) => {
     const q = [{node: a, steps: []}]
@@ -945,31 +1291,45 @@ export function inferSpatialClosure(seedEdges, maxHops = 5) {
     return null
   }
 
+  const signOf = n => (n > 0 ? 1 : n < 0 ? -1 : 0)
+
   const findVectorRelation = (a, b) => {
     const q = [{node: a, vecs: [], steps: []}]
     const seen = new Set([a])
     while (q.length) {
       const cur = q.shift()
       if (cur.node === b && cur.vecs.length) {
-        const dx = combineMonotoneAxis(cur.vecs, 'dx')
-        const dy = combineMonotoneAxis(cur.vecs, 'dy')
-        const dz = combineMonotoneAxis(cur.vecs, 'dz')
-        const dew = combineMonotoneAxis(cur.vecs, 'dew')
-        const dns = combineMonotoneAxis(cur.vecs, 'dns')
-        const vec = {
-          dx: dx ?? 0,
-          dy: dy ?? 0,
-          dz: dz ?? 0,
-          dew: dew ?? 0,
-          dns: dns ?? 0,
-          undeterminedAxes: {
-            dx: dx === null,
-            dy: dy === null,
-            dz: dz === null,
-            dew: dew === null,
-            dns: dns === null
-          }
+        let sumX = 0
+        let sumY = 0
+        let sumZ = 0
+        let sumEW = 0
+        let sumNS = 0
+        for (const v of cur.vecs) {
+          sumX += v.dx || 0
+          sumY += v.dy || 0
+          sumZ += v.dz || 0
+          sumEW += v.dew || 0
+          sumNS += v.dns || 0
         }
+        const vec = pureCompass
+          ? {
+              dx: 0,
+              dy: 0,
+              dz: signOf(sumZ),
+              dew: signOf(sumEW),
+              dns: signOf(sumNS),
+              pureCompass: true,
+              hasPath: true
+            }
+          : {
+              dx: signOf(sumX + sumEW),
+              dy: signOf(sumY + sumNS),
+              dz: signOf(sumZ),
+              dew: signOf(sumX + sumEW),
+              dns: signOf(sumY + sumNS),
+              pureCompass: false,
+              hasPath: true
+            }
         return {vec, desc: describeSpatialVector(vec), steps: [...new Set(cur.steps)]}
       }
       if (cur.vecs.length >= maxHops) continue
@@ -1009,17 +1369,28 @@ export function inferSpatialClosure(seedEdges, maxHops = 5) {
 
       const found = findVectorRelation(a, b)
       if (!found) return {verdict: 'unknown', steps: []}
+      if (def.canonical === 'overlap') {
+        const isOverlap =
+          found.vec.hasPath &&
+          found.vec.dx === 0 &&
+          found.vec.dy === 0 &&
+          found.vec.dz === 0 &&
+          found.vec.dew === 0 &&
+          found.vec.dns === 0
+        return isOverlap
+          ? {verdict: 'yes', rel: 'overlap', display: 'overlap', steps: found.steps}
+          : {verdict: 'no', rel: 'overlap', display: 'overlap', actual: found.desc?.display, steps: found.steps}
+      }
       const axes = ['dx', 'dy', 'dz', 'dew', 'dns'].filter(k => (def.vec[k] ?? 0) !== 0)
       if (!axes.length) return {verdict: 'unknown', steps: []}
-      if (axes.some(k => found.vec.undeterminedAxes?.[k])) {
-        return {verdict: 'unknown', steps: found.steps}
-      }
       const allMatch = axes.every(k => found.vec[k] === def.vec[k])
       if (allMatch) {
         return {verdict: 'yes', rel: def.canonical, display: def.display, steps: found.steps}
       }
-      const anyOpposite = axes.some(k => found.vec[k] === -def.vec[k] || (found.vec[k] === 0 && axes.length > 1))
-      if (anyOpposite && axes.every(k => found.vec[k] !== 0 || axes.length > 1)) {
+      const asks2D = axes.every(k => k !== 'dz')
+      const has2D = found.vec.dx !== 0 || found.vec.dy !== 0 || found.vec.dew !== 0 || found.vec.dns !== 0
+      const anyOpposite = axes.some(k => found.vec[k] === -def.vec[k] || (found.vec[k] === 0 && (axes.length > 1 || (asks2D && has2D))))
+      if (anyOpposite) {
         return {verdict: 'no', rel: def.canonical, display: def.display, actual: found.desc?.display, steps: found.steps}
       }
       return {verdict: 'unknown', steps: found.steps}

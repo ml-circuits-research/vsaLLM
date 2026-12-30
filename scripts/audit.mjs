@@ -51,7 +51,8 @@ const ALLOWED_SINGLE_POLICY_ARCHIVES = new Set([
   'weights/vsallm-runC.zip',
   'weights/vsallm-r2-v1.zip',
   'weights/vsallm-r2-v2.zip',
-  'weights/vsallm-r3-v3.zip'
+  'weights/vsallm-r3-v3.zip',
+  'weights/vsallm-r4-v4.zip'
 ])
 const MAX_POLICY_ARCHIVE_BYTES = 16 * 1024 * 1024
 

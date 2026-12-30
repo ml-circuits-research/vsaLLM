@@ -6,6 +6,10 @@
 import {canonicalTerm, termForms, normalizeTerm, emptyCommonsense} from '../kb/commonsense.mjs'
 import {
   parseQuantityPhrase,
+  parseFractionPhrase,
+  parsePercentagePhrase,
+  parseMultiplierPhrase,
+  parseEntityDesignator,
   parseNumberToken,
   parseClockTime,
   formatClockMinutes,
@@ -18,9 +22,12 @@ import {
   lookupComparativeAxis,
   lookupKinshipTerm,
   inferKinshipClosure,
+  canonicalizeSpatialEntity,
+  extractSpatialEdgesFromText,
   lookupSpatialRelation,
   parseSpatialComplement,
   inferSpatialClosure,
+  parseNarrativeTimeAnchor,
   GENERIC_RULE_HEAD_NOUNS,
   SELF_OP_ARITHMETIC_CUES,
   isFramingOrShellNoun
@@ -28,6 +35,7 @@ import {
 import {ANAPHOR_WORDS, WH_WORDS} from '../kb/grammar.mjs'
 import {
   detectSentenceAct,
+  extractReadingClauses,
   extractConjunctiveRulesFromReading,
   extractEmbeddedKinshipRelations,
   extractFramingAndRelationalTarget
@@ -181,7 +189,27 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
     rawSubj = rs.lastSubject
   }
   const cleanSubjDisplay = rawSubj.replace(/^(?:the|a|an)\s+/i, '').trim() || rawSubj
-  const cleanObjDisplay = rawObj.replace(/^(?:the|a|an|to|with)\s+/i, '').trim() || rawObj
+  let cleanObjDisplay = rawObj.replace(/^(?:the|a|an|to|with)\s+/i, '').trim() || rawObj
+
+  // Extract optional numeric edge weight on `connected_to` ("node 1 with weight 4" or prop="weight 4" / "4")
+  let edgeWeight = null
+  if (rel === 'connected_to') {
+    const inlineW = cleanObjDisplay.match(/^(.+?)\s+with\s+(?:a\s+)?(?:weight|cost|length|distance)(?:\s+of)?\s+([+-]?\d+(?:\.\d+)?)$/i)
+    if (inlineW) {
+      cleanObjDisplay = inlineW[1].trim()
+      edgeWeight = Number(inlineW[2])
+    }
+    if (edgeWeight === null && rawProp) {
+      const propW = rawProp.match(/^(?:(?:with\s+)?(?:weight|cost|length|distance)(?:\s+of)?\s+)?([+-]?\d+(?:\.\d+)?)$/i)
+      if (propW) edgeWeight = Number(propW[1])
+    }
+  }
+
+  const timeAnchor =
+    ['moves_to', 'at_loc', 'holds_at'].includes(rel)
+      ? parseNarrativeTimeAnchor(rawProp) || parseNarrativeTimeAnchor(args.scope?.anchor || rs.scope?.anchor || '')
+      : null
+
   const weightInfo = parseWeight(args.weight, cleanObjDisplay)
   const subject = canonicalTerm(cleanSubjDisplay, cs?.terms)
   const object = canonicalTerm(cleanObjDisplay, cs?.terms)
@@ -245,6 +273,10 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
     rawSubject: cleanSubjDisplay,
     object,
     rawObject: cleanObjDisplay,
+    ...(Number.isFinite(edgeWeight) ? {edgeWeight} : {}),
+    ...(timeAnchor ? {timeAnchor} : {}),
+    ...(args.fromGender ? {fromGender: args.fromGender} : {}),
+    ...(args.toGender ? {toGender: args.toGender} : {}),
     ...(antecedents?.length ? {antecedents} : {}),
     ...(targetEntity ? {targetEntity, rawTargetEntity: String(args.targetEntity).trim()} : {}),
     ...(comp
@@ -255,7 +287,7 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
           compDir: comp.sign,
           compSignByAxis: comp.signByAxis
         }
-      : rawProp && !antecedents
+      : rawProp && !antecedents && edgeWeight === null
         ? {prop: canonicalTerm(rawProp, cs?.terms) || rawProp}
         : {}),
     scope,
@@ -266,8 +298,17 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
     order: rs.nextId
   }
   premise.key = premiseKeyOf(premise)
-  if (rs.premiseKeys.includes(premise.key)) {
+  const isChronologicalFluent = rel === 'moves_to' || rel === 'holds_at'
+  if (!isChronologicalFluent && rs.premiseKeys.includes(premise.key)) {
     return {reason: rs, added: false, premise, duplicate: true}
+  }
+  if (isChronologicalFluent) {
+    const latestSameFluent = [...rs.premises]
+      .reverse()
+      .find(p => p && !p.retracted && p.rel === rel && p.subject === subject && (p.scope?.mode ?? 'world') === (scope.mode ?? 'world'))
+    if (latestSameFluent && latestSameFluent.key === premise.key) {
+      return {reason: rs, added: false, premise, duplicate: true}
+    }
   }
   let basePremises = rs.premises
   // Mark earlier positive world-scope `made_of`/`at_loc`/`holds_at` premises `superseded: true` rather than deleting them
@@ -559,7 +600,7 @@ function parseAnchorStep(anchor) {
   return m ? Number(m[1]) : null
 }
 
-function solveTemporal(subject, rel, object, facts, cs, prop = '') {
+function solveTemporal(subject, rel, object, facts, cs, prop = '', readingWords = []) {
   const s = canonicalTerm(subject, cs?.terms)
   const o = canonicalTerm(object, cs?.terms)
   const temporalEdges = facts.sessionFacts.filter(f => ['before', 'after', 'during', 'until'].includes(f.rel) && f.polarity > 0)
@@ -567,10 +608,38 @@ function solveTemporal(subject, rel, object, facts, cs, prop = '') {
   const fluentEdges = chronPool.filter(f => ['moves_to', 'holds_at', 'at_loc'].includes(f.rel) && f.scope?.mode !== 'believe')
 
   if (rel === 'at_loc' || rel === 'holds_at' || rel === 'moves_to' || (!temporalEdges.length && fluentEdges.length)) {
-    const sorted = [...fluentEdges].sort((a, b) => {
+    // Compute narrative chronological rank (`yesterday` < `this morning` < `this afternoon` < `this evening`, plus `"before that"`!)
+    const byOrder = [...fluentEdges].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    const hasAnyNarrativeAnchor = byOrder.some(e => Boolean(e.timeAnchor || parseNarrativeTimeAnchor(e.prop || '')))
+    const narrativeScore = new Map()
+    let prevScore = 25
+    for (let i = 0; i < byOrder.length; i++) {
+      const e = byOrder[i]
+      const anc = e.timeAnchor ?? parseNarrativeTimeAnchor(e.prop || '')
+      let sc
+      if (anc?.rank !== undefined) {
+        sc = anc.rank + i * 0.001
+        prevScore = anc.rank
+      } else if (anc?.relative === 'before_prev') {
+        sc = prevScore - 0.5 + i * 0.0001
+        prevScore = sc
+      } else if (anc?.relative === 'after_prev') {
+        sc = prevScore + 0.5 + i * 0.0001
+        prevScore = sc
+      } else {
+        sc = hasAnyNarrativeAnchor ? prevScore + 0.01 * (i + 1) : i
+      }
+      narrativeScore.set(e, sc)
+    }
+
+    const sorted = [...byOrder].sort((a, b) => {
       const ta = parseAnchorStep(a.scope?.anchor)
       const tb = parseAnchorStep(b.scope?.anchor)
       if (ta != null && tb != null && ta !== tb) return ta - tb
+      if (hasAnyNarrativeAnchor) {
+        const diff = (narrativeScore.get(a) ?? 0) - (narrativeScore.get(b) ?? 0)
+        if (Math.abs(diff) > 1e-9) return diff
+      }
       return (a.order ?? 0) - (b.order ?? 0)
     })
     const moverAgents = new Set(sorted.filter(e => e.rel === 'moves_to' && e.polarity > 0).map(e => e.subject))
@@ -627,7 +696,35 @@ function solveTemporal(subject, rel, object, facts, cs, prop = '') {
       }
     }
 
-    // bAbI Task 3: "Where was <subject> before <object>?" (`prop === 'before'` and `o` is a location)
+    // ToMi / Memory query: "Where was <subject> at the beginning / initially / originally?"
+    const lowRWords = (readingWords ?? []).map(w => String(w ?? '').toLowerCase())
+    const asksBeginning =
+      normalizeTerm(prop) === 'beginning' ||
+      lowRWords.includes('beginning') ||
+      lowRWords.includes('initially') ||
+      lowRWords.includes('originally') ||
+      (lowRWords.includes('first') && lowRWords[0] === 'where')
+    if (asksBeginning && s) {
+      const hist = locHistory.get(s) ?? []
+      if (hist.length > 0) {
+        const initLoc = hist[0]
+        return {
+          verdict: 'yes',
+          openQuery: true,
+          values: [initLoc],
+          polarity: 1,
+          op: 'temporal',
+          rel,
+          subject: s,
+          object: initLoc,
+          location: initLoc,
+          steps: trace,
+          sources: ['session']
+        }
+      }
+    }
+
+    // bAbI Task 3 & Task 14: "Where was/did <subject> [go] before <object>?" (`prop === 'before'` and `o` is a location)
     if (normalizeTerm(prop) === 'before' && s && o) {
       const hist = locHistory.get(s) ?? []
       let idx = -1
@@ -997,21 +1094,50 @@ function solveBelief(subject, rel, object, reasonState, facts, cs, {prop = '', r
   }
 }
 
-// Transitive graph connectivity & shortest-path distance solver (`rel.connected_to` — Opus §3.6).
+// Graph solver (`rel.connected_to`): transitive reachability, weighted Dijkstra & unweighted BFS shortest-path length,
+// direct-edge adjacency, node degree / neighbor-count queries, and closed vertex-designator isolated nodes.
 function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWords = []} = {}) {
   const s = canonicalTerm(subject, cs?.terms)
   const o = canonicalTerm(object, cs?.terms)
   const dispS = resolveDisplayTerm(s, subject, facts, cs)
   const dispO = resolveDisplayTerm(o, object, facts, cs)
   const connEdges = facts.sessionFacts.filter(f => f.rel === 'connected_to' && f.scope?.mode !== 'believe')
-  const lowQ = readingWords.map(w => String(w ?? '').toLowerCase())
-  const propLow = String(prop ?? '').toLowerCase()
-  const asksDistance =
-    ['hops', 'hop', 'steps', 'step', 'distance', 'shortest', 'edges', 'length'].includes(propLow) ||
-    (lowQ.includes('how') && lowQ.includes('many')) ||
-    lowQ.some(w => ['hops', 'steps', 'distance'].includes(w))
 
-  if (!s || !o || !connEdges.length) {
+  const lowR = (readingWords ?? []).map(w => String(w ?? '').toLowerCase())
+  const joinedR = lowR.join(' ')
+  const propLow = normalizeTerm(prop)
+
+  const asksShortestPath =
+    propLow === 'shortest_path' ||
+    propLow === 'shortest path' ||
+    propLow === 'distance' ||
+    ['hops', 'hop', 'steps', 'step', 'shortest', 'edges', 'length'].includes(propLow) ||
+    /\bshortest\s+path\b/.test(joinedR) ||
+    /\bminimum\s+(?:weight|distance|cost|hops|steps|edges)\b/.test(joinedR) ||
+    /\bhow\s+many\s+(?:hops|steps|edges)\b/.test(joinedR) ||
+    (lowR.includes('how') && lowR.includes('many') && lowR.some(w => ['hops', 'steps', 'distance'].includes(w))) ||
+    (/\bdistance\b/.test(joinedR) && Boolean(s && o))
+  const asksDistance = asksShortestPath
+  const asksDegree =
+    propLow === 'degree' ||
+    /\bdegree\s+of\b/.test(joinedR) ||
+    /\bhow\s+many\s+(?:neighbors|neighbours)\b/.test(joinedR) ||
+    (/\bhow\s+many\s+(?:nodes|vertices|edges)\b/.test(joinedR) && !o)
+  const sDesig = parseEntityDesignator(subject)
+  const oDesig = parseEntityDesignator(object)
+  const asksDirectEdge =
+    !asksShortestPath &&
+    !asksDegree &&
+    (propLow === 'direct_edge' ||
+      propLow === 'direct edge' ||
+      /\b(?:an|direct)\s+edge\b/.test(joinedR) ||
+      /\bdirectly\s+connected\b/.test(joinedR) ||
+      /\badjacent\b/.test(joinedR) ||
+      (Boolean(sDesig && oDesig) &&
+        lowR.includes('connected') &&
+        !/\b(?:path|route|get|travel|reach|reachable|walk|fly)\b/.test(joinedR)))
+
+  if (!s || (!o && !asksDegree) || !connEdges.length) {
     return {
       verdict: 'unknown',
       polarity: 0,
@@ -1030,15 +1156,25 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
   const certainAdj = new Map()
   const uncertainAdj = new Map()
   const blockedDirect = new Set()
+  const desigHeadsInGraph = new Set()
+  let allEdgesAreDesignators = true
 
   const addAdj = (map, u, v, edge) => {
     if (!map.has(u)) map.set(u, [])
-    map.get(u).push({to: v, edge})
+    map.get(u).push({to: v, edge, weight: Number.isFinite(edge.edgeWeight) ? Number(edge.edgeWeight) : 1})
   }
 
   for (const e of connEdges) {
     graphNodes.add(e.subject)
     graphNodes.add(e.object)
+    const dS = parseEntityDesignator(e.rawSubject || e.subject)
+    const dO = parseEntityDesignator(e.rawObject || e.object)
+    if (dS && dO) {
+      desigHeadsInGraph.add(dS.head.toLowerCase())
+      desigHeadsInGraph.add(dO.head.toLowerCase())
+    } else {
+      allEdgesAreDesignators = false
+    }
     const isDirected = e.prop === 'directed' || e.prop === 'one_way'
     if (e.polarity < 0) {
       blockedDirect.add(`${e.subject}|${e.object}`)
@@ -1050,53 +1186,51 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
     if (!isDirected) addAdj(targetMap, e.object, e.subject, e)
   }
 
-  const bfs = includeUncertain => {
-    const q = [{node: s, nodes: [s], edges: []}]
-    const seen = new Set([s])
-    while (q.length) {
-      const cur = q.shift()
-      if (cur.node === o && cur.edges.length > 0) return cur
-      const neighbors = [
-        ...(certainAdj.get(cur.node) ?? []),
-        ...(includeUncertain ? uncertainAdj.get(cur.node) ?? [] : [])
-      ]
-      for (const {to, edge} of neighbors) {
-        if (blockedDirect.has(`${cur.node}|${to}`)) continue
-        if (!seen.has(to)) {
-          seen.add(to)
-          q.push({node: to, nodes: [...cur.nodes, to], edges: [...cur.edges, edge]})
-        }
+  // In a closed indexed-vertex graph (`Node 0..N` / `Vertex 0..N`), an indexed vertex of the same designator head
+  // with 0 incident edges is an isolated vertex (degree 0, not open-world unknown).
+  const isKnownOrIsolatedDesignator = (term, desig) =>
+    graphNodes.has(term) ||
+    Boolean(allEdgesAreDesignators && desig && desigHeadsInGraph.size === 1 && desigHeadsInGraph.has(desig.head.toLowerCase()))
+
+  // Mode A: Node Degree / Neighbor-Count Query
+  if (asksDegree) {
+    if (!isKnownOrIsolatedDesignator(s, sDesig)) {
+      return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'connected_to', subject: s, object: '', displaySubject: dispS, displayObject: '', steps: [], sources: ['session']}
+    }
+    const uniqueNeighbors = new Set()
+    const usedEdges = []
+    for (const {to, edge} of certainAdj.get(s) ?? []) {
+      if (!blockedDirect.has(`${s}|${to}`) && !uniqueNeighbors.has(to)) {
+        uniqueNeighbors.add(to)
+        usedEdges.push(edge)
       }
     }
-    return null
-  }
-
-  if (sameTerm(s, o, cs) && graphNodes.has(s)) {
+    const deg = uniqueNeighbors.size
     return {
       verdict: 'yes',
+      openQuery: true,
+      values: [String(deg)],
+      degree: deg,
+      graphMode: 'degree',
       polarity: 1,
       op: 'check',
       rel: 'connected_to',
       subject: s,
-      object: o,
+      object: String(deg),
       displaySubject: dispS,
-      displayObject: dispO,
-      pathNodes: [dispS],
-      steps: [],
+      displayObject: String(deg),
+      steps: usedEdges.map(edgeText),
       sources: ['session']
     }
   }
 
-  const certainPath = bfs(false)
-  if (certainPath) {
-    const pathNodes = certainPath.nodes.map(n => resolveDisplayTerm(n, '', facts, cs))
-    const hopCount = certainPath.edges.length
-    if (asksDistance) {
+  // Mode B: Direct-Edge Existence Query
+  if (asksDirectEdge) {
+    const directHit = (certainAdj.get(s) ?? []).find(x => sameTerm(x.to, o, cs) && !blockedDirect.has(`${s}|${x.to}`))
+    if (directHit) {
       return {
         verdict: 'yes',
-        openQuery: true,
-        values: [`${hopCount} ${hopCount === 1 ? 'step' : 'steps'}`],
-        asksDistance: true,
+        graphMode: 'direct_edge',
         polarity: 1,
         op: 'check',
         rel: 'connected_to',
@@ -1104,9 +1238,86 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
         object: o,
         displaySubject: dispS,
         displayObject: dispO,
+        pathNodes: [dispS, dispO],
+        hopCount: 1,
+        steps: [edgeText(directHit.edge)],
+        sources: ['session']
+      }
+    }
+    if (isKnownOrIsolatedDesignator(s, sDesig) && isKnownOrIsolatedDesignator(o, oDesig)) {
+      return {
+        verdict: 'no',
+        graphMode: 'direct_edge',
+        polarity: -1,
+        op: 'check',
+        rel: 'connected_to',
+        subject: s,
+        object: o,
+        displaySubject: dispS,
+        displayObject: dispO,
+        steps: connEdges.slice(0, 4).map(edgeText),
+        sources: ['session']
+      }
+    }
+    return {verdict: 'unknown', graphMode: 'direct_edge', polarity: 0, op: 'check', rel: 'connected_to', subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: ['session']}
+  }
+
+  // Mode C: Dijkstra Weighted / Unweighted Shortest-Path Solver
+  const dijkstra = includeUncertain => {
+    if (sameTerm(s, o, cs) && isKnownOrIsolatedDesignator(s, sDesig)) {
+      return {node: s, nodes: [s], edges: [], cost: 0}
+    }
+    const dist = new Map([[s, 0]])
+    const pq = [{node: s, nodes: [s], edges: [], cost: 0}]
+    while (pq.length) {
+      pq.sort((a, b) => a.cost - b.cost || a.edges.length - b.edges.length)
+      const cur = pq.shift()
+      if (cur.cost > (dist.get(cur.node) ?? Infinity)) continue
+      if (sameTerm(cur.node, o, cs) && cur.edges.length > 0) return cur
+      const neighbors = [
+        ...(certainAdj.get(cur.node) ?? []),
+        ...(includeUncertain ? uncertainAdj.get(cur.node) ?? [] : [])
+      ]
+      for (const {to, edge, weight} of neighbors) {
+        if (blockedDirect.has(`${cur.node}|${to}`)) continue
+        const nextCost = Math.round((cur.cost + weight) * 1e6) / 1e6
+        if (nextCost < (dist.get(to) ?? Infinity)) {
+          dist.set(to, nextCost)
+          pq.push({node: to, nodes: [...cur.nodes, to], edges: [...cur.edges, edge], cost: nextCost})
+        }
+      }
+    }
+    return null
+  }
+
+  const certainPath = dijkstra(false)
+  if (certainPath) {
+    const pathNodes = certainPath.nodes.map(n => resolveDisplayTerm(n, '', facts, cs))
+    const hasWeights = certainPath.edges.some(e => Number.isFinite(e.edgeWeight))
+    const distanceVal = hasWeights ? certainPath.cost : certainPath.edges.length
+    if (asksShortestPath) {
+      const explicitStepsUnit =
+        !hasWeights && !propLow && /\bsteps?\b/.test(joinedR) && !/\bshortest\s+path\b/.test(joinedR)
+      const valStr = explicitStepsUnit
+        ? `${distanceVal} ${distanceVal === 1 ? 'step' : 'steps'}`
+        : String(distanceVal)
+      return {
+        verdict: 'yes',
+        openQuery: true,
+        values: [valStr],
+        asksDistance: true,
+        graphMode: 'shortest_path',
+        shortestDistance: distanceVal,
+        hopCount: certainPath.edges.length,
         pathNodes,
-        hopCount,
         shortestPath: pathNodes.join(' → '),
+        polarity: 1,
+        op: 'check',
+        rel: 'connected_to',
+        subject: s,
+        object: o,
+        displaySubject: dispS,
+        displayObject: dispO,
         steps: certainPath.edges.map(edgeText),
         sources: ['session']
       }
@@ -1121,14 +1332,15 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
       displaySubject: dispS,
       displayObject: dispO,
       pathNodes,
-      hopCount,
+      hopCount: certainPath.edges.length,
+      shortestDistance: distanceVal,
       shortestPath: pathNodes.join(' → '),
       steps: certainPath.edges.map(edgeText),
       sources: ['session']
     }
   }
 
-  const maybePath = bfs(true)
+  const maybePath = dijkstra(true)
   if (maybePath) {
     return {
       verdict: 'unknown',
@@ -1145,8 +1357,8 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
     }
   }
 
-  // If either endpoint was never mentioned in the graph at all, reachability is genuinely unknown!
-  if (!graphNodes.has(s) || !graphNodes.has(o)) {
+  // If either endpoint was never mentioned in an open-world named graph, reachability is genuinely unknown!
+  if (!isKnownOrIsolatedDesignator(s, sDesig) || !isKnownOrIsolatedDesignator(o, oDesig)) {
     return {
       verdict: 'unknown',
       polarity: 0,
@@ -1161,7 +1373,7 @@ function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWord
     }
   }
 
-  // Both endpoints are stated nodes in the graph and lie in disconnected components (or are explicitly disconnected)
+  // Both endpoints belong to the graph (disconnected components or isolated designator vertex)
   const negStep = connEdges.find(
     e => e.polarity < 0 && ((e.subject === s && e.object === o) || (e.subject === o && e.object === s))
   )
@@ -1331,6 +1543,7 @@ function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = 
 // Forward-chaining Horn-clause property & conjunctive-rule closure for entity `s` (`All green, cold things are red`, `If X is big and furry then X is nice`).
 function deriveForwardRuleFacts(s, ancestors, facts, cs, maxRounds = 6) {
   const knownPos = new Map() // canonProp -> { polarity: 1, dist, tier, universal, isDefault, path }
+  const knownNeg = new Map() // canonProp -> { polarity: -1, dist, tier, universal, isDefault, path }
   const derivedEdges = [] // { rel, object, polarity, weight, tier, dist, isDefault, universal, path }
 
   for (const anc of ancestors) {
@@ -1362,6 +1575,15 @@ function deriveForwardRuleFacts(s, ancestors, facts, cs, maxRounds = 6) {
             isDefault: Boolean(e.isDefault),
             path: nextPath
           })
+        } else if (e.polarity < 0 && universal && !knownNeg.has(objCanon)) {
+          knownNeg.set(objCanon, {
+            polarity: -1,
+            dist: nextDist,
+            tier: nextTier,
+            universal,
+            isDefault: Boolean(e.isDefault),
+            path: nextPath
+          })
         }
       }
     }
@@ -1387,7 +1609,16 @@ function deriveForwardRuleFacts(s, ancestors, facts, cs, maxRounds = 6) {
 
       let reqAntecedents = []
       if (Array.isArray(rule.antecedents) && rule.antecedents.length >= 1) {
-        reqAntecedents = rule.antecedents.map(a => canonicalTerm(a, cs?.terms)).filter(Boolean)
+        reqAntecedents = rule.antecedents
+          .map(a => {
+            const rawA = String(a ?? '').trim()
+            if (rawA.startsWith('!not:')) {
+              const inner = canonicalTerm(rawA.slice(5), cs?.terms)
+              return inner ? `!not:${inner}` : ''
+            }
+            return canonicalTerm(rawA, cs?.terms)
+          })
+          .filter(Boolean)
       } else {
         const strippedSubj = stripGenericRuleSubject(rule.rawSubject || rule.subject)
         const antCanon = canonicalTerm(strippedSubj, cs?.terms)
@@ -1398,10 +1629,13 @@ function deriveForwardRuleFacts(s, ancestors, facts, cs, maxRounds = 6) {
       const matchedEntries = []
       let allSatisfied = true
       for (const ant of reqAntecedents) {
-        let hit = knownPos.get(ant)
+        const wantNeg = ant.startsWith('!not:')
+        const cleanAnt = wantNeg ? ant.slice(5) : ant
+        const pool = wantNeg ? knownNeg : knownPos
+        let hit = pool.get(cleanAnt)
         if (!hit) {
-          for (const [kp, val] of knownPos.entries()) {
-            if (sameTerm(kp, ant, cs)) {
+          for (const [kp, val] of pool.entries()) {
+            if (sameTerm(kp, cleanAnt, cs)) {
               hit = val
               break
             }
@@ -1457,6 +1691,16 @@ function deriveForwardRuleFacts(s, ancestors, facts, cs, maxRounds = 6) {
           path: mergedPath
         })
         changed = true
+      } else if (rule.polarity < 0 && universal && (outRel === 'has_prop' || outRel === 'is_a') && !knownNeg.has(objCanon)) {
+        knownNeg.set(objCanon, {
+          polarity: -1,
+          dist: maxDist,
+          tier: minTier,
+          universal,
+          isDefault,
+          path: mergedPath
+        })
+        changed = true
       }
     }
     if (!changed) break
@@ -1465,7 +1709,7 @@ function deriveForwardRuleFacts(s, ancestors, facts, cs, maxRounds = 6) {
   return derivedEdges
 }
 
-function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false) {
+function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false, {prop = '', readingWords = []} = {}) {
   const s = canonicalTerm(subject, cs?.terms)
   const o = canonicalTerm(object, cs?.terms)
   const ancestors = getAncestors(s, facts, cs, 6)
@@ -1474,7 +1718,7 @@ function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false) {
   const isGeoPlace = ancestors.some(a => GEO_KINDS.has(a.term))
 
   if (rel === 'at_loc' && facts.sessionFacts.some(f => f.rel === 'moves_to' && f.polarity > 0 && sameTerm(f.subject, s, cs))) {
-    return solveTemporal(s, rel, o, facts, cs)
+    return solveTemporal(s, rel, o, facts, cs, prop, readingWords)
   }
 
   // Open WH query ("What is a seat used for?", "Where is the flowerpot?")
@@ -1559,6 +1803,11 @@ function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false) {
   const hasExplicitPositiveRuleDerivation = forwardDerived.some(
     d => (d.rel === rel || (rel === 'has_prop' && d.rel === 'is_a')) && d.polarity > 0 && d.universal && sameTerm(d.object, o, cs)
   )
+  const lowRWords = (readingWords ?? []).map(w => String(w ?? '').toLowerCase())
+  const isStrictFormalRuleWorld =
+    lowRWords.includes('rules') ||
+    (lowRWords.includes('true') && lowRWords.includes('false') && lowRWords.includes('unknown')) ||
+    facts.sessionFacts.some(f => Array.isArray(f.antecedents) && f.antecedents.length >= 2)
 
   const candidates = []
   const partialCandidates = []
@@ -1573,7 +1822,7 @@ function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false) {
         const cand = {polarity: e.polarity, weight: e.weight ?? 1, tier: TIER_RANK[e.origin] ?? 1, dist: anc.dist, isDefault: Boolean(e.isDefault), path: [...anc.path, e]}
         if (isPartial) partialCandidates.push(cand)
         else candidates.push(cand)
-      } else if (e.polarity > 0 && !hasExplicitPositiveRuleDerivation && mutuallyExclusive(eObj, o, cs)) {
+      } else if (e.polarity > 0 && !isStrictFormalRuleWorld && !hasExplicitPositiveRuleDerivation && mutuallyExclusive(eObj, o, cs)) {
         // Mutual exclusion (e.g. green != red) is a default world heuristic; never overrides an explicit universal session rule (`All green, cold things are red`)!
         const cand = {polarity: -1, weight: e.weight ?? 1, tier: TIER_RANK[e.origin] ?? 1, dist: anc.dist + 2, isDefault: true, excludedBy: eObj, path: [...anc.path, e]}
         if (isPartial) partialCandidates.push(cand)
@@ -1623,7 +1872,16 @@ function extractKinshipSeedEdges(sessionFacts) {
     if (rawP) {
       const k = lookupKinshipTerm(rawP)
       if (k) {
-        edges.push({from: rawS, to: rawO, rawFrom: rawS, rawTo: rawO, base: k.base, fromGender: k.gender, step: `${rawS} is ${k.word} of ${rawO}`})
+        edges.push({
+          from: rawS,
+          to: rawO,
+          rawFrom: rawS,
+          rawTo: rawO,
+          base: k.base,
+          fromGender: f.fromGender || k.gender,
+          toGender: f.toGender || null,
+          step: `${rawS} is ${k.word} of ${rawO}`
+        })
         continue
       }
     }
@@ -1662,7 +1920,7 @@ function extractKinshipSeedEdges(sessionFacts) {
 function solveKinship(subject, rel, object, prop, facts, isWhQuestion = false) {
   const seedEdges = extractKinshipSeedEdges(facts.sessionFacts)
   if (!seedEdges.length) return null
-  const closure = inferKinshipClosure(seedEdges, 4)
+  const closure = inferKinshipClosure(seedEdges, 5)
 
   // Unpack `object` if given as `"Clara's grandmother"` or `"grandmother of Clara"`
   let effObj = String(object ?? '').trim()
@@ -1757,7 +2015,7 @@ function extractSpatialSeedEdges(sessionFacts) {
   const edges = []
   for (const f of sessionFacts ?? []) {
     if (f.polarity <= 0 || f.scope?.mode === 'believe') continue
-    const rawS = String(f.rawSubject || f.subject || '').trim()
+    const rawS = canonicalizeSpatialEntity(f.rawSubject || f.subject || '')
     const rawO = String(f.rawObject || f.object || '').trim()
     const rawP = String(f.prop || '').trim()
     if (!rawS || !rawO) continue
@@ -1765,7 +2023,8 @@ function extractSpatialSeedEdges(sessionFacts) {
     if (rawP) {
       const sp = lookupSpatialRelation(rawP)
       if (sp) {
-        edges.push({from: rawS, to: rawO, rawFrom: rawS, rawTo: rawO, spatial: sp})
+        const cleanO = canonicalizeSpatialEntity(rawO)
+        edges.push({from: rawS, to: cleanO, rawFrom: rawS, rawTo: cleanO, spatial: sp})
         continue
       }
     }
@@ -1780,9 +2039,9 @@ function extractSpatialSeedEdges(sessionFacts) {
 function solveSpatial(subject, rel, object, prop, facts, isWhQuestion = false) {
   const seedEdges = extractSpatialSeedEdges(facts.sessionFacts)
   if (!seedEdges.length) return null
-  const closure = inferSpatialClosure(seedEdges, 5)
+  const closure = inferSpatialClosure(seedEdges, 8)
 
-  let effSubj = String(subject ?? '').trim()
+  let effSubj = canonicalizeSpatialEntity(subject)
   let effObj = String(object ?? '').trim()
   let effSpat = lookupSpatialRelation(prop)
   if (!effSpat && effObj) {
@@ -1792,6 +2051,7 @@ function solveSpatial(subject, rel, object, prop, facts, isWhQuestion = false) {
       effObj = parsed.object
     }
   }
+  effObj = canonicalizeSpatialEntity(effObj)
   const subjIsEmptyOrWh = !effSubj || WH_WORDS.has(effSubj.toLowerCase())
 
   // 1. Entity WH-query: "What is to the right of the cup?" (`subj='', effObj='cup', effSpat='right'`)
@@ -1959,6 +2219,8 @@ export function resolveReasonAssertFromClause({
   let resolvedProp = String(prop ?? '').trim()
   let antecedents = null
   let targetEntity = null
+  let fromGender = null
+  let toGender = null
 
   if (!Array.isArray(reading) || !reading.length) {
     return {
@@ -1970,24 +2232,28 @@ export function resolveReasonAssertFromClause({
       prop: resolvedProp,
       antecedents,
       targetEntity,
+      fromGender,
+      toGender,
       resolutions
     }
   }
 
-  // 1. Conjunctive / conditional rule antecedent recovery ("All green, cold things are red.", "If X is big and furry then X is nice.")
+  // 1. Conjunctive / conditional rule antecedent recovery ("All green, cold things are red.", "If X is big and furry then X is nice.", "If someone likes the bald eagle then they need the bald eagle.")
   const conjRules = extractConjunctiveRulesFromReading(reading)
   if (conjRules.length) {
     const subjLooksSpecificProper =
       Boolean(resolvedSubject) &&
       /^[A-Z][\p{L}'-]+$/u.test(resolvedSubject) &&
       !isFramingOrShellNoun(resolvedSubject)
+    const cleanResObjLow = resolvedObject.replace(/^(?:the|a|an)\s+/i, '').trim().toLowerCase()
     const matchedRule = conjRules.find(
       r =>
         resolvedObject &&
-        sameTerm(r.consequent, resolvedObject, cs) &&
+        (sameTerm(r.consequent, resolvedObject, cs) ||
+          (cleanResObjLow && r.consequent.toLowerCase().endsWith(' ' + cleanResObjLow))) &&
         (!subjLooksSpecificProper || (r.targetEntity && sameTerm(r.targetEntity, resolvedSubject, cs)))
     ) || null
-    if (matchedRule && matchedRule.antecedents?.length >= 2) {
+    if (matchedRule && (matchedRule.kind === 'conditional' || matchedRule.antecedents?.length >= 2) && matchedRule.antecedents?.length >= 1) {
       antecedents = [...matchedRule.antecedents]
       targetEntity = matchedRule.targetEntity || null
       const joinedAnt = matchedRule.antecedents.join(', ')
@@ -2001,7 +2267,7 @@ export function resolveReasonAssertFromClause({
         })
         resolvedSubject = joinedAnt
       }
-      if (!resolvedObject || isFramingOrShellNoun(resolvedObject)) {
+      if (!resolvedObject || isFramingOrShellNoun(resolvedObject) || !sameTerm(resolvedObject, matchedRule.consequent, cs)) {
         resolutions.push({
           slot: 'object',
           from: resolvedObject,
@@ -2010,6 +2276,7 @@ export function resolveReasonAssertFromClause({
         })
         resolvedObject = matchedRule.consequent
       }
+      resolvedProp = ''
       if (matchedRule.polarity === 'neg' && stripPrefix(resolvedPolarity, 'mod.') === 'pos') {
         resolvedPolarity = 'mod.neg'
       }
@@ -2028,9 +2295,18 @@ export function resolveReasonAssertFromClause({
             (resolvedSubject.toLowerCase().includes(k.object.toLowerCase()) && sameTerm(k.subject, resolvedObject, cs)) ||
             ((sameTerm(k.subject, resolvedSubject, cs) || sameTerm(k.object, resolvedSubject, cs)) &&
               lookupKinshipTerm(resolvedObject)?.word === k.kinTerm)
-        ) || (embKin.length === 1 && (lookupKinshipTerm(resolvedProp) || lookupKinshipTerm(resolvedObject) || lookupKinshipTerm(resolvedSubject)) ? embKin[0] : null)
+        ) ||
+        (embKin.length === 1 &&
+        (lookupKinshipTerm(resolvedProp) ||
+          lookupKinshipTerm(resolvedObject) ||
+          lookupKinshipTerm(resolvedSubject) ||
+          stripPrefix(resolvedRel, 'rel.') === 'has_prop')
+          ? embKin[0]
+          : null)
 
       if (hitKin) {
+        fromGender = hitKin.gender || null
+        toGender = hitKin.objectGender || null
         if (!sameTerm(resolvedSubject, hitKin.subject, cs) || !sameTerm(resolvedObject, hitKin.object, cs) || resolvedProp.toLowerCase() !== hitKin.kinTerm) {
           resolutions.push({
             slot: 'kinship',
@@ -2082,6 +2358,67 @@ export function resolveReasonAssertFromClause({
     }
   }
 
+  // 3b. Weighted graph edge weight recovery on `connected_to` ("Node 0 is connected to node 2 with weight 3")
+  if (stripPrefix(resolvedRel, 'rel.') === 'connected_to' && resolvedSubject && resolvedObject && !/[+-]?\d/.test(resolvedProp)) {
+    const clauses = extractReadingClauses(reading)
+    const hitGraphCl = clauses.find(cl => {
+      if (!cl.subjectNP || !cl.complements?.length) return false
+      const toC = cl.complements.find(c => c.marker === 'to' || c.marker === 'with') || cl.complements[0]
+      return sameTerm(cl.subjectNP.rawText, resolvedSubject, cs) && toC && sameTerm(toC.expandedText || toC.text, resolvedObject, cs)
+    })
+    const weightC = hitGraphCl?.complements?.find(
+      c => c.marker === 'with' && /\b(?:weight|cost|length|distance)\b.*[+-]?\d|^[+-]?\d+(?:\.\d+)?$/i.test(c.expandedText || c.text)
+    )
+    if (weightC) {
+      const nextP = weightC.expandedText || weightC.text
+      resolutions.push({
+        slot: 'prop',
+        from: resolvedProp,
+        to: nextP,
+        evidence: 'strong:clause-edge-weight'
+      })
+      resolvedProp = nextP
+    }
+  }
+
+  // 4. Transitive action verb preservation on `has_prop`/`is_a` assertions ("The rabbit needs the bald eagle" -> object="need bald eagle")
+  if (!antecedents && ['has_prop', 'is_a'].includes(stripPrefix(resolvedRel, 'rel.')) && resolvedSubject && resolvedObject) {
+    const NON_ACTION_REL_VERBS = new Set([
+      'be', 'have', 'go', 'move', 'walk', 'travel', 'journey', 'enter', 'return',
+      'leave', 'exit', 'pick', 'grab', 'take', 'get', 'drop', 'put', 'discard',
+      'place', 'fit', 'connect', 'link'
+    ])
+    const wantNeg = stripPrefix(resolvedPolarity, 'mod.') === 'neg'
+    const clauses = extractReadingClauses(reading)
+    const hitActionClause = clauses.find(cl => {
+      if (cl.form !== 'declarative' || cl.isFragment || !cl.subjectNP || !cl.complements.length) return false
+      if (!cl.verbLemma || NON_ACTION_REL_VERBS.has(cl.verbLemma)) return false
+      if (Boolean(cl.negated) !== wantNeg) return false
+      const c0 = cl.complements[0]
+      if (c0.marker) return false
+      const sClean = cl.subjectNP.rawText.replace(/^(?:the|a|an|all|every|each|no)\s+/i, '').trim()
+      const oClean = c0.text.replace(/^(?:the|a|an)\s+/i, '').trim()
+      if (!sameTerm(sClean, resolvedSubject, cs) || !sameTerm(oClean, resolvedObject, cs)) return false
+      if (resolvedProp && !sameTerm(cl.verbLemma, resolvedProp, cs) && cl.verbText.toLowerCase() !== resolvedProp.toLowerCase()) {
+        return false
+      }
+      return true
+    })
+    if (hitActionClause) {
+      const oClean = hitActionClause.complements[0].text.replace(/^(?:the|a|an)\s+/i, '').trim()
+      const actionPred = `${hitActionClause.verbLemma} ${oClean}`.trim()
+      resolutions.push({
+        slot: 'object',
+        from: resolvedObject,
+        to: actionPred,
+        evidence: 'strong:transitive-clause-verb-predicate'
+      })
+      resolvedRel = 'rel.has_prop'
+      resolvedObject = actionPred
+      resolvedProp = ''
+    }
+  }
+
   return {
     rel: resolvedRel,
     polarity: resolvedPolarity,
@@ -2091,6 +2428,8 @@ export function resolveReasonAssertFromClause({
     prop: resolvedProp,
     antecedents,
     targetEntity,
+    fromGender,
+    toGender,
     resolutions
   }
 }
@@ -2312,7 +2651,7 @@ export function solveReasonQuery(
     }
   }
 
-  if (op === 'temporal') return finalizeVerdict(solveTemporal(subject, rel, object, facts, cs, prop))
+  if (op === 'temporal') return finalizeVerdict(solveTemporal(subject, rel, object, facts, cs, prop, readingWords))
   if (op === 'belief') return finalizeVerdict(solveBelief(subject, rel, object, reasonState, facts, cs, {prop, readingWords}))
   if (op === 'deontic') {
     const s = canonicalTerm(subject, cs?.terms)
@@ -2324,7 +2663,7 @@ export function solveReasonQuery(
     if (pos && neg) return finalizeVerdict({verdict: 'contradiction', polarity: 0, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']})
     return finalizeVerdict({verdict: pos ? 'yes' : 'no', polarity: pos ? 1 : -1, deontic: hits[0].deontic, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']})
   }
-  return finalizeVerdict({...solveDeductive(subject, rel, object, facts, cs, isWhQuestion), op})
+  return finalizeVerdict({...solveDeductive(subject, rel, object, facts, cs, isWhQuestion, {prop, readingWords}), op})
 }
 
 function parseClockOrDurationOperand(opnd) {
@@ -2396,9 +2735,62 @@ function normalizeCalcOperand(raw) {
       scale,
       isScalar: !unit,
       canonicalValue,
+      ...(raw.perUnit ? {perUnit: raw.perUnit, perScale: raw.perScale || lookupUnit(raw.perUnit)?.scale || 'count'} : {}),
       subject: String(raw.subject ?? '').trim(),
       source: String(raw.source ?? 'calculator').trim(),
       citations: Array.isArray(raw.citations) ? [...raw.citations] : raw.source ? [String(raw.source)] : []
+    }
+  }
+  const pct = parsePercentagePhrase(raw)
+  if (pct) {
+    return {
+      isStructured: false,
+      wireId: '',
+      value: pct.factor,
+      percentValue: pct.percent,
+      percentKind: pct.kind,
+      isPercentage: true,
+      unit: '',
+      countNoun: '',
+      scale: 'scalar',
+      isScalar: true,
+      canonicalValue: pct.factor,
+      subject: '',
+      source: 'utterance',
+      citations: []
+    }
+  }
+  const frac = parseFractionPhrase(raw)
+  if (frac) {
+    return {
+      isStructured: false,
+      wireId: '',
+      value: frac.factor,
+      isFraction: true,
+      unit: '',
+      countNoun: '',
+      scale: 'scalar',
+      isScalar: true,
+      canonicalValue: frac.factor,
+      subject: '',
+      source: 'utterance',
+      citations: []
+    }
+  }
+  const mult = parseMultiplierPhrase(raw)
+  if (mult) {
+    return {
+      isStructured: false,
+      wireId: '',
+      value: mult.factor,
+      unit: '',
+      countNoun: '',
+      scale: 'scalar',
+      isScalar: true,
+      canonicalValue: mult.factor,
+      subject: '',
+      source: 'utterance',
+      citations: []
     }
   }
   const pq = parseQuantityPhrase(raw)
@@ -2423,6 +2815,7 @@ function normalizeCalcOperand(raw) {
     scale,
     isScalar: !effUnit,
     canonicalValue: pq.canonicalValue ?? pq.value,
+    ...(pq.perUnit ? {perUnit: pq.perUnit, perScale: pq.perScale || 'count', ...(pq.numUnit ? {numUnit: pq.numUnit, numScale: pq.numScale} : {})} : {}),
     subject: '',
     source: 'utterance',
     citations: []
@@ -2673,8 +3066,55 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
   const citations = mergeCitations(qa, qb)
   const sources = mergeSources(qa, qb)
 
-  // `mul` and `div`: handle scalar counts × per-entity quantities (e.g. `2 * 8 legs = 16 legs`, `2 spiders * 8 legs = 16 legs`)
+  // `mul` and `div`: handle scalar counts, fractions, percentages, AND dimensional rate × duration/count conversion
+  // (e.g. `$12 an hour × 50 minutes = 10 dollars`, `25 mph × 30 minutes = 12.5 miles`, `half × 84 pages = 42 pages`, `25% × 28 = 7`).
   if (op === 'mul') {
+    const tryRateProduct = (rateOp, argOp) => {
+      if (!rateOp.perUnit) return null
+      const perInfo = lookupUnit(rateOp.perUnit)
+      const argInfo = argOp.unit ? lookupUnit(argOp.unit) : null
+      if (perInfo && argInfo && perInfo.scale === argInfo.scale) {
+        const convertedArg = convertQuantity(argOp.value, argOp.unit, perInfo.unit)
+        if (convertedArg === null) return null
+        const outVal = Math.round(rateOp.value * convertedArg * 1e6) / 1e6
+        const outUnit = rateOp.numUnit || rateOp.unit
+        const outScale = rateOp.numScale || rateOp.scale
+        return {val: outVal, outUnit, outScale}
+      }
+      if (!perInfo && (argOp.isScalar || argOp.scale.startsWith('count:') || argOp.unit === rateOp.perUnit)) {
+        const outVal = Math.round(rateOp.value * argOp.value * 1e6) / 1e6
+        return {val: outVal, outUnit: rateOp.numUnit || rateOp.unit, outScale: rateOp.numScale || rateOp.scale}
+      }
+      return null
+    }
+
+    const rateRes = tryRateProduct(qa, qb) ?? tryRateProduct(qb, qa)
+    if (rateRes) {
+      const carriedSubj = qa.subject && !qb.subject ? qa.subject : qb.subject && !qa.subject ? qb.subject : ''
+      const text = formatQuantityWithEntityUnit(rateRes.val, rateRes.outUnit)
+      return {
+        ok: true,
+        op,
+        value: rateRes.val,
+        amount: rateRes.val,
+        unit: rateRes.outUnit,
+        scale: rateRes.outScale,
+        subject: carriedSubj,
+        citations,
+        sources,
+        text,
+        quantity: {
+          subject: carriedSubj,
+          amount: rateRes.val,
+          unit: rateRes.outUnit,
+          scale: rateRes.outScale,
+          source: citations[0] || sources[0] || 'calculator',
+          citations,
+          op
+        }
+      }
+    }
+
     if (!qa.isScalar && !qb.isScalar && !qa.scale.startsWith('count:') && !qb.scale.startsWith('count:')) {
       return {ok: false, error: `incompatible-multiply-dimensions:${qa.unit}-by-${qb.unit}`}
     }
@@ -2688,7 +3128,6 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
       outUnit = qa.unit
       outScale = qa.scale
     } else if (qa.scale.startsWith('count:') && !qb.isScalar) {
-      // e.g. `2 spiders * 8 legs` -> `16 legs`
       outUnit = qb.unit
       outScale = qb.scale
     } else if (qb.scale.startsWith('count:') && !qa.isScalar) {
@@ -2701,6 +3140,7 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
       ok: true,
       op,
       value: val,
+      amount: val,
       unit: outUnit,
       scale: outScale,
       subject: carriedSubj,
@@ -2721,6 +3161,41 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
 
   if (op === 'div') {
     if (qb.value === 0) return {ok: false, error: 'division-by-zero'}
+    // Dimensional rate division (`200 miles / 25 mph = 8 hours`, `$90 / $18 an hour = 5 hours`)
+    if (qb.perUnit && !qa.isScalar) {
+      const rateNumUnit = qb.numUnit || qb.unit
+      const numInfo = rateNumUnit ? lookupUnit(rateNumUnit) : null
+      const qaInfo = qa.unit ? lookupUnit(qa.unit) : null
+      if (numInfo && qaInfo && numInfo.scale === qaInfo.scale) {
+        const convA = convertQuantity(qa.value, qa.unit, numInfo.unit)
+        if (convA !== null) {
+          const val = Math.round((convA / qb.value) * 1e6) / 1e6
+          const outUnit = qb.perUnit
+          const outScale = qb.perScale || lookupUnit(outUnit)?.scale || 'scalar'
+          const text = formatQuantityWithEntityUnit(val, outUnit)
+          return {
+            ok: true,
+            op,
+            value: val,
+            unit: outUnit,
+            scale: outScale,
+            subject: qa.subject || '',
+            citations,
+            sources,
+            text,
+            quantity: {
+              subject: qa.subject || '',
+              amount: val,
+              unit: outUnit,
+              scale: outScale,
+              source: citations[0] || sources[0] || 'calculator',
+              citations,
+              op
+            }
+          }
+        }
+      }
+    }
     let va = qa.value
     let vb = qb.value
     let outUnit = ''
@@ -2745,6 +3220,7 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
       ok: true,
       op,
       value: val,
+      amount: val,
       unit: outUnit,
       scale: outScale,
       subject: carriedSubj,
@@ -2753,6 +3229,37 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
       text,
       quantity: {
         subject: carriedSubj,
+        amount: val,
+        unit: outUnit,
+        scale: outScale,
+        source: citations[0] || sources[0] || 'calculator',
+        citations,
+        op
+      }
+    }
+  }
+
+  // Percentage add/sub (`10 + 80% -> 18`, `40 - 25% -> 30`)
+  if ((op === 'add' || op === 'sub') && qb.isPercentage && !qa.isPercentage) {
+    const pctFrac = (qb.percentValue ?? 0) / 100
+    const factor = op === 'add' ? 1 + pctFrac : 1 - pctFrac
+    const val = Math.round(qa.value * factor * 1e6) / 1e6
+    const outUnit = qa.unit || ''
+    const outScale = qa.scale || 'scalar'
+    const text = formatQuantityWithEntityUnit(val, outUnit, qa.countNoun)
+    return {
+      ok: true,
+      op,
+      value: val,
+      amount: val,
+      unit: outUnit,
+      scale: outScale,
+      subject: qa.subject || '',
+      citations,
+      sources,
+      text,
+      quantity: {
+        subject: qa.subject || '',
         amount: val,
         unit: outUnit,
         scale: outScale,
@@ -2800,6 +3307,7 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
       ok: true,
       op,
       value: val,
+      amount: val,
       unit: outUnit,
       scale: outScale,
       subject: singleEntity,
@@ -2839,6 +3347,7 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
       ok: true,
       op,
       value: val,
+      amount: val,
       unit: outUnit,
       scale: outScale,
       tie,

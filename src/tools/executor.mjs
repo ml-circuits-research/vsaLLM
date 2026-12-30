@@ -285,6 +285,8 @@ export async function executeSelectedTool(
         amount: amt,
         unit,
         scale: stored?.scale ?? p?.scale ?? undefined,
+        ...(stored?.perUnit || p?.perUnit ? {perUnit: stored?.perUnit ?? p?.perUnit, perScale: stored?.perScale ?? p?.perScale} : {}),
+        ...(stored?.numUnit || p?.numUnit ? {numUnit: stored?.numUnit ?? p?.numUnit, numScale: stored?.numScale ?? p?.numScale} : {}),
         subject,
         source,
         citations: stored?.citations ?? (source && source !== 'calculator' ? [source] : []),
@@ -410,7 +412,9 @@ export async function executeSelectedTool(
               object: singleObj,
               ...(prop ? {prop} : {}),
               ...(resolvedAssert.antecedents ? {antecedents: resolvedAssert.antecedents} : {}),
-              ...(resolvedAssert.targetEntity ? {targetEntity: resolvedAssert.targetEntity} : {})
+              ...(resolvedAssert.targetEntity ? {targetEntity: resolvedAssert.targetEntity} : {}),
+              ...(resolvedAssert.fromGender ? {fromGender: resolvedAssert.fromGender} : {}),
+              ...(resolvedAssert.toGender ? {toGender: resolvedAssert.toGender} : {})
             },
             {cs: kb?.commonsense, turn: turnIndex}
           )
