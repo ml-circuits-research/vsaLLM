@@ -52,12 +52,23 @@ async function getEnv() {
 
 function scrubReadingTokensBelowReading(readingParts) {
   for (const rows of Array.isArray(readingParts) ? readingParts : []) {
-    if (!Array.isArray(rows?.sourceOrder)) continue
-    for (let i = 0; i < rows.sourceOrder.length; i++) {
-      rows.sourceOrder[i] = {
-        ...rows.sourceOrder[i],
-        value: `__PLACEHOLDER_${i}__`
+    if (Array.isArray(rows?.sourceOrder)) {
+      for (let i = 0; i < rows.sourceOrder.length; i++) {
+        rows.sourceOrder[i] = {
+          ...rows.sourceOrder[i],
+          value: `__PLACEHOLDER_${i}__`
+        }
       }
+    }
+    if (Array.isArray(rows?.rawTokens)) {
+      rows.rawTokens = rows.rawTokens.map((_, i) => `__PLACEHOLDER_TOK_${i}__`)
+    }
+    if (Array.isArray(rows?.contentLemmas)) {
+      rows.contentLemmas = rows.contentLemmas.map((_, i) => `__PLACEHOLDER_LEM_${i}__`)
+    }
+    for (const c of Array.isArray(rows?.chunks) ? rows.chunks : []) {
+      if (Array.isArray(c?.rawTokens)) c.rawTokens = c.rawTokens.map((_, i) => `__PLACEHOLDER_CTOK_${i}__`)
+      if (Array.isArray(c?.contentLemmas)) c.contentLemmas = c.contentLemmas.map((_, i) => `__PLACEHOLDER_CLEM_${i}__`)
     }
   }
   return readingParts
@@ -110,10 +121,22 @@ test('Commit 1.5B (1): Size-independent catalog-backed lexical audit catches 3-i
   assert.equal(vObj.length, 1)
   assert.equal(vObj[0].kind, 'object-map')
 
-  // 4. 3-word open-class regex alternation
+  // 4. 3-word open-class regex alternation (both grouped and ungrouped!)
   const vRe = scanCodeForOpenClassLists(`const r = /\\b(?:positioned|placed|located)\\b/`, 'src/tools/fake.mjs', lexEnv)
   assert.equal(vRe.length, 1)
   assert.equal(vRe[0].kind, 'regex-alternation')
+  const vBareRe = scanCodeForOpenClassLists(`const r2 = /bicycle|cost|distance/i`, 'src/tools/fake.mjs', lexEnv)
+  assert.equal(vBareRe.length, 1)
+  assert.equal(vBareRe[0].kind, 'regex-alternation')
+
+  // 4b. Sequential open-class `=== '...'` / `.includes('...')` string comparisons (`Astra §4`)
+  const vSeq = scanCodeForOpenClassLists(
+    `if (lemmas.includes('bicycle') || lemmas.includes('cost') || w === 'route') { mode = 1 }`,
+    'src/tools/fake.mjs',
+    lexEnv
+  )
+  assert.equal(vSeq.length, 1)
+  assert.equal(vSeq[0].kind, 'sequential-string-comparison')
 
   // 5. Un-allowlisted constant in `src/kb/grammar.mjs` (`Astra §2`)
   const badGrammar = verifyGrammarModuleConstants(`export const LIGHT_VERBS = new Set(['make', 'take', 'give'])`)
@@ -195,48 +218,67 @@ test('Commit 1.5B (3): Mandatory Placeholder-Token Parity Test below Reading acr
   }
 
   async function verifyPlaceholderParityOnDialogue(turns, planForTurn) {
-    // Pass A: Unmodified `sourceOrder`
+    // Pass A: Unmodified `sourceOrder` across ALL parts of every turn (`0 .. readRes.parts.length - 1`)
     let stateA = createEmptySessionState()
     const histA = []
     const traceA = []
     for (let ti = 0; ti < turns.length; ti++) {
       const readRes = readVisitorMessage(turns[ti], reader)
-      const part = readRes.parts[0]
-      const res = await executeStepSequenceOnPart({
-        partReading: part,
-        state: stateA,
-        history: histA,
-        planFn: ctx => planForTurn(ti, ctx)
-      })
-      stateA = {...res.nextState, turnIndex: ti + 1}
+      const turnReplies = []
+      const turnWms = []
+      for (let pi = 0; pi < readRes.parts.length; pi++) {
+        const part = readRes.parts[pi]
+        const partHist = pi > 0 ? [...histA, {turn: ti, reading: readRes.parts.slice(0, pi).flat(), calls: [], sameTurnPrefix: true}] : histA
+        const res = await executeStepSequenceOnPart({
+          partReading: part,
+          state: stateA,
+          history: partHist,
+          planFn: ctx => planForTurn(ti, ctx, pi)
+        })
+        stateA = res.nextState
+        turnWms.push(res.wmSummary)
+        if (res.reply) turnReplies.push(res.reply)
+      }
+      stateA = {...stateA, turnIndex: ti + 1}
       histA.push({turn: ti, reading: readRes.fullReading, calls: []})
-      traceA.push({wm: res.wmSummary, reply: res.reply})
+      traceA.push({wm: turnWms[0], allWms: turnWms, reply: turnReplies.join(' ').trim()})
     }
 
-    // Pass B: Scrub EVERY `sourceOrder[i].value` to `'__PLACEHOLDER_i__'` immediately below Step 1 `Reading`!
+    // Pass B: Scrub EVERY `sourceOrder[i].value`, `rawTokens`, and `contentLemmas` on reading parts across ALL parts below Step 1 `Reading`!
     let stateB = createEmptySessionState()
     const histB = []
     const traceB = []
     for (let ti = 0; ti < turns.length; ti++) {
       const readRes = readVisitorMessage(turns[ti], reader)
-      const part = scrubReadingTokensBelowReading(readRes.parts[0])
+      const turnReplies = []
+      const turnWms = []
+      for (let pi = 0; pi < readRes.parts.length; pi++) {
+        const part = scrubReadingTokensBelowReading(readRes.parts[pi])
+        assert(
+          part[0].sourceOrder.every((o, idx) => o.value === `__PLACEHOLDER_${idx}__`),
+          'Every token below Reading must be replaced with an opaque placeholder'
+        )
+        const partHist =
+          pi > 0
+            ? [...histB, {turn: ti, reading: readRes.parts.slice(0, pi).map(scrubReadingTokensBelowReading).flat(), calls: [], sameTurnPrefix: true}]
+            : histB
+        const res = await executeStepSequenceOnPart({
+          partReading: part,
+          state: stateB,
+          history: partHist,
+          planFn: ctx => planForTurn(ti, ctx, pi)
+        })
+        stateB = res.nextState
+        turnWms.push(res.wmSummary)
+        if (res.reply) turnReplies.push(res.reply)
+      }
       const scrubbedFull = scrubReadingTokensBelowReading(readRes.fullReading)
-      assert(
-        part[0].sourceOrder.every((o, idx) => o.value === `__PLACEHOLDER_${idx}__`),
-        'Every token below Reading must be replaced with an opaque placeholder'
-      )
-      const res = await executeStepSequenceOnPart({
-        partReading: part,
-        state: stateB,
-        history: histB,
-        planFn: ctx => planForTurn(ti, ctx)
-      })
-      stateB = {...res.nextState, turnIndex: ti + 1}
+      stateB = {...stateB, turnIndex: ti + 1}
       histB.push({turn: ti, reading: scrubbedFull, calls: []})
-      traceB.push({wm: res.wmSummary, reply: res.reply})
+      traceB.push({wm: turnWms[0], allWms: turnWms, reply: turnReplies.join(' ').trim()})
     }
 
-    assert.deepEqual(traceB, traceA, 'Placeholder-scrubbed sourceOrder below Reading must produce 100% identical proofs, WM wires, and replies!')
+    assert.deepEqual(traceB, traceA, 'Placeholder-scrubbed reading below Reading must produce 100% identical proofs, WM wires, and replies across all parts!')
     return traceA
   }
 
@@ -376,4 +418,40 @@ test('Commit 1.5B (4): Astra §3 Typed-Relation Label-Swap Proof Isomorphism wit
     normB.map(s => s.toLowerCase()),
     wA.steps.map(s => s.toLowerCase())
   )
+})
+
+test('Commit 2D-2 / Astra §4: Renamed-entity multi-part live-policy isomorphism tracking policy decisions vs tool resolutions separately', async () => {
+  const {config, reader, kb} = await getEnv()
+  const {createVsaModel} = await import('../src/vsa/network.mjs')
+  const {createCognitiveSession} = await import('../src/cognitive/loop.mjs')
+  const archivePath = resolve(import.meta.dirname, '../weights/vsallm-runA.zip')
+  if (!existsSync(archivePath)) return
+  const buf = readFileSync(archivePath)
+  const policy = await createVsaModel({
+    archiveBytes: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    config
+  })
+
+  async function runMultiPartDialogue([n1, n2, n3, city]) {
+    const sess = createCognitiveSession({policy, config, reader, kb, enableDeduction: true})
+    const t1 = await sess.send(`${n1} is taller than ${n2}. ${n2} is taller than ${n3}.`)
+    const t2 = await sess.send(`I live in ${city}. Is ${n3} taller than ${n1}?`)
+    assert.ok(t2.exchange.partTraces.length >= 2, 'Expected >= 2 parts in multi-part turn')
+    return {
+      reply1: t1.replyText,
+      reply2: t2.replyText,
+      policyOps2: t2.exchange.partTraces.map(pt => pt.steps.map(st => st.action)),
+      toolResolutions1: t1.exchange.outcomes.flatMap(o => (o.resolutions ?? []).map(r => `${r.slot}:${r.evidence}`)),
+      toolResolutions2: t2.exchange.outcomes.flatMap(o => (o.resolutions ?? []).map(r => `${r.slot}:${r.evidence}`))
+    }
+  }
+
+  const runA = await runMultiPartDialogue(['Mabli', 'Iorwerth', 'Gwilym', 'Bergen'])
+  const runB = await runMultiPartDialogue(['Vaelin', 'Torveth', 'Kaelum', 'Passau'])
+
+  assert.deepEqual(runB.policyOps2, runA.policyOps2, 'Live policy op sequence across multi-part turns must be invariant under entity renaming')
+  assert.deepEqual([...new Set(runB.toolResolutions1)], [...new Set(runA.toolResolutions1)], 'Tool resolution evidence tags must be invariant under entity renaming')
+  assert.deepEqual(runB.toolResolutions2, runA.toolResolutions2)
+  assert.match(runA.reply2, /\bNo\b/i)
+  assert.match(runB.reply2, /\bNo\b/i)
 })

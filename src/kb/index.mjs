@@ -61,6 +61,7 @@ import {
 } from './commonsense.mjs'
 import {createBrowserCatalog} from './catalog-browser.mjs'
 import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
+import {irregular as IRREGULAR_EN_FORMS} from '../vendor/nlu/english-forms.mjs'
 import {looksPlural, baseForms} from '../vendor/nlu/words.mjs'
 
 export {
@@ -186,6 +187,39 @@ export const PRICE_POLE_IDS = Object.freeze({
   cheap: 'k.words.cheap.adjective.1',
   moderate: 'k.words.moderate.adjective.1',
   expensive: 'k.words.expensive.adjective.1'
+})
+
+export const GRAPH_OBJECTIVE_SENSE_IDS = Object.freeze({
+  min_weight: ['k.words.weight.noun.1', 'k.words.cost.noun.1', 'k.words.cost.noun.3'],
+  direct_edge: ['k.words.directly.adverb.2', 'k.words.adjacent.adjective.3'],
+  reachable_path: ['k.words.path.noun.3', 'k.words.route.noun.1'],
+  neighbor_degree: ['k.words.degree.noun.1', 'k.words.neighbor.noun.2', 'k.words.neighbour.noun.2'],
+  step_unit: ['k.words.step.noun.1', 'k.words.step.noun.2']
+})
+
+export const RELATION_CONCEPT_SENSE_IDS = Object.freeze({
+  antonym: {ids: ['k.words.antonym.noun.1', 'k.words.opposite.noun.1'], rel: 'antonym_of'},
+  synonym: {ids: ['k.words.synonym.noun.1'], rel: 'same_as'},
+  hypernym: {ids: ['k.words.category.noun.1', 'k.words.category.noun.2'], rel: 'is_a'},
+  material: {ids: ['k.words.material.noun.1', 'k.words.ingredient.noun.1'], rel: 'made_of'},
+  purpose: {ids: ['k.words.purpose.noun.2', 'k.words.function.noun.2'], rel: 'used_for'},
+  part: {ids: ['k.words.part.noun.1', 'k.words.component.noun.1'], rel: 'has_part'}
+})
+
+export const ARITHMETIC_QUERY_SENSE_IDS = Object.freeze({
+  aggregate: ['k.words.total.noun.1', 'k.words.total.adjective.1', 'k.words.sum.noun.2', 'k.words.combine.verb.2', 'k.words.altogether.adverb.2', 'k.words.share.verb.3'],
+  remainder: ['k.words.remain.verb.3', 'k.words.leave.verb.2', 'k.words.odd.adjective.4', 'k.words.miss.verb.5'],
+  difference: ['k.words.difference.noun.1', 'k.words.difference.noun.2']
+})
+
+const K_ACTIONS_SCHEMA_ENUM = Object.freeze({
+  lossHolds: Object.freeze(new Set(['remove', 'give'])),
+  lossActs: Object.freeze(new Set(['remove', 'send'])),
+  gainActs: Object.freeze(new Set(['add', 'make'])),
+  addToken: 'add',
+  removeToken: 'remove',
+  setToken: 'set',
+  moveToken: 'move'
 })
 
 const VERB_MEASURE_SUPERSENSES = Object.freeze([
@@ -776,7 +810,11 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
               pos,
               inheritedChain: curNode.inheritedChain ?? []
             })
-            for (const ps of resolvedParent.senses) {
+            const candParentSenses =
+              rootConcept === 'occupation' && s.fields?.supersense === 'noun.act' && (curNode.inheritedChain ?? []).length === 0
+                ? resolvedParent.senses.slice(0, 1)
+                : resolvedParent.senses
+            for (const ps of candParentSenses) {
               if (targetIds.has(ps.id)) {
                 if (rootConcept === 'substance') massWordSet.add(clean)
                 return true
@@ -970,7 +1008,13 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
         isBookingOrReservation: false,
         isResidenceOrLocation: false,
         isCostOrAsset: false,
-        isEpistemicOrBelief: false
+        isEpistemicOrBelief: false,
+        isConsumptionOrDining: false,
+        isDepartureMotion: false,
+        isEntryMotion: false,
+        isArrivalMotion: false,
+        isInchoativeState: false,
+        vnFrames: Object.freeze([])
       }
     }
     if (verbProfileCache.has(clean)) return verbProfileCache.get(clean)
@@ -985,15 +1029,16 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     const vnPreds = new Set()
     const vnRoles = new Set()
     const vnPreps = new Set()
+    const vnFrames = []
+    const seenFrameKeys = new Set()
     const supersenses = new Set()
     let primarySupersense = ''
     const glosses = []
 
+    const toNormList = raw =>
+      [...new Set((Array.isArray(raw) ? raw : raw ? [raw] : []).map(x => String(x ?? '').trim().toLowerCase()).filter(Boolean))]
     const addMany = (set, raw) => {
-      for (const x of Array.isArray(raw) ? raw : raw ? [raw] : []) {
-        const nx = String(x ?? '').trim().toLowerCase()
-        if (nx) set.add(nx)
-      }
+      for (const nx of toNormList(raw)) set.add(nx)
     }
 
     for (const f of forms) {
@@ -1004,6 +1049,21 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
           addMany(vnPreds, r.fields?.predicates)
           addMany(vnRoles, r.fields?.roles)
           addMany(vnPreps, r.fields?.preps)
+          const classId = String(r.fields?.class || r.id || '').trim().toLowerCase()
+          const fKey = `${f}|${classId}`
+          if (!seenFrameKeys.has(fKey)) {
+            seenFrameKeys.add(fKey)
+            vnFrames.push(
+              Object.freeze({
+                classId,
+                word: f,
+                roles: Object.freeze(toNormList(r.fields?.roles)),
+                preps: Object.freeze(toNormList(r.fields?.preps)),
+                effects: Object.freeze(toNormList(r.fields?.effect)),
+                predicates: Object.freeze(toNormList(r.fields?.predicates))
+              })
+            )
+          }
         } else if (r.type === 'k.actions.action' && normalizeTerm(r.fields?.name) === f) {
           actionRecs.push(r.fields)
         } else if (r.type === 'k.actions.similar' && normalizeTerm(r.fields?.name) === f && r.fields?.action) {
@@ -1039,20 +1099,17 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     let deltaRole = null
 
     const explicitPureLoss =
-      holdsVals.has('remove') ||
-      holdsVals.has('give') ||
-      (moneyVals.has('remove') && !holdsVals.has('add')) ||
-      verbActSet.has('remove') ||
-      verbActSet.has('send') ||
+      [...holdsVals].some(h => K_ACTIONS_SCHEMA_ENUM.lossHolds.has(h)) ||
+      (moneyVals.has(K_ACTIONS_SCHEMA_ENUM.removeToken) && !holdsVals.has(K_ACTIONS_SCHEMA_ENUM.addToken)) ||
+      [...verbActSet].some(a => K_ACTIONS_SCHEMA_ENUM.lossActs.has(a)) ||
       (vnEffects.has('transfer_out') && !vnEffects.has('transfer_in') && primarySupersense !== 'verb.motion') ||
       (primarySupersense === 'verb.consumption' && vnEffects.has('consumption'))
 
     const explicitGain =
       !explicitPureLoss &&
-      (holdsVals.has('add') ||
-        moneyVals.has('add') ||
-        verbActSet.has('add') ||
-        verbActSet.has('make') ||
+      (holdsVals.has(K_ACTIONS_SCHEMA_ENUM.addToken) ||
+        moneyVals.has(K_ACTIONS_SCHEMA_ENUM.addToken) ||
+        [...verbActSet].some(a => K_ACTIONS_SCHEMA_ENUM.gainActs.has(a)) ||
         (vnEffects.has('transfer_in') &&
           !vnEffects.has('transfer_out') &&
           (supersenses.has('verb.possession') || supersenses.has('verb.competition') || supersenses.has('verb.contact'))) ||
@@ -1134,6 +1191,25 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
       primarySupersense === 'verb.consumption' ||
       vnEffects.has('consumption')
 
+    const isDepartureMotion = vnFrames.some(
+      fr =>
+        fr.classId.startsWith('escape-51.1-1-1') ||
+        fr.classId.startsWith('leave-51.2') ||
+        fr.classId.startsWith('resign-10.11')
+    )
+    const isEntryMotion = vnFrames.some(fr => fr.classId.startsWith('escape-51.1-1-2'))
+    const isArrivalMotion =
+      isEntryMotion ||
+      vnFrames.some(fr => fr.classId === 'escape-51.1-1' || fr.classId.startsWith('reach-51.8'))
+    const isInchoativeState =
+      vnFrames.some(
+        fr =>
+          fr.classId.startsWith('become-109.1') ||
+          fr.classId.startsWith('turn-26.6') ||
+          (fr.predicates.includes('has_state') && (fr.roles.includes('result') || fr.roles.includes('patient')))
+      ) ||
+      (vnPreds.has('has_state') && vnRoles.has('result'))
+
     const profile = Object.freeze({
       lemma: primaryLemma,
       polarityDelta,
@@ -1148,6 +1224,11 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
       isCostOrAsset,
       isEpistemicOrBelief,
       isConsumptionOrDining,
+      isDepartureMotion,
+      isEntryMotion,
+      isArrivalMotion,
+      isInchoativeState,
+      vnFrames: Object.freeze(vnFrames),
       vnEffects: Object.freeze([...vnEffects]),
       vnPreds: Object.freeze([...vnPreds]),
       vnRoles: Object.freeze([...vnRoles]),
@@ -1327,24 +1408,10 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
             return Object.freeze({concept: fieldId.slice(3), kbField: fieldId, rel: keys[0]})
           }
         }
-        const gloss = String(s.fields?.gloss ?? '').toLowerCase()
-        if (w === 'opposite' || w === 'antonym' || syns.includes('antonym') || syns.includes('opposite') || /\bopposite meaning\b/.test(gloss)) {
-          return Object.freeze({concept: 'antonym', kbField: 'kb.other', rel: 'antonym_of'})
-        }
-        if (w === 'synonym' || syns.includes('synonym') || /\bsame meaning\b/.test(gloss)) {
-          return Object.freeze({concept: 'synonym', kbField: 'kb.other', rel: 'same_as'})
-        }
-        if (w === 'hypernym' || w === 'category' || syns.includes('hypernym')) {
-          return Object.freeze({concept: 'hypernym', kbField: 'kb.other', rel: 'is_a'})
-        }
-        if (w === 'material' || w === 'ingredient' || /\bsubstance of which\b/.test(gloss)) {
-          return Object.freeze({concept: 'material', kbField: 'kb.other', rel: 'made_of'})
-        }
-        if (w === 'purpose' || w === 'function' || /\bwhat something is used for\b/.test(gloss)) {
-          return Object.freeze({concept: 'purpose', kbField: 'kb.other', rel: 'used_for'})
-        }
-        if (w === 'part' || w === 'component' || syns.includes('component')) {
-          return Object.freeze({concept: 'part', kbField: 'kb.other', rel: 'has_part'})
+        for (const [concept, spec] of Object.entries(RELATION_CONCEPT_SENSE_IDS)) {
+          if (spec.ids.includes(s.id) || spec.ids.some(id => relatedPool.has(lemmaFromWireId(id)))) {
+            return Object.freeze({concept, kbField: 'kb.other', rel: spec.rel})
+          }
         }
       }
       return null
@@ -1353,6 +1420,91 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     const ans = await compute()
     if (transientFailures === failBefore) relationConceptCache.set(clean, ans)
     return ans
+  }
+
+  // Graph objective & arithmetic query concept resolution grounded strictly in WordNet 3.1 sense IDs
+  // after stripping matched graph node names (`Astra §4`).
+  async function resolveGraphObjective({
+    lemmas = [],
+    nodeNames = [],
+    hasWhOrHowMany = false,
+    hasHowMany = false,
+    hasSingleEndpoint = false,
+    hasMotionVerb = false
+  } = {}) {
+    const excluded = new Set()
+    for (const nm of nodeNames ?? []) {
+      const rawStr = String(nm ?? '').trim()
+      const cleanNm = normalizeTerm(rawStr)
+      if (!cleanNm) continue
+      // Only exclude proper/single-word node names (e.g. a node named `"Cost"` or `"Path"`, `Astra §4`),
+      // never measure+digit phrases like `"weight 3"`!
+      if (/\d/.test(rawStr) && !parseEntityDesignator(rawStr)) continue
+      excluded.add(cleanNm)
+      if (!/\d/.test(rawStr)) {
+        for (const tok of cleanNm.split(/\s+/)) {
+          if (tok) {
+            excluded.add(tok)
+            for (const lf of lemmatiseWord(tok)) {
+              const nlf = normalizeTerm(lf)
+              if (nlf) excluded.add(nlf)
+            }
+          }
+        }
+      }
+    }
+    const matchedGroups = new Set()
+    for (const rawLem of lemmas ?? []) {
+      const lem = normalizeTerm(rawLem)
+      if (!lem || grammar.CLOSED_CLASS_WORDS.has(lem) || excluded.has(lem)) continue
+      const senses = await lookupWordNetSenses(lem)
+      const senseIds = new Set(senses.map(s => s.id))
+      for (const [group, ids] of Object.entries(GRAPH_OBJECTIVE_SENSE_IDS)) {
+        if (ids.some(id => senseIds.has(id))) matchedGroups.add(group)
+      }
+    }
+    if (hasSingleEndpoint && (hasWhOrHowMany || matchedGroups.has('neighbor_degree'))) {
+      return {objective: 'neighbor_degree', explicitStepsUnit: false}
+    }
+    if (hasWhOrHowMany) {
+      const objective = matchedGroups.has('min_weight')
+        ? 'min_weight'
+        : hasHowMany || matchedGroups.has('step_unit')
+          ? 'min_hops'
+          : 'shortest_path'
+      const explicitStepsUnit =
+        objective === 'min_hops' && matchedGroups.has('step_unit') && !matchedGroups.has('reachable_path')
+      return {objective, explicitStepsUnit}
+    }
+    if (matchedGroups.has('direct_edge')) {
+      return {objective: 'direct_edge', explicitStepsUnit: false}
+    }
+    if (hasMotionVerb || matchedGroups.has('reachable_path')) {
+      return {objective: 'reachable_path', explicitStepsUnit: false}
+    }
+    return {objective: '', explicitStepsUnit: false}
+  }
+
+  async function arithmeticQueryConceptsOf(lemmas = []) {
+    const matched = new Set()
+    for (const rawLem of lemmas ?? []) {
+      const lem = normalizeTerm(rawLem)
+      if (!lem) continue
+      const senses = await lookupWordNetSenses(lem)
+      const senseIds = new Set(senses.map(s => s.id))
+      for (const [group, ids] of Object.entries(ARITHMETIC_QUERY_SENSE_IDS)) {
+        if (ids.some(id => senseIds.has(id))) matched.add(group)
+      }
+    }
+    return matched
+  }
+
+  async function isMeasureAttributeTerm(rawTerm) {
+    const clean = normalizeTerm(rawTerm)
+    if (!clean) return false
+    if (lookupUnit(clean)) return true
+    const senses = await lookupWordNetSenses(clean, {pos: 'noun'})
+    return senses.slice(0, 3).some(s => ['noun.attribute', 'noun.quantity', 'noun.possession'].includes(s.fields?.supersense))
   }
 
   async function isGenericTopNoun(rawTerm) {
@@ -1636,12 +1788,10 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
   function singularUnitOfCountNoun(countNoun) {
     const clean = normalizeTerm(countNoun)
     if (!clean) return ''
-    if (clean === 'people' || clean === 'persons') return 'person'
-    if (clean === 'children') return 'child'
-    if (clean === 'feet') return 'foot'
-    if (clean === 'teeth') return 'tooth'
-    if (clean === 'mice') return 'mouse'
-    if (clean === 'geese') return 'goose'
+    if (Object.hasOwn(IRREGULAR_EN_FORMS, clean)) {
+      const hitPl = IRREGULAR_EN_FORMS[clean].find(([, kind]) => kind === 'plural')
+      if (hitPl?.[0]) return hitPl[0]
+    }
     return canonicalTerm(clean, cs.terms, lemmatiseWord) || clean
   }
 
@@ -1864,6 +2014,10 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
         normalizedValue: stripped,
         quantity: qty
       })
+    }
+
+    if (parseFractionPhrase(rawValue) || parseFractionPhrase(stripped)) {
+      return rememberSem({category: 'other', field: null, unit: '', compatibleFields: [], normalizedValue: stripped})
     }
 
     // 7. Occupation / work ("baker", "an architect", "civil engineer", "works as a <NP>")
@@ -2595,6 +2749,9 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     isDemonymOrOrigin,
     verbSemanticProfile,
     relationConceptOf,
+    resolveGraphObjective,
+    arithmeticQueryConceptsOf,
+    isMeasureAttributeTerm,
     questionMatchesKbField,
     recordGuardCheck,
     guardStats,

@@ -29,7 +29,7 @@ import {
   inferSpatialClosure,
   parseNarrativeTimeAnchor
 } from '../kb/lexicon.mjs'
-import {ANAPHOR_WORDS, WH_WORDS, INDEFINITES, SHELL_HEADS, FIRST_PERSON} from '../kb/grammar.mjs'
+import {ANAPHOR_WORDS, WH_WORDS, INDEFINITES, SHELL_HEADS, FIRST_PERSON, CLOSED_CLASS_WORDS} from '../kb/grammar.mjs'
 import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
 import {activeDeclaredEntities} from '../cognitive/state.mjs'
 import {getActiveDeductionEngine, projectPremisesToTypedAtoms} from '../cognitive/deduction-strategy.mjs'
@@ -180,17 +180,34 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
     rawSubj.replace(/^(?:the|a|an|all|every|each|any|no)\s+/i, '').trim() || rawSubj
   let cleanObjDisplay = rawObj.replace(/^(?:the|a|an|to|with)\s+/i, '').trim() || rawObj
 
-  // Extract optional numeric edge weight on `connected_to` ("node 1 with weight 4" or prop="weight 4" / "4")
+  // Extract optional numeric edge weight on `connected_to` via `with`-PP chunk structure + numeric token (zero open-class regexes!)
   let edgeWeight = null
   if (rel === 'connected_to') {
-    const inlineW = cleanObjDisplay.match(/^(.+?)\s+with\s+(?:a\s+)?(?:weight|cost|length|distance)(?:\s+of)?\s+([+-]?\d+(?:\.\d+)?)$/i)
-    if (inlineW) {
-      cleanObjDisplay = inlineW[1].trim()
-      edgeWeight = Number(inlineW[2])
+    const withSplit = cleanObjDisplay.split(/\s+with\s+/i)
+    if (withSplit.length === 2 && withSplit[0].trim()) {
+      const wToks = withSplit[1].trim().split(/\s+/).filter(Boolean)
+      const tailNum = wToks.length ? parseNumberToken(wToks.at(-1)) : null
+      const preToks = wToks.slice(0, -1).map(t => t.toLowerCase())
+      if (
+        tailNum !== null &&
+        Number.isFinite(tailNum) &&
+        preToks.filter(t => !CLOSED_CLASS_WORDS.has(t)).length <= 1
+      ) {
+        cleanObjDisplay = withSplit[0].trim()
+        edgeWeight = Number(tailNum)
+      }
     }
     if (edgeWeight === null && rawProp) {
-      const propW = rawProp.match(/^(?:(?:with\s+)?(?:weight|cost|length|distance)(?:\s+of)?\s+)?([+-]?\d+(?:\.\d+)?)$/i)
-      if (propW) edgeWeight = Number(propW[1])
+      const pToks = rawProp.trim().split(/\s+/).filter(Boolean)
+      const tailNum = pToks.length ? parseNumberToken(pToks.at(-1)) : null
+      const preToks = pToks.slice(0, -1).map(t => t.toLowerCase())
+      if (
+        tailNum !== null &&
+        Number.isFinite(tailNum) &&
+        preToks.filter(t => !CLOSED_CLASS_WORDS.has(t)).length <= 1
+      ) {
+        edgeWeight = Number(tailNum)
+      }
     }
   }
 
@@ -706,28 +723,33 @@ function solveTemporal(subject, rel, object, facts, cs, prop = '') {
     const moverAgents = new Set(sorted.filter(e => e.rel === 'moves_to' && e.polarity > 0).map(e => e.subject))
     const state = new Map()
     const locHistory = new Map()
-    const trace = []
 
-    const resolveTransitiveLoc = ent => {
+    const resolveTransitiveChain = ent => {
       const entry = state.get(ent)
       if (!entry) return null
       let hops = 0
       let loc = entry.loc
+      const chainEdges = [...(entry.edges ?? [entry.edge].filter(Boolean))]
       const visited = new Set([ent])
       while (hops < 4 && state.has(loc) && !visited.has(loc)) {
         visited.add(loc)
-        loc = state.get(loc).loc
+        const nextEntry = state.get(loc)
+        for (const ne of nextEntry.edges ?? [nextEntry.edge].filter(Boolean)) {
+          if (!chainEdges.includes(ne)) chainEdges.push(ne)
+        }
+        loc = nextEntry.loc
         hops++
       }
-      return loc
+      return {loc, edges: chainEdges}
     }
+    const resolveTransitiveLoc = ent => resolveTransitiveChain(ent)?.loc ?? null
     const snapshotAllHistories = () => {
       for (const ent of state.keys()) {
-        const effLoc = resolveTransitiveLoc(ent)
-        if (!effLoc || moverAgents.has(effLoc)) continue
+        const ch = resolveTransitiveChain(ent)
+        if (!ch?.loc || moverAgents.has(ch.loc)) continue
         const hist = locHistory.get(ent) ?? []
-        if (hist.at(-1) !== effLoc) {
-          hist.push(effLoc)
+        if (hist.at(-1)?.loc !== ch.loc) {
+          hist.push({loc: ch.loc, edges: ch.edges})
           locHistory.set(ent, hist)
         }
       }
@@ -741,18 +763,18 @@ function solveTemporal(subject, rel, object, facts, cs, prop = '') {
       const targetLoc = isAgentHoldingObject ? e.subject : e.object
 
       if (e.polarity > 0) {
-        state.set(itemKey, {loc: targetLoc, edge: e})
-        trace.push(edgeText(e))
+        state.set(itemKey, {loc: targetLoc, edge: e, edges: [e]})
         snapshotAllHistories()
       } else if (state.get(itemKey) && sameTerm(state.get(itemKey).loc, targetLoc, cs)) {
         // bAbI Task 2: When a carrier drops an object (`holds_at(football, Mary, neg)`), leave it at the carrier's current location!
-        const carrierPlace = resolveTransitiveLoc(targetLoc)
-        if (carrierPlace && !sameTerm(carrierPlace, itemKey, cs)) {
-          state.set(itemKey, {loc: carrierPlace, edge: e})
+        const prevEntry = state.get(itemKey)
+        const carrierChain = resolveTransitiveChain(targetLoc)
+        if (carrierChain?.loc && !sameTerm(carrierChain.loc, itemKey, cs)) {
+          const dropEdges = [...new Set([...(prevEntry.edges ?? []), ...carrierChain.edges, e])]
+          state.set(itemKey, {loc: carrierChain.loc, edge: e, edges: dropEdges})
         } else {
           state.delete(itemKey)
         }
-        trace.push(edgeText(e))
         snapshotAllHistories()
       }
     }
@@ -762,18 +784,18 @@ function solveTemporal(subject, rel, object, facts, cs, prop = '') {
     if (asksBeginning && s) {
       const hist = locHistory.get(s) ?? []
       if (hist.length > 0) {
-        const initLoc = hist[0]
+        const initRec = hist[0]
         return {
           verdict: 'yes',
           openQuery: true,
-          values: [initLoc],
+          values: [initRec.loc],
           polarity: 1,
           op: 'temporal',
           rel,
           subject: s,
-          object: initLoc,
-          location: initLoc,
-          steps: trace,
+          object: initRec.loc,
+          location: initRec.loc,
+          steps: initRec.edges.map(edgeText),
           sources: ['session']
         }
       }
@@ -784,43 +806,46 @@ function solveTemporal(subject, rel, object, facts, cs, prop = '') {
       const hist = locHistory.get(s) ?? []
       let idx = -1
       for (let i = hist.length - 1; i >= 0; i--) {
-        if (sameTerm(hist[i], o, cs)) {
+        if (sameTerm(hist[i].loc, o, cs)) {
           idx = i
           break
         }
       }
       if (idx > 0) {
-        const prevLoc = hist[idx - 1]
+        const prevRec = hist[idx - 1]
+        const curRec = hist[idx]
+        const minEdges = [...new Set([...prevRec.edges, ...curRec.edges])]
         return {
           verdict: 'yes',
           openQuery: true,
-          values: [prevLoc],
+          values: [prevRec.loc],
           polarity: 1,
           op: 'temporal',
           rel,
           subject: s,
-          object: prevLoc,
-          location: prevLoc,
-          steps: trace,
+          object: prevRec.loc,
+          location: prevRec.loc,
+          steps: minEdges.map(edgeText),
           sources: ['session']
         }
       }
-      return {verdict: 'unknown', polarity: 0, op: 'temporal', rel, subject: s, object: o, steps: trace, sources: ['session']}
+      return {verdict: 'unknown', polarity: 0, op: 'temporal', rel, subject: s, object: o, steps: [], sources: ['session']}
     }
 
-    const resolvedLoc = resolveTransitiveLoc(s)
-    const found = state.get(s) && resolvedLoc ? {...state.get(s), loc: resolvedLoc} : null
+    const foundChain = resolveTransitiveChain(s)
+    const found = state.get(s) && foundChain?.loc ? {...state.get(s), loc: foundChain.loc, edges: foundChain.edges} : null
     if (!found) {
-      return {verdict: 'unknown', polarity: 0, op: 'temporal', rel, subject: s, object: o, steps: trace, sources: ['session']}
+      return {verdict: 'unknown', polarity: 0, op: 'temporal', rel, subject: s, object: o, steps: [], sources: ['session']}
     }
+    const minSteps = found.edges.map(edgeText)
     if (o && !sameTerm(s, o, cs)) {
       if (sameTerm(found.loc, o, cs)) {
-        return {verdict: 'yes', polarity: 1, op: 'temporal', rel, subject: s, object: o, location: found.loc, steps: trace, sources: ['session']}
+        return {verdict: 'yes', polarity: 1, op: 'temporal', rel, subject: s, object: o, location: found.loc, steps: minSteps, sources: ['session']}
       }
       if (sameLeafPlaceKind(found.loc, o, cs) || sorted.some(e => sameTerm(e.object, o, cs))) {
-        return {verdict: 'no', polarity: -1, op: 'temporal', rel, subject: s, object: o, location: found.loc, steps: trace, sources: ['session']}
+        return {verdict: 'no', polarity: -1, op: 'temporal', rel, subject: s, object: o, location: found.loc, steps: minSteps, sources: ['session']}
       }
-      return {verdict: 'unknown', polarity: 0, op: 'temporal', rel, subject: s, object: o, knownValues: [found.loc], steps: trace, sources: ['session']}
+      return {verdict: 'unknown', polarity: 0, op: 'temporal', rel, subject: s, object: o, knownValues: [found.loc], steps: minSteps, sources: ['session']}
     }
     return {
       verdict: 'yes',
@@ -832,7 +857,7 @@ function solveTemporal(subject, rel, object, facts, cs, prop = '') {
       subject: s,
       object: found.loc,
       location: found.loc,
-      steps: trace,
+      steps: minSteps,
       sources: ['session']
     }
   }
@@ -1563,345 +1588,6 @@ function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = 
     }
   }
   return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, prop: qComp.label, steps: [], sources: []}
-}
-
-// Forward-chaining Horn-clause property & conjunctive-rule closure for entity `s` (`All green, cold things are red`, `If X is big and furry then X is nice`).
-function deriveForwardRuleFacts(s, ancestors, facts, cs, maxRounds = 6) {
-  const knownPos = new Map() // canonProp -> { polarity: 1, dist, tier, universal, isDefault, path }
-  const knownNeg = new Map() // canonProp -> { polarity: -1, dist, tier, universal, isDefault, path }
-  const derivedEdges = [] // { rel, object, polarity, weight, tier, dist, isDefault, universal, path }
-
-  for (const anc of ancestors) {
-    knownPos.set(anc.term, {
-      polarity: 1,
-      dist: anc.dist,
-      tier: anc.tier,
-      universal: anc.universal,
-      isDefault: false,
-      path: anc.path
-    })
-    for (const e of facts.sessionFacts) {
-      if (e.scope?.mode === 'believe' || (Array.isArray(e.antecedents) && e.antecedents.length >= 2)) continue
-      if (e.targetEntity && !sameTerm(e.targetEntity, s, cs)) continue
-      if (!sameTerm(e.subject, anc.term, cs)) continue
-      if (e.rel === 'has_prop' || e.rel === 'is_a') {
-        const objCanon = canonicalTerm(e.object, cs?.terms)
-        if (!objCanon) continue
-        const universal = anc.universal && isUniversalEdge(e)
-        const nextDist = anc.dist + 1
-        const nextTier = Math.min(anc.tier, TIER_RANK[e.origin] ?? 1)
-        const nextPath = [...anc.path, e]
-        if (e.polarity > 0 && universal && !knownPos.has(objCanon)) {
-          knownPos.set(objCanon, {
-            polarity: 1,
-            dist: nextDist,
-            tier: nextTier,
-            universal,
-            isDefault: Boolean(e.isDefault),
-            path: nextPath
-          })
-        } else if (e.polarity < 0 && universal && !knownNeg.has(objCanon)) {
-          knownNeg.set(objCanon, {
-            polarity: -1,
-            dist: nextDist,
-            tier: nextTier,
-            universal,
-            isDefault: Boolean(e.isDefault),
-            path: nextPath
-          })
-        }
-      }
-    }
-  }
-
-  const ruleEdges = facts.sessionFacts.filter(e => {
-    if (e.scope?.mode === 'believe') return false
-    if (Array.isArray(e.antecedents) && e.antecedents.length >= 1) return true
-    if (!['has_prop', 'implies', 'is_a', 'capable_of'].includes(e.rel)) return false
-    // A single-antecedent rule has a non-entity property/category subject ("green", "green things", "cold things")
-    return !sameTerm(e.subject, s, cs)
-  })
-
-  if (!ruleEdges.length) return derivedEdges
-
-  const firedRuleIds = new Set()
-  for (let round = 0; round < maxRounds; round++) {
-    let changed = false
-    for (const rule of ruleEdges) {
-      const ruleKey = rule.id || rule.key || `${rule.rel}|${rule.subject}|${rule.object}|${rule.polarity}`
-      if (firedRuleIds.has(ruleKey)) continue
-      if (rule.targetEntity && !sameTerm(rule.targetEntity, s, cs)) continue
-
-      let reqAntecedents = []
-      if (Array.isArray(rule.antecedents) && rule.antecedents.length >= 1) {
-        reqAntecedents = rule.antecedents
-          .map(a => {
-            const rawA = String(a ?? '').trim()
-            if (rawA.startsWith('!not:')) {
-              const inner = canonicalTerm(rawA.slice(5), cs?.terms)
-              return inner ? `!not:${inner}` : ''
-            }
-            return canonicalTerm(rawA, cs?.terms)
-          })
-          .filter(Boolean)
-      } else {
-        const strippedSubj = stripGenericRuleSubject(rule.rawSubject || rule.subject)
-        const antCanon = canonicalTerm(strippedSubj, cs?.terms)
-        if (antCanon) reqAntecedents = [antCanon]
-      }
-      if (!reqAntecedents.length) continue
-
-      const matchedEntries = []
-      let allSatisfied = true
-      for (const ant of reqAntecedents) {
-        const wantNeg = ant.startsWith('!not:')
-        const cleanAnt = wantNeg ? ant.slice(5) : ant
-        const pool = wantNeg ? knownNeg : knownPos
-        let hit = pool.get(cleanAnt)
-        if (!hit) {
-          for (const [kp, val] of pool.entries()) {
-            if (sameTerm(kp, cleanAnt, cs)) {
-              hit = val
-              break
-            }
-          }
-        }
-        if (!hit) {
-          allSatisfied = false
-          break
-        }
-        matchedEntries.push(hit)
-      }
-      if (!allSatisfied) continue
-
-      firedRuleIds.add(ruleKey)
-      const objCanon = canonicalTerm(rule.object, cs?.terms)
-      if (!objCanon) continue
-      const universal = matchedEntries.every(m => m.universal) && isUniversalEdge(rule)
-      const maxDist = Math.max(...matchedEntries.map(m => m.dist)) + 1
-      const minTier = Math.min(...matchedEntries.map(m => m.tier), TIER_RANK[rule.origin] ?? 3)
-      const isDefault = matchedEntries.some(m => m.isDefault) || Boolean(rule.isDefault)
-      const mergedPath = []
-      const seenStep = new Set()
-      for (const m of matchedEntries) {
-        for (const st of m.path) {
-          const sk = st.id || st.key || JSON.stringify(st)
-          if (!seenStep.has(sk)) {
-            seenStep.add(sk)
-            mergedPath.push(st)
-          }
-        }
-      }
-      mergedPath.push(rule)
-
-      const outRel = rule.rel === 'implies' ? 'has_prop' : rule.rel
-      derivedEdges.push({
-        rel: outRel,
-        object: objCanon,
-        polarity: rule.polarity,
-        weight: rule.weight ?? 1,
-        tier: minTier,
-        dist: maxDist,
-        isDefault,
-        universal,
-        path: mergedPath
-      })
-      if (rule.polarity > 0 && universal && (outRel === 'has_prop' || outRel === 'is_a') && !knownPos.has(objCanon)) {
-        knownPos.set(objCanon, {
-          polarity: 1,
-          dist: maxDist,
-          tier: minTier,
-          universal,
-          isDefault,
-          path: mergedPath
-        })
-        changed = true
-      } else if (rule.polarity < 0 && universal && (outRel === 'has_prop' || outRel === 'is_a') && !knownNeg.has(objCanon)) {
-        knownNeg.set(objCanon, {
-          polarity: -1,
-          dist: maxDist,
-          tier: minTier,
-          universal,
-          isDefault,
-          path: mergedPath
-        })
-        changed = true
-      }
-    }
-    if (!changed) break
-  }
-
-  return derivedEdges
-}
-
-function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false, {prop = '', strictRuleWorld = false} = {}) {
-  const rawCleanSubj = String(subject ?? '').replace(/^(?:my|our)\s+/i, '').trim()
-  const s = canonicalTerm(rawCleanSubj || subject, cs?.terms)
-  const o = canonicalTerm(object, cs?.terms)
-  const ancestors = getAncestors(s, facts, cs, 6)
-  const forwardDerived = deriveForwardRuleFacts(s, ancestors, facts, cs)
-  const sessionNamedOnly = facts.sessionFacts.some(f => sameTerm(f.subject, s, cs)) && !cs.hasTerm(s)
-  const sessionStoryParticipant = facts.sessionFacts.some(
-    f =>
-      sameTerm(f.subject, s, cs) ||
-      sameTerm(f.object, s, cs) ||
-      (f.binaryObj && sameTerm(f.binaryObj, s, cs)) ||
-      (f.rel === 'negated_event' && String(f.rawObject || f.object || '').toLowerCase().includes(s))
-  )
-  const isGeoPlace = ancestors.some(
-    a =>
-      Boolean(cs?.capitalCityOf?.(a.term) || cs?.capitalCountryOf?.(a.term)) ||
-      ['location', 'region', 'municipality', 'country', 'city'].includes(a.term)
-  )
-
-  if (rel === 'at_loc' && facts.sessionFacts.some(f => f.rel === 'moves_to' && f.polarity > 0 && sameTerm(f.subject, s, cs))) {
-    return solveTemporal(s, rel, o, facts, cs, prop)
-  }
-
-  // Open WH query ("What is a seat used for?", "Where is the flowerpot?", "What is my favourite drink?")
-  const openObj = !o || sameTerm(s, o, cs)
-  if (openObj && ['used_for', 'at_loc', 'made_of', 'capable_of', 'has_part', 'has_prop', 'is_a'].includes(rel)) {
-    const hits = []
-    for (const anc of ancestors) {
-      if (rel === 'is_a' && anc.dist > 0) continue
-      if (anc.dist > 2) continue
-      for (const e of getAllEdgesFor(anc.term, rel, facts, cs)) {
-        if (e.polarity <= 0) continue
-        if (rel === 'at_loc' && e.origin === 'commonsense' && (sessionStoryParticipant || (anc.dist > 0 && (sessionNamedOnly || isGeoPlace)))) continue
-        hits.push({val: String(e.rawObject || e.object || '').trim(), tier: edgeTier(e), dist: anc.dist, weight: e.weight ?? 1, edge: e})
-      }
-    }
-    if (hits.length) {
-      hits.sort((a, b) => b.tier - a.tier || a.dist - b.dist || b.weight - a.weight)
-      const uniqueVals = []
-      const topEdges = []
-      for (const h of hits) {
-        if (h.val && !uniqueVals.some(x => x.toLowerCase() === h.val.toLowerCase())) {
-          uniqueVals.push(h.val)
-          topEdges.push(h.edge)
-          if (uniqueVals.length >= 3) break
-        }
-      }
-      return {
-        verdict: 'yes',
-        openQuery: true,
-        values: uniqueVals,
-        polarity: 1,
-        op: 'check',
-        rel,
-        subject: s,
-        object: uniqueVals[0],
-        steps: topEdges.map(edgeText),
-        sources: [...new Set(topEdges.map(e => e.origin))]
-      }
-    }
-  }
-
-  if (rel === 'is_a') {
-    const directNeg = []
-    for (const anc of ancestors) {
-      for (const e of getAllEdgesFor(anc.term, 'is_a', facts, cs)) {
-        if (e.polarity < 0 && sameTerm(e.object, o, cs)) {
-          directNeg.push({polarity: -1, weight: e.weight ?? 1, tier: TIER_RANK[e.origin] ?? 1, dist: anc.dist, isDefault: Boolean(e.isDefault), path: [...anc.path, e]})
-        }
-      }
-      // Symmetric universal disjointness (`No Y is an X`: `is_a(o, anc.term, polarity < 0, universal)` => `s` (an `X`) is NOT a `Y`!)
-      for (const e of [...facts.sessionFacts, ...facts.kbFacts]) {
-        if (e.rel === 'is_a' && e.polarity < 0 && isUniversalEdge(e) && sameTerm(e.subject, o, cs) && sameTerm(e.object, anc.term, cs)) {
-          directNeg.push({polarity: -1, weight: e.weight ?? 1, tier: TIER_RANK[e.origin] ?? 1, dist: anc.dist, isDefault: Boolean(e.isDefault), path: [...anc.path, e]})
-        }
-      }
-    }
-    const posMatch = ancestors.find(a => a.dist > 0 && sameTerm(a.term, o, cs))
-    for (const anc of ancestors) {
-      if (cs.areDisjoint(anc.term, o)) {
-        if (posMatch) {
-          return {verdict: 'contradiction', polarity: 0, op: 'check', rel, subject: s, object: o, steps: [...anc.path.map(edgeText), `${anc.term} is disjoint from ${o}`], sources: ['session', 'commonsense']}
-        }
-        return {verdict: 'no', polarity: -1, op: 'check', rel, subject: s, object: o, steps: [...anc.path.map(edgeText), `${anc.term} is disjoint from ${o}`], sources: ['commonsense']}
-      }
-    }
-    if (posMatch) {
-      if (!posMatch.universal) {
-        return {verdict: 'unknown', partial: true, polarity: 0, op: 'check', rel, subject: s, object: o, steps: posMatch.path.map(edgeText), sources: [...new Set(posMatch.path.map(e => e.origin))]}
-      }
-      return {verdict: 'yes', polarity: 1, op: 'check', rel, subject: s, object: o, steps: posMatch.path.map(edgeText), sources: [...new Set(posMatch.path.map(e => e.origin))]}
-    }
-    if (directNeg.length) {
-      const w = chooseWinner(directNeg).winner
-      return {verdict: 'no', polarity: -1, op: 'check', rel, subject: s, object: o, steps: w.path.map(edgeText), sources: [...new Set(w.path.map(e => e.origin))]}
-    }
-    // Modus Tollens: All O are P, S is not P => S is not O
-    for (const rule of [...facts.sessionFacts, ...facts.kbFacts]) {
-      if (rule.polarity > 0 && isUniversalEdge(rule) && sameTerm(rule.subject, o, cs)) {
-        const negS = facts.sessionFacts.find(f => f.polarity < 0 && f.rel === rule.rel && sameTerm(f.subject, s, cs) && sameTerm(f.object, rule.object, cs))
-        if (negS) {
-          return {verdict: 'no', polarity: -1, op: 'check', rel, subject: s, object: o, steps: [edgeText(rule), edgeText(negS)], sources: ['session']}
-        }
-      }
-    }
-    return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, steps: [], sources: []}
-  }
-
-  const hasExplicitPositiveRuleDerivation = forwardDerived.some(
-    d => (d.rel === rel || (rel === 'has_prop' && d.rel === 'is_a')) && d.polarity > 0 && d.universal && sameTerm(d.object, o, cs)
-  )
-  const isStrictFormalRuleWorld =
-    Boolean(strictRuleWorld) ||
-    facts.sessionFacts.some(
-      f =>
-        (Array.isArray(f.antecedents) && f.antecedents.length >= 1) ||
-        (isUniversalEdge(f) && !sameTerm(f.subject, s, cs) && /^(?:all|every|each|any|no)\b/i.test(String(f.rawSubject || '')))
-    )
-
-  const candidates = []
-  const partialCandidates = []
-  for (const anc of ancestors) {
-    for (const e of getAllEdgesFor(anc.term, rel, facts, cs)) {
-      // Skip multi-antecedent conjunctive rules during single-ancestor lookup (evaluated strictly via `forwardDerived`!)
-      if (Array.isArray(e.antecedents) && e.antecedents.length >= 2) continue
-      if (e.targetEntity && !sameTerm(e.targetEntity, s, cs)) continue
-      const eObj = canonicalTerm(e.object, cs?.terms)
-      const isPartial = !anc.universal || NON_UNIVERSAL_WEIGHTS.has(e.weightLabel)
-      if (sameTerm(eObj, o, cs)) {
-        const cand = {polarity: e.polarity, weight: e.weight ?? 1, tier: TIER_RANK[e.origin] ?? 1, dist: anc.dist, isDefault: Boolean(e.isDefault), path: [...anc.path, e]}
-        if (isPartial) partialCandidates.push(cand)
-        else candidates.push(cand)
-      } else if (e.polarity > 0 && !isStrictFormalRuleWorld && !hasExplicitPositiveRuleDerivation && mutuallyExclusive(eObj, o, cs)) {
-        // Mutual exclusion (e.g. green != red) is a default world heuristic; never overrides an explicit universal session rule (`All green, cold things are red`)!
-        const cand = {polarity: -1, weight: e.weight ?? 1, tier: TIER_RANK[e.origin] ?? 1, dist: anc.dist + 2, isDefault: true, excludedBy: eObj, path: [...anc.path, e]}
-        if (isPartial) partialCandidates.push(cand)
-        else candidates.push(cand)
-      }
-    }
-  }
-
-  for (const d of forwardDerived) {
-    if (d.rel !== rel && !(rel === 'has_prop' && d.rel === 'is_a')) continue
-    if (sameTerm(d.object, o, cs)) {
-      const cand = {polarity: d.polarity, weight: d.weight, tier: d.tier, dist: d.dist, isDefault: d.isDefault, path: d.path}
-      if (!d.universal) partialCandidates.push(cand)
-      else candidates.push(cand)
-    } else if (d.polarity > 0 && !hasExplicitPositiveRuleDerivation && mutuallyExclusive(d.object, o, cs)) {
-      const cand = {polarity: -1, weight: d.weight, tier: d.tier, dist: d.dist + 2, isDefault: true, excludedBy: d.object, path: d.path}
-      if (!d.universal) partialCandidates.push(cand)
-      else candidates.push(cand)
-    }
-  }
-
-  const pick = chooseWinner(candidates)
-  if (pick.status === 'contradiction' || pick.status === 'conflict') {
-    return {verdict: pick.status, polarity: 0, op: 'check', rel, subject: s, object: o, steps: pick.conflicts.flatMap(c => c.path.map(edgeText)), sources: ['session']}
-  }
-  if (pick.status === 'decided' && pick.winner) {
-    const w = pick.winner
-    return {verdict: w.polarity > 0 ? 'yes' : 'no', polarity: w.polarity, op: 'check', rel, subject: s, object: o, steps: w.path.map(edgeText), sources: [...new Set(w.path.map(e => e.origin))]}
-  }
-  if (partialCandidates.length) {
-    const pw = partialCandidates[0]
-    return {verdict: 'unknown', partial: true, polarity: 0, op: 'check', rel, subject: s, object: o, steps: pw.path.map(edgeText), sources: [...new Set(pw.path.map(e => e.origin))]}
-  }
-  return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, steps: [], sources: []}
 }
 
 // Parse a kinship edge from a `reasonState` premise (supports `prop="mother"`, `"Bob's mother"`, or `"mother of Bob"`).
@@ -2750,7 +2436,18 @@ export async function resolveReasonAssertFromClause({
         }
         if (sibIsConn) {
           const toC = sib.complements.find(c => c.marker === 'to' || c.marker === 'with') || sib.complements.at(-1)
-          const weightC = sib.complements.find(c => c.marker === 'with' && /\b(?:weight|cost|length|distance)\b.*[+-]?\d|^[+-]?\d+(?:\.\d+)?$/i.test(c.expandedText || c.text))
+          let weightC = null
+          for (const candC of sib.complements) {
+            if (candC.marker !== 'with') continue
+            const cToks = String(candC.expandedText || candC.text).trim().split(/\s+/).filter(Boolean)
+            const tailN = cToks.length ? parseNumberToken(cToks.at(-1)) : null
+            if (tailN === null) continue
+            const nonClosed = cToks.slice(0, -1).map(x => x.toLowerCase()).filter(x => !CLOSED_CLASS_WORDS.has(x))
+            if (nonClosed.length === 0 || (nonClosed.length === 1 && (!kb?.isMeasureAttributeTerm || await kb.isMeasureAttributeTerm(nonClosed[0])))) {
+              weightC = candC
+              break
+            }
+          }
           const ep = toC ? cleanConnObj(toC.expandedText || toC.text) : ''
           if (ep && !/\bconnected\b/i.test(ep)) {
             siblingAssertions.push({
@@ -2795,9 +2492,18 @@ export async function resolveReasonAssertFromClause({
       const toC = cl.complements.find(c => c.marker === 'to' || c.marker === 'with') || cl.complements[0]
       return sameTerm(cl.subjectNP.rawText, resolvedSubject, cs) && toC && sameTerm(toC.expandedText || toC.text, resolvedObject, cs)
     })
-    const weightC = hitGraphCl?.complements?.find(
-      c => c.marker === 'with' && /\b(?:weight|cost|length|distance)\b.*[+-]?\d|^[+-]?\d+(?:\.\d+)?$/i.test(c.expandedText || c.text)
-    )
+    let weightC = null
+    for (const candC of hitGraphCl?.complements ?? []) {
+      if (candC.marker !== 'with') continue
+      const cToks = String(candC.expandedText || candC.text).trim().split(/\s+/).filter(Boolean)
+      const tailN = cToks.length ? parseNumberToken(cToks.at(-1)) : null
+      if (tailN === null) continue
+      const nonClosed = cToks.slice(0, -1).map(x => x.toLowerCase()).filter(x => !CLOSED_CLASS_WORDS.has(x))
+      if (nonClosed.length === 0 || (nonClosed.length === 1 && (!kb?.isMeasureAttributeTerm || await kb.isMeasureAttributeTerm(nonClosed[0])))) {
+        weightC = candC
+        break
+      }
+    }
     if (weightC) {
       const nextP = weightC.expandedText || weightC.text
       resolutions.push({
@@ -3161,16 +2867,24 @@ export async function resolveReasonQueryFromClause({
   }
 
   if (stripPrefixes(resolvedRel) === 'connected_to' && !graphObjective) {
-    const hasWhOrHowMany = proj.sentences.some(s => s.howDegree === 'many' || s.isWhQuestion)
-    if (resolvedSubject && !resolvedObject) {
+    const hasHowMany = proj.sentences.some(s => s.howDegree === 'many')
+    const hasWhOrHowMany = hasHowMany || proj.sentences.some(s => s.isWhQuestion)
+    const graphNodeNames = [resolvedSubject, resolvedObject].filter(Boolean)
+    if (kb?.resolveGraphObjective) {
+      const resolvedObj = await kb.resolveGraphObjective({
+        lemmas: proj.contentLemmas,
+        nodeNames: graphNodeNames,
+        hasWhOrHowMany,
+        hasHowMany,
+        hasSingleEndpoint: Boolean(resolvedSubject && !resolvedObject),
+        hasMotionVerb: Boolean(qVerbProf?.isScheduleOrMotion)
+      })
+      graphObjective = resolvedObj.objective
+      explicitStepsUnit = resolvedObj.explicitStepsUnit
+    } else if (resolvedSubject && !resolvedObject) {
       graphObjective = 'neighbor_degree'
     } else if (hasWhOrHowMany) {
-      graphObjective = proj.contentLemmas.includes('weight') || proj.contentLemmas.includes('cost') ? 'min_weight' : 'min_hops'
-      explicitStepsUnit = graphObjective === 'min_hops' && proj.contentLemmas.includes('step') && !proj.contentLemmas.includes('path')
-    } else if (proj.contentLemmas.includes('directly') || proj.contentLemmas.includes('adjacent')) {
-      graphObjective = 'direct_edge'
-    } else if (proj.contentLemmas.includes('path') || proj.contentLemmas.includes('route') || Boolean(qVerbProf?.isScheduleOrMotion)) {
-      graphObjective = 'reachable_path'
+      graphObjective = hasHowMany ? 'min_hops' : 'shortest_path'
     }
   }
 
@@ -3277,9 +2991,11 @@ export function solveReasonQuery(
     explicitStepsUnit = false,
     nestedBeliefAgents = null,
     strictRuleWorld = false,
+    closedWorld = false,
     queryNegated = false
   } = {}
 ) {
+  void strictRuleWorld
   const op = stripPrefixes(args.op ?? 'rop.check')
   const rel = stripPrefixes(args.rel ?? 'rel.is_a')
   const subject = args.subject ?? ''
@@ -3313,20 +3029,22 @@ export function solveReasonQuery(
 
   if (rel === 'connected_to') {
     const rawGraphObj = graphObjective || args.graphObjective || ''
-    const propLow = String(prop ?? '').trim().toLowerCase()
+    const propLow = String(prop ?? '').trim().toLowerCase().replace(/\s+/g, '_')
     const effGraphObj =
       rawGraphObj ||
-      (subject && !object && (isWhQuestion || propLow === 'degree' || propLow === 'neighbor' || propLow === 'neighbors')
+      (subject && !object && (isWhQuestion || propLow === 'neighbor_degree' || propLow === 'degree')
         ? 'neighbor_degree'
-        : propLow === 'direct_edge' || propLow === 'direct' || propLow === 'directly' || propLow === 'adjacent'
+        : propLow === 'direct_edge'
           ? 'direct_edge'
-          : propLow === 'min_weight' || propLow === 'weight' || propLow === 'cost'
+          : propLow === 'min_weight'
             ? 'min_weight'
-            : propLow === 'min_hops' || propLow === 'hops' || propLow === 'distance' || propLow === 'shortest' || isWhQuestion
+            : propLow === 'min_hops'
               ? 'min_hops'
-              : propLow === 'reachable_path' || propLow === 'path' || propLow === 'reachable'
-                ? 'reachable_path'
-                : '')
+              : propLow === 'shortest_path' || isWhQuestion
+                ? 'shortest_path'
+                : propLow === 'reachable_path'
+                  ? 'reachable_path'
+                  : '')
     const sCanon = subject ? canonicalTerm(subject, cs?.terms) : ''
     const oCanon = object ? canonicalTerm(object, cs?.terms) : ''
     const dispS = sCanon ? resolveDisplayTerm(sCanon, subject, facts, cs) : ''
@@ -3334,7 +3052,8 @@ export function solveReasonQuery(
     const typed = projectPremisesToTypedAtoms({
       premises: facts.sessionFacts,
       kbFacts: facts.kbFacts,
-      declaredEntities: effDeclaredNodes
+      declaredEntities: effDeclaredNodes,
+      closedWorld: Boolean(closedWorld)
     })
     const dRes = getActiveDeductionEngine().deriveConclusions({
       ...typed,
@@ -3352,9 +3071,11 @@ export function solveReasonQuery(
     })
     if (dRes.unknown) {
       const quantDoubt = dRes.doubts.find(d => d.kind === 'non_universal_quantifier')
+      const missWeightDoubt = dRes.doubts.find(d => d.kind === 'missing_edge_weights')
       return finalizeVerdict({
         verdict: 'unknown',
         ...(quantDoubt ? {partial: true} : {}),
+        ...(missWeightDoubt ? {missingWeights: true, doubts: dRes.doubts} : {}),
         ...(effGraphObj ? {graphMode: effGraphObj, graphObjective: effGraphObj} : {}),
         polarity: 0,
         op: 'check',
@@ -3419,10 +3140,11 @@ export function solveReasonQuery(
     }
     return finalizeVerdict({
       verdict: c0.verdict,
-      polarity: c0.truth === 'true' ? 1 : -1,
+      polarity: c0.truth === 'true' ? 1 : c0.truth === 'false' ? -1 : 0,
       ...(c0.twoReadings
         ? {
             twoReadings: true,
+            directTruth: c0.directTruth,
             directConnected: false,
             reachable: true,
             viaNodes: c0.via,
@@ -3488,28 +3210,46 @@ export function solveReasonQuery(
     if (pos && neg) return finalizeVerdict({verdict: 'contradiction', polarity: 0, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']})
     return finalizeVerdict({verdict: pos ? 'yes' : 'no', polarity: pos ? 1 : -1, deontic: hits[0].deontic, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']})
   }
-  // Shared replaceable `DeductionEngine` path (`Opus §4`, `Astra §5`) for binary relational Horn rules,
-  // negated syllogisms / contrapositives, conjunctive rules, and multi-holder open queries!
+  // Single shared replaceable `DeductionEngine` path (`Opus §4`, `Astra §3, §5`):
+  // Route moved-object narrative `at_loc` queries to `solveTemporal`, and route ALL deductive queries
+  // exclusively through `getActiveDeductionEngine()` with `needs`-driven KB/commonsense retrieval (`options.closedWorld = Boolean(strictRuleWorld)`).
+  const rawCleanSubj = String(subject ?? '').replace(/^(?:my|our)\s+/i, '').trim()
+  const sCanon = canonicalTerm(rawCleanSubj || subject, cs?.terms)
+  const oCanon = canonicalTerm(object, cs?.terms)
+  if (rel === 'at_loc' && sCanon && facts.sessionFacts.some(f => f.rel === 'moves_to' && f.polarity > 0 && sameTerm(f.subject, sCanon, cs))) {
+    return finalizeVerdict(solveTemporal(sCanon, rel, oCanon, facts, cs, prop))
+  }
+
   const binPred = args.binaryQueryRel ? String(args.binaryQueryRel).trim().toLowerCase() : ''
-  const isDatalogEligible =
-    Boolean(binPred) ||
-    (['is_a', 'has_prop', 'capable_of', 'has_part', 'made_of', 'used_for'].includes(rel) &&
-      facts.sessionFacts.length > 0)
-  if (isDatalogEligible) {
-    const rawCleanSubj = String(subject ?? '').replace(/^(?:my|our)\s+/i, '').trim()
-    const sCanon = canonicalTerm(rawCleanSubj || subject, cs?.terms)
-    const oCanon = canonicalTerm(object, cs?.terms)
-    const dispS = sCanon ? resolveDisplayTerm(sCanon, subject, facts, cs) : ''
-    const dispO = oCanon ? resolveDisplayTerm(oCanon, object, facts, cs) : ''
-    const openObj = !binPred && (!oCanon || (isWhQuestion && sameTerm(sCanon, oCanon, cs)))
+  const dispS = sCanon ? resolveDisplayTerm(sCanon, subject, facts, cs) : ''
+  const dispO = oCanon ? resolveDisplayTerm(oCanon, object, facts, cs) : ''
+  const openObj = !binPred && (!oCanon || (isWhQuestion && sameTerm(sCanon, oCanon, cs)))
+  const qPred = binPred || rel
+  if (!sCanon) {
+    return finalizeVerdict({verdict: 'unknown', polarity: 0, op, rel: qPred, subject: '', object: oCanon, displaySubject: '', displayObject: dispO, steps: [], sources: []})
+  }
+
+  const sessionStoryParticipant = facts.sessionFacts.some(
+    f =>
+      sameTerm(f.subject, sCanon, cs) ||
+      sameTerm(f.object, sCanon, cs) ||
+      (f.binaryObj && sameTerm(f.binaryObj, sCanon, cs))
+  )
+  const iterKbFacts = [...facts.kbFacts]
+  const seenKbKey = new Set(iterKbFacts.map(k => `${k.rel || k.pred}|${k.subject || k.args?.[0]}|${k.object || k.args?.[1]}|${k.polarity ?? 1}`))
+  const fulfilledNeeds = []
+  let dRes = null
+
+  for (let roundIdx = 0; roundIdx < 4; roundIdx++) {
     const typed = projectPremisesToTypedAtoms({
       premises: facts.sessionFacts,
-      kbFacts: facts.kbFacts,
-      declaredEntities: effDeclaredNodes
+      kbFacts: iterKbFacts,
+      declaredEntities: effDeclaredNodes,
+      closedWorld: Boolean(closedWorld)
     })
-    const qPred = binPred || rel
-    const dRes = getActiveDeductionEngine().deriveConclusions({
+    dRes = getActiveDeductionEngine().deriveConclusions({
       ...typed,
+      needs: fulfilledNeeds,
       query: {
         pred: qPred,
         args: openObj ? [sCanon, '?X'] : [sCanon, oCanon],
@@ -3518,81 +3258,116 @@ export function solveReasonQuery(
         negated: false
       }
     })
-    if (!dRes.unknown && dRes.conclusions.length > 0) {
-      const c0 = dRes.conclusions[0]
-      const explainSteps = (c0.proofSteps.length > 1 && c0.status === 'derived'
-        ? c0.proofSteps.slice(0, -1)
-        : c0.proofSteps
-      ).map(st => st.text)
-      if (c0.verdict === 'value') {
-        return finalizeVerdict({
-          verdict: 'yes',
-          openQuery: true,
-          values: c0.values,
-          ...(c0.multiHolder ? {multiHolder: true, doubts: dRes.doubts} : {}),
-          polarity: 1,
-          op,
-          rel: qPred,
-          ...(binPred ? {binaryRel: binPred} : {}),
-          subject: sCanon,
-          object: c0.values?.[0] || '',
-          displaySubject: dispS,
-          steps: explainSteps,
-          premiseIds: c0.premiseIds,
-          ruleId: c0.ruleId,
-          sources: c0.sources
-        })
+    if (!dRes.unknown || !dRes.needs?.length) break
+    let addedNeed = false
+    for (const nd of dRes.needs) {
+      const nk = `${nd.pred}:${nd.term}`
+      if (fulfilledNeeds.includes(nk)) continue
+      fulfilledNeeds.push(nk)
+      const relToFetch = nd.pred === 'is_a' ? null : nd.pred
+      for (const relTry of relToFetch ? ['is_a', relToFetch] : ['is_a', ...(qPred !== 'is_a' && !binPred ? [qPred] : [])]) {
+        if (relTry === 'at_loc' && sessionStoryParticipant) continue
+        for (const t of facts.csFacts(nd.term, relTry)) {
+          const kk = `${t.rel}|${t.subject}|${t.object}|${t.polarity}`
+          if (!seenKbKey.has(kk)) {
+            seenKbKey.add(kk)
+            iterKbFacts.push({...t, origin: t.origin || 'commonsense', source: t.source || 'commonsense'})
+            addedNeed = true
+          }
+        }
       }
+      if (qPred === 'is_a' && oCanon && cs?.areDisjoint?.(nd.term, oCanon)) {
+        const dk = `is_a|${nd.term}|${oCanon}|-1`
+        if (!seenKbKey.has(dk)) {
+          seenKbKey.add(dk)
+          iterKbFacts.push({
+            subject: nd.term,
+            rel: 'is_a',
+            object: oCanon,
+            polarity: -1,
+            weight: 1.0,
+            weightLabel: 'never',
+            origin: 'commonsense',
+            source: 'commonsense'
+          })
+          addedNeed = true
+        }
+      }
+    }
+    if (!addedNeed) break
+  }
+
+  if (dRes && !dRes.unknown && dRes.conclusions.length > 0) {
+    const c0 = dRes.conclusions[0]
+    const explainSteps = (c0.proofSteps.length > 1 && c0.status === 'derived'
+      ? c0.proofSteps.slice(0, -1)
+      : c0.proofSteps
+    ).map(st => st.text)
+    if (c0.verdict === 'value') {
       return finalizeVerdict({
-        verdict: c0.verdict,
-        polarity: c0.verdict === 'yes' ? 1 : c0.verdict === 'no' ? -1 : 0,
+        verdict: 'yes',
+        openQuery: true,
+        values: c0.values,
+        ...(c0.multiHolder ? {multiHolder: true, doubts: dRes.doubts} : {}),
+        polarity: 1,
         op,
         rel: qPred,
         ...(binPred ? {binaryRel: binPred} : {}),
         subject: sCanon,
-        object: oCanon,
+        object: c0.values?.[0] || '',
         displaySubject: dispS,
-        displayObject: dispO,
         steps: explainSteps,
         premiseIds: c0.premiseIds,
         ruleId: c0.ruleId,
         sources: c0.sources
       })
     }
-    if (dRes.unknown && dRes.doubts.some(d => d.kind === 'non_universal_quantifier')) {
-      return finalizeVerdict({
-        verdict: 'unknown',
-        partial: true,
-        polarity: 0,
-        op,
-        rel: qPred,
-        ...(binPred ? {binaryRel: binPred} : {}),
-        subject: sCanon,
-        object: oCanon,
-        displaySubject: dispS,
-        displayObject: dispO,
-        steps: [],
-        sources: ['session']
-      })
-    }
-    if (binPred) {
-      return finalizeVerdict({
-        verdict: 'unknown',
-        polarity: 0,
-        op,
-        rel: binPred,
-        binaryRel: binPred,
-        subject: sCanon,
-        object: oCanon,
-        displaySubject: dispS,
-        displayObject: dispO,
-        steps: [],
-        sources: ['session']
-      })
-    }
+    return finalizeVerdict({
+      verdict: c0.verdict,
+      polarity: c0.verdict === 'yes' ? 1 : c0.verdict === 'no' ? -1 : 0,
+      op,
+      rel: qPred,
+      ...(binPred ? {binaryRel: binPred} : {}),
+      subject: sCanon,
+      object: oCanon,
+      displaySubject: dispS,
+      displayObject: dispO,
+      steps: explainSteps,
+      premiseIds: c0.premiseIds,
+      ruleId: c0.ruleId,
+      sources: c0.sources
+    })
   }
-
-  return finalizeVerdict({...solveDeductive(subject, rel, object, facts, cs, isWhQuestion, {prop, strictRuleWorld}), op})
+  if (dRes?.unknown && dRes.doubts.some(d => d.kind === 'non_universal_quantifier')) {
+    const qd = dRes.doubts.find(d => d.kind === 'non_universal_quantifier')
+    return finalizeVerdict({
+      verdict: 'unknown',
+      partial: true,
+      polarity: 0,
+      op,
+      rel: qPred,
+      ...(binPred ? {binaryRel: binPred} : {}),
+      subject: sCanon,
+      object: oCanon,
+      displaySubject: dispS,
+      displayObject: dispO,
+      steps: qd?.proofSteps?.map(st => st.text) ?? [],
+      sources: ['session']
+    })
+  }
+  return finalizeVerdict({
+    verdict: 'unknown',
+    polarity: 0,
+    op,
+    rel: qPred,
+    ...(binPred ? {binaryRel: binPred} : {}),
+    subject: sCanon,
+    object: oCanon,
+    displaySubject: dispS,
+    displayObject: dispO,
+    steps: [],
+    sources: []
+  })
 }
 
 function parseClockOrDurationOperand(opnd) {

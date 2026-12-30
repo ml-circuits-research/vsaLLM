@@ -163,14 +163,20 @@ test('R4 Capability 2: Graph weighted Dijkstra shortest-path, direct-edge vs rea
   )
   assert.equal(qIsoPath.verdict, 'no')
 
-  // Direct-edge check between Node 3 and an unlinked Node 4 vs transitive reachability
+  // Direct-edge check between Node 3 and an unlinked Node 4 (open world -> unknown; explicit closedWorld / strictRuleWorld -> no) vs transitive reachability
   rs = applyReasonAssert(rs, {rel: 'rel.connected_to', polarity: 'mod.pos', weight: 'wt.all', subject: 'Node 2', object: 'Node 4', prop: '1'}).reason
-  const qDirect = solveReasonQuery(
+  const qDirectOpen = solveReasonQuery(
     rs,
     {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 3', object: 'Node 4', prop: 'direct_edge'},
     {graphObjective: 'direct_edge'}
   )
-  assert.equal(qDirect.verdict, 'no')
+  assert.equal(qDirectOpen.verdict, 'unknown')
+  const qDirectClosed = solveReasonQuery(
+    rs,
+    {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 3', object: 'Node 4', prop: 'direct_edge'},
+    {graphObjective: 'direct_edge', closedWorld: true}
+  )
+  assert.equal(qDirectClosed.verdict, 'no')
   const qReach = solveReasonQuery(
     rs,
     {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 3', object: 'Node 4'},

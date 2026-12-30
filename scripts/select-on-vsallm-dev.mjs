@@ -12,6 +12,7 @@ import {cpSync, existsSync, mkdirSync, readFileSync, writeFileSync} from 'node:f
 import {createHash} from 'node:crypto'
 import {execFileSync} from 'node:child_process'
 import {dirname, join, resolve, basename} from 'node:path'
+import {pathToFileURL} from 'node:url'
 import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
 import {createVsaModel} from '../src/vsa/network.mjs'
 import {openSyntaxReader} from '../src/cognitive/reading.mjs'
@@ -73,6 +74,134 @@ function classifyExchangeStopSymptom(ex) {
     return hitStepLimit ? 'step_limit_reached' : 'explicit_stop_before_call'
   }
   return null
+}
+
+function extractTypedVerdictAndAbstention(ex, guardrailBlocked) {
+  const calls = ex?.calls ?? []
+  const outcomes = ex?.outcomes ?? []
+  const parts = ex?.partTraces ?? []
+  if (!calls.length) {
+    return {
+      rawVerdictBeforeRender: 'empty_stop',
+      abstentionReason: 'explicit_stop_before_call'
+    }
+  }
+
+  let rawVerdict = null
+  let abstReason = guardrailBlocked ? 'kb_field_guard_blocked' : null
+
+  for (let i = outcomes.length - 1; i >= 0; i--) {
+    const out = outcomes[i]
+    const call = calls[i]
+    if (!out || !call) continue
+    if (!abstReason && out.reason) abstReason = String(out.reason)
+
+    if (call.type === 'tool.reason-render') {
+      const item0 = out.items?.[0]
+      if (!rawVerdict) {
+        if (item0?.twoReadings || item0?.kind === 'two_readings') rawVerdict = 'two_readings'
+        else if (item0?.multiHolder || item0?.kind === 'multi_holder') rawVerdict = 'multi_holder'
+        else if (item0?.kind === 'unused_quantity' || item0?.kind === 'missing_edge_weights') rawVerdict = item0.kind
+        else if (item0?.verdict) rawVerdict = String(item0.verdict)
+        else if (out.status === 'miss') rawVerdict = 'unknown'
+        else rawVerdict = String(out.status || 'rendered')
+      }
+      if (!abstReason && out.status === 'miss') {
+        abstReason = item0?.kind || item0?.reason || (item0?.partial ? 'non_universal_quantifier' : 'open_world_unknown')
+      }
+    } else if (call.type === 'tool.reason-query' || call.type === 'tool.reason-calc') {
+      if (!rawVerdict) rawVerdict = String(out.verdict || out.status || 'unknown')
+      if (!abstReason && (out.status === 'miss' || out.status === 'rejected')) {
+        abstReason = out.reason || (out.items?.[0]?.missingWeights ? 'missing_edge_weights' : out.items?.[0]?.partial ? 'non_universal_quantifier' : 'open_world_unknown')
+      }
+    } else if (call.type === 'tool.knowledge-get' || call.type === 'tool.session-recall') {
+      if (!rawVerdict) rawVerdict = `${call.type.slice(5)}:${out.status}`
+      if (!abstReason && out.status === 'miss') abstReason = out.reason || `${call.type.slice(5)}_miss`
+    } else if (call.type === 'tool.dialog-say') {
+      const act = out.items?.[0]?.act || String(call.args?.act ?? 'plain').replace(/^act\./, '')
+      if (!rawVerdict) rawVerdict = `dialog:${act}`
+      if (!abstReason && (act === 'no-answer' || out.status === 'miss')) {
+        abstReason = out.items?.[0]?.reason || 'dialog_no_answer'
+      }
+    }
+  }
+
+  if (!rawVerdict) {
+    const lastOut = outcomes.at(-1)
+    rawVerdict = String(lastOut?.verdict || lastOut?.status || (parts.at(-1)?.stopReason ?? 'completed'))
+  }
+  return {rawVerdictBeforeRender: rawVerdict, abstentionReason: abstReason}
+}
+
+function gitHeadSha(repoDir) {
+  try {
+    return execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim()
+  } catch {
+    return null
+  }
+}
+
+function buildTransitionMatrix(cases, basePreds, newPreds, scoreOneFn) {
+  const buckets = ['right', 'wrong', 'no_answer']
+  const matrix = Object.fromEntries(buckets.map(r => [r, Object.fromEntries(buckets.map(c => [c, 0]))]))
+  const baseById = new Map(basePreds.map(p => [p.id, p]))
+  const newById = new Map(newPreds.map(p => [p.id, p]))
+  const normBucket = b => (b === 'empty' ? 'no_answer' : b)
+
+  let prefixOnlyDiffs = 0
+  let prefixOnlyReclassifiedWrongToNoAnswer = 0
+  const lostToWrong = []
+  const lostToNoAnswer = []
+  const gainedFromWrong = []
+  const gainedFromNoAnswer = []
+
+  const stripIdkPrefix = s => String(s ?? '').trim().replace(/^I don't know\s*[—–-]\s*/i, '').trim()
+
+  for (const c of cases) {
+    const bp = baseById.get(c.id)
+    const np = newById.get(c.id)
+    const bOut = normBucket(bp?.scorerOutcome || (bp ? scoreOneFn(c, bp) : 'no_answer'))
+    const nOut = normBucket(np?.scorerOutcome || (np ? scoreOneFn(c, np) : 'no_answer'))
+    matrix[bOut][nOut]++
+
+    const bReply = String(bp?.replyText ?? bp?.reply ?? '').trim()
+    const nReply = String(np?.replyText ?? np?.reply ?? '').trim()
+    const isIdkPrefixOnly =
+      bReply !== nReply &&
+      /^I don't know\s*[—–-]/i.test(nReply) &&
+      stripIdkPrefix(nReply).toLowerCase() === stripIdkPrefix(bReply).toLowerCase()
+    if (isIdkPrefixOnly) {
+      prefixOnlyDiffs++
+      if (bOut === 'wrong' && nOut === 'no_answer') prefixOnlyReclassifiedWrongToNoAnswer++
+    }
+
+    if (bOut === 'right' && nOut === 'wrong') {
+      lostToWrong.push({id: c.id, kind: c.kind, baseReply: bReply, newReply: nReply, rawVerdictBeforeRender: np?.rawVerdictBeforeRender ?? null, abstentionReason: np?.abstentionReason ?? null, isIdkPrefixOnly})
+    } else if (bOut === 'right' && nOut === 'no_answer') {
+      lostToNoAnswer.push({id: c.id, kind: c.kind, baseReply: bReply, newReply: nReply, rawVerdictBeforeRender: np?.rawVerdictBeforeRender ?? null, abstentionReason: np?.abstentionReason ?? null, isIdkPrefixOnly})
+    } else if (bOut === 'wrong' && nOut === 'right') {
+      gainedFromWrong.push(c.id)
+    } else if (bOut === 'no_answer' && nOut === 'right') {
+      gainedFromNoAnswer.push(c.id)
+    }
+  }
+
+  return {
+    matrix,
+    prefixOnlyIdkDiffs: prefixOnlyDiffs,
+    prefixOnlyReclassifiedWrongToNoAnswer,
+    counts: {
+      wrongToRight: matrix.wrong.right,
+      noAnswerToRight: matrix.no_answer.right,
+      wrongToNoAnswer: matrix.wrong.no_answer,
+      rightToWrong: matrix.right.wrong,
+      rightToNoAnswer: matrix.right.no_answer
+    },
+    gainedFromWrongIds: gainedFromWrong,
+    gainedFromNoAnswerIds: gainedFromNoAnswer,
+    lostRightToWrong: lostToWrong,
+    lostRightToNoAnswer: lostToNoAnswer
+  }
 }
 
 function diagnoseVsallmDevChain(conv, exchanges) {
@@ -195,13 +324,13 @@ async function loadEnv() {
   const cs = csBuf ? await loadCommonsense(csBuf) : null
 
   const catalogDir = resolveDefaultCatalogDir()
-  const catalogJsonSha = sha256File(join(catalogDir, 'catalog.json'))
+  const catalogJsonSha = `v2-max64:${sha256File(join(catalogDir, 'catalog.json'))}`
   const kbShardsDir = resolve(ROOT, 'runs/eval-kb-shards')
-  const manifestPath = join(kbShardsDir, 'manifest.json')
+  const indexPath = join(kbShardsDir, 'index.json')
   const stampPath = join(kbShardsDir, '.catalog-sha256')
   const currentStamp = existsSync(stampPath) ? readFileSync(stampPath, 'utf8').trim() : ''
   if (
-    !existsSync(manifestPath) ||
+    !existsSync(indexPath) ||
     !existsSync(join(kbShardsDir, 'procedures.json.gz')) ||
     currentStamp !== catalogJsonSha
   ) {
@@ -225,8 +354,9 @@ async function loadEnv() {
   return {config, reader, wasmBuf, makeKb}
 }
 
-async function rolloutCases(cases, model, env, enableDeduction) {
+async function rolloutCases(cases, model, env, enableDeduction, scoreOneFn = null) {
   const kb = env.makeKb()
+  kb.guardStats?.().reset?.()
   const preds = []
   let emptyTurns = 0
   let totalTurns = 0
@@ -247,6 +377,7 @@ async function rolloutCases(cases, model, env, enableDeduction) {
   const warmTurnLatencies = []
 
   for (const c of cases) {
+    const guardBefore = kb.guardStats ? kb.guardStats() : {blocked: 0}
     const session = createCognitiveSession({
       policy: model,
       reader: env.reader,
@@ -276,13 +407,22 @@ async function rolloutCases(cases, model, env, enableDeduction) {
     finalTurnLatencies.push(finalTurnMs)
     convTotalLatencies.push(convTotalMs)
 
+    const guardAfter = kb.guardStats ? kb.guardStats() : {blocked: 0}
+    const guardrailBlocked = (guardAfter.blocked - guardBefore.blocked) > 0
+    const replyText = String(lastRes?.replyText ?? '')
+    const typedMeta = extractTypedVerdictAndAbstention(lastRes?.exchange, guardrailBlocked)
     const diag = diagnoseVsallmDevChain(c, exchanges)
     if (Object.hasOwn(firstObservedSymptomCounts, diag.firstObservedSymptom)) {
       firstObservedSymptomCounts[diag.firstObservedSymptom]++
     }
-    preds.push({
+    const predEntry = {
       id: c.id,
-      reply: String(lastRes?.replyText ?? ''),
+      reply: replyText,
+      replyText,
+      rawVerdictBeforeRender: typedMeta.rawVerdictBeforeRender,
+      abstentionReason: typedMeta.abstentionReason,
+      guardrailBlocked,
+      scorerOutcome: null,
       ms: finalTurnMs,
       finalTurnMs,
       convTotalMs,
@@ -292,10 +432,21 @@ async function rolloutCases(cases, model, env, enableDeduction) {
       firstErrorTurn: diag.firstErrorTurn,
       firstUnstoredSetupTurn: diag.firstUnstoredSetupTurn,
       policyChosenActions: diag.policyChosenActions
-    })
+    }
+    if (scoreOneFn) {
+      predEntry.scorerOutcome = scoreOneFn(c, predEntry)
+    }
+    preds.push(predEntry)
   }
+  const finalGuard = kb.guardStats ? kb.guardStats() : {checked: 0, passed: 0, blocked: 0, focusInherited: 0}
   return {
     preds,
+    guardStats: {
+      checked: finalGuard.checked,
+      passed: finalGuard.passed,
+      blocked: finalGuard.blocked,
+      focusInherited: finalGuard.focusInherited
+    },
     timingSummary: {
       finalTurnMedianMs: medianOf(finalTurnLatencies),
       convTotalMedianMs: medianOf(convTotalLatencies),
@@ -333,6 +484,24 @@ async function main() {
 
   const env = await loadEnv()
   const cases = readJsonl(casesPath)
+  const scorerMod = await import(pathToFileURL(scorerPath).href)
+  const scoreOneFn = (c, p) => {
+    const ev = scorerMod.evaluatePredictions([c], [p]).overall
+    if (ev.right === 1) return 'right'
+    if (ev.wrong === 1) return 'wrong'
+    if (ev.empty === 1) return 'empty'
+    return 'no_answer'
+  }
+  const stage1PredsPath = resolve(opt('--baseline-stage1', resolve(ROOT, 'runs/eval-stage1-clean-v4/v4_stage1_clean-preds-on.jsonl')))
+  const stage2cPredsPath = resolve(opt('--baseline-stage2c', resolve(ROOT, 'runs/eval-stage2c-datalog-v4/v4_stage2c-preds-on.jsonl')))
+  const stage1Preds = existsSync(stage1PredsPath) ? readJsonl(stage1PredsPath) : null
+  const stage2cPreds = existsSync(stage2cPredsPath) ? readJsonl(stage2cPredsPath) : null
+  const provenance = {
+    vsaLLM: gitHeadSha(ROOT),
+    sopLlmDataset: gitHeadSha(resolve(SOPWORLDS, 'sop-llm-dataset')),
+    soplangNlu: gitHeadSha(resolve(SOPWORLDS, 'soplang-nlu')),
+    wireVmWebmeet: gitHeadSha(resolve(SOPWORLDS, 'wireVM-webmeet'))
+  }
   const results = []
 
   for (const pair of candSpec.split(',').filter(Boolean)) {
@@ -345,8 +514,8 @@ async function main() {
     const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
     const model = await createVsaModel({archiveBytes: ab, wasmBytes: env.wasmBuf, config: env.config})
 
-    const devOn = await rolloutCases(cases, model, env, true)
-    const devOff = await rolloutCases(cases, model, env, false)
+    const devOn = await rolloutCases(cases, model, env, true, scoreOneFn)
+    const devOff = await rolloutCases(cases, model, env, false, scoreOneFn)
 
     const predsOnPath = join(outDir, `${label}-preds-on.jsonl`)
     const predsOffPath = join(outDir, `${label}-preds-off.jsonl`)
@@ -359,7 +528,26 @@ async function main() {
       [scorerPath, casesPath, predsOnPath, '--deduction-off', predsOffPath, '--out', repPath],
       {encoding: 'utf8'}
     )
-    const scored = JSON.parse(readFileSync(repPath, 'utf8'))
+    const transitions = {
+      ...(stage1Preds ? {vsStage1: buildTransitionMatrix(cases, stage1Preds, devOn.preds, scoreOneFn)} : {}),
+      ...(stage2cPreds ? {vsStage2C: buildTransitionMatrix(cases, stage2cPreds, devOn.preds, scoreOneFn)} : {})
+    }
+    const rawScored = JSON.parse(readFileSync(repPath, 'utf8'))
+    const scored = {
+      ...rawScored,
+      provenance: {
+        ...provenance,
+        weightsSha256: sha256File(fullP),
+        weightsBytes: buf.length,
+        kbCatalogCap: 64
+      },
+      guardStats: {
+        deductionOn: devOn.guardStats,
+        deductionOff: devOff.guardStats
+      },
+      transitionsDeductionOn: transitions
+    }
+    writeFileSync(repPath, JSON.stringify(scored, null, 2) + '\n', 'utf8')
     const onOverall = {
       ...scored.deductionOn.overall,
       finalTurnMedianMs: devOn.timingSummary.finalTurnMedianMs,
@@ -385,6 +573,8 @@ async function main() {
       convTotalMedianMs: {deductionOn: devOn.timingSummary.convTotalMedianMs, deductionOff: devOff.timingSummary.convTotalMedianMs},
       warmTurnMedianMs: {deductionOn: devOn.timingSummary.warmTurnMedianMs, deductionOff: devOff.timingSummary.warmTurnMedianMs},
       deltaRightPct: scored.deltaOnMinusOff?.overallDeltaRightPct ?? 0,
+      guardStats: {deductionOn: devOn.guardStats, deductionOff: devOff.guardStats},
+      transitionsDeductionOn: transitions,
       turnEmptyStopStats: {deductionOn: devOn.turnStats, deductionOff: devOff.turnStats},
       byKindOn: scored.deductionOn.byKind,
       byKindOff: scored.deductionOff.byKind,
@@ -416,6 +606,7 @@ async function main() {
   const summary = {
     selectionDataset: 'nlu-demo/benchmarks/webmeet/cases/vsallm-dev/conversations.jsonl (NEVER coreVal400)',
     scorer: 'nlu-demo/benchmarks/webmeet/cases/vsallm-dev/score-vsallm-dev.mjs',
+    provenance,
     selectedWinner: winner.label,
     promotedTo: promotePath ? resolve(promotePath) : null,
     winnerSha256: winner.sha256,

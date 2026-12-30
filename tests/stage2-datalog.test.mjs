@@ -154,7 +154,7 @@ test('Commit 2A (1): Pure typed-atom boundary enforcement, <= 450-line budget & 
   assert.equal(legacyEngine.deriveConclusions(binaryHornInput).unknown, true)
   assert.equal(datalogEngine.deriveConclusions(binaryHornInput).conclusions[0]?.truth, 'true')
 
-  // (c) Unqualified indirect connectivity -> Datalog separates `connected_to` (false) from `reachable` (true) with `two_readings` doubt
+  // (c) Unqualified indirect connectivity -> Datalog separates open-world `connected_to` (`unknown`) vs `closedWorld: true` (`false`) from `reachable` (`true`) with `two_readings` doubt (`Astra §3`)
   const twoReadingsInput = {
     facts: [
       {id: 'e1', pred: 'connected_to', args: ['kessel', 'dorsk'], displayArgs: ['Kessel', 'Dorsk'], negated: false, origin: 'said'},
@@ -165,9 +165,13 @@ test('Commit 2A (1): Pure typed-atom boundary enforcement, <= 450-line budget & 
   }
   const legGraph = legacyEngine.deriveConclusions(twoReadingsInput)
   const dlGraph = datalogEngine.deriveConclusions(twoReadingsInput)
+  const dlGraphClosed = datalogEngine.deriveConclusions({...twoReadingsInput, options: {closedWorld: true}})
   assert.equal(legGraph.doubts.length, 0)
   assert.equal(dlGraph.conclusions.length, 2)
   assert.equal(dlGraph.doubts[0]?.kind, 'two_readings')
+  assert.equal(dlGraph.doubts[0]?.directTruth, 'unknown', 'Open-world unstated direct edge must be unknown, NOT false')
+  assert.equal(dlGraph.doubts[0]?.reachableTruth, 'true')
+  assert.equal(dlGraphClosed.doubts[0]?.directTruth, 'false', 'Explicit closedWorld: true makes unstated direct edge false')
   assert.equal(dlGraph.doubts[0]?.reply, 'Not directly; through Dorsk, yes.')
 
   // Runtime engine swap (`setActiveDeductionEngine`) is a 1-line reversible swap
@@ -296,12 +300,37 @@ test('Commit 2A (4): Graph schema — symmetric non-transitive `connected_to`, `
   )
   assert.equal(outVerdict.reply, 'Not directly; through Dorsk, yes.')
 
-  // Explicit direct edge question -> strict `no`!
+  // Explicit direct edge question (`Astra §3`):
+  //   - Open world (`stateK` without `!connected_to` and without `closedWorld: true`) -> `unknown`!
+  //   - Closed world (`strictRuleWorld: true`) or explicit `!connected_to` -> `'no'`!
   const qDir = readVisitorMessage('Is Kessel directly connected to Ostrow?', reader).parts[0]
   const wmDir = await buildWorkingMemory({sessionState: stateK, partReading: qDir, kb, enableDeduction: true})
   assert.equal(wmDir.conclusions.length, 1)
-  assert.equal(wmDir.conclusions[0].verdict, 'no')
+  assert.equal(wmDir.conclusions[0].verdict, 'unknown')
   assert.equal(wmDir.doubts.length, 0)
+  const qDirClosed = solveReasonQuery(
+    rs,
+    {op: 'rop.check', rel: 'rel.connected_to', subject: 'Kessel', object: 'Ostrow'},
+    {graphObjective: 'direct_edge', closedWorld: true}
+  )
+  assert.equal(qDirClosed.verdict, 'no')
+  const rsNegDir = applyReasonAssert(rs, {rel: 'rel.connected_to', polarity: 'mod.neg', weight: 'wt.all', subject: 'Kessel', object: 'Ostrow'}).reason
+  const qDirExplicitNeg = solveReasonQuery(
+    rsNegDir,
+    {op: 'rop.check', rel: 'rel.connected_to', subject: 'Kessel', object: 'Ostrow'},
+    {graphObjective: 'direct_edge'}
+  )
+  assert.equal(qDirExplicitNeg.verdict, 'no')
+
+  // `min_weight` query when `!hasAnyWeights` returns `unknown` + `missing_edge_weights` doubt (`Astra §3`)
+  const unweightedMinW = solveReasonQuery(
+    rs,
+    {op: 'rop.check', rel: 'rel.connected_to', subject: 'Kessel', object: 'Ostrow'},
+    {graphObjective: 'min_weight', isWhQuestion: true}
+  )
+  assert.equal(unweightedMinW.verdict, 'unknown')
+  assert.equal(unweightedMinW.missingWeights, true)
+  assert.equal(unweightedMinW.doubts?.[0]?.kind, 'missing_edge_weights')
 
   // Symmetric direct edge (`Dorsk` -> `Kessel` when `Kessel -> Dorsk` was stated) -> strict `yes` with 0 doubts!
   const qSym = readVisitorMessage('Is Dorsk connected to Kessel?', reader).parts[0]
@@ -403,4 +432,68 @@ test('Commit 2A (5): Cycle termination, open-world `unknown` vs derived `false`,
   assert.match(renderedDumas.reply, /Multiple historical figures match Alexandre Dumas/)
   assert.match(renderedDumas.reply, /1802/)
   assert.match(renderedDumas.reply, /1824/)
+
+  // 5. Commit 2D-2 Soundness checks (`Astra §3`):
+  //    (a) Single Skolem witness: open query `see(tom, ?Y)` emits 1 witness (never 2!) while polar `see(tom, dog)` holds
+  const skOpen = engine.deriveConclusions({
+    facts: [
+      {id: 'f1', pred: 'is_a', args: ['tom', 'cat'], negated: false, origin: 'said'},
+      {id: 'f2', pred: 'chase', args: ['tom', 'jerry'], negated: false, origin: 'said'},
+      {id: 'f3', pred: 'is_a', args: ['jerry', 'mouse'], negated: false, origin: 'said'}
+    ],
+    rules: [{
+      id: 'r_horn',
+      kind: 'binary_horn',
+      body: [
+        {pred: 'is_a', args: ['?X', 'cat'], negated: false},
+        {pred: 'chase', args: ['?X', '?Y'], negated: false},
+        {pred: 'is_a', args: ['?Y', 'mouse'], negated: false}
+      ],
+      head: {pred: 'see', args: ['?X', '?W'], negated: false, existentialClass: 'dog', displayExistential: 'dog'}
+    }],
+    query: {pred: 'see', args: ['tom', '?Y'], openVarIndex: 1}
+  })
+  assert.equal(skOpen.conclusions[0]?.values?.length, 1, 'Skolem witness must count as 1 object, never 2')
+  assert.equal(skOpen.conclusions[0]?.multiHolder, false)
+
+  //    (b) Contradiction emits distinct `truth: 'contradiction'` (NOT `'false'`)
+  const contraRes = engine.deriveConclusions({
+    facts: [
+      {id: 'c1', pred: 'has_prop', args: ['alpha', 'bright'], negated: false, origin: 'said'},
+      {id: 'c2', pred: 'has_prop', args: ['alpha', 'bright'], negated: true, origin: 'said'}
+    ],
+    rules: [],
+    query: {pred: 'has_prop', args: ['alpha', 'bright']}
+  })
+  assert.equal(contraRes.conclusions[0]?.verdict, 'contradiction')
+  assert.equal(contraRes.conclusions[0]?.truth, 'contradiction')
+
+  //    (c) `capped: true` when `iterations === maxIterations` while derivation is still progressing
+  const capRes = engine.deriveConclusions({
+    facts: [{id: 's0', pred: 'p0', args: ['a'], negated: false, origin: 'said'}],
+    rules: [
+      {id: 'cr1', kind: 'universal', body: [{pred: 'p0', args: ['?X'], negated: false}], head: {pred: 'p1', args: ['?X'], negated: false}},
+      {id: 'cr2', kind: 'universal', body: [{pred: 'p1', args: ['?X'], negated: false}], head: {pred: 'p2', args: ['?X'], negated: false}}
+    ],
+    options: {maxIterations: 1}
+  })
+  assert.equal(capRes.trace.capped, true)
+
+  //    (d) Node named `"Cost"` or `"Path"` must NEVER hijack graph objective selection (`Astra §4`)
+  const objWithCostNode = await kb.resolveGraphObjective({
+    lemmas: ['how', 'many', 'hop', 'from', 'cost', 'to', 'ostrow'],
+    nodeNames: ['Cost', 'Ostrow'],
+    hasWhOrHowMany: true,
+    hasHowMany: true,
+    hasSingleEndpoint: false,
+    hasMotionVerb: false
+  })
+  assert.equal(objWithCostNode.objective, 'min_hops', 'A node named "Cost" must not trigger min_weight')
+
+  //    (e) Sentence-initial capitalized generic class shells (`"Round things are green"`) compile to universal class rules
+  let rsRound = emptyReasonState()
+  rsRound = applyReasonAssert(rsRound, {rel: 'rel.is_a', polarity: 'mod.pos', weight: 'wt.all', subject: 'rabbit', object: 'round'}).reason
+  rsRound = applyReasonAssert(rsRound, {rel: 'rel.is_a', polarity: 'mod.pos', weight: 'wt.all', subject: 'Round things', object: 'green'}).reason
+  const solvedRound = solveReasonQuery(rsRound, {op: 'rop.check', rel: 'rel.has_prop', subject: 'rabbit', object: 'green'})
+  assert.equal(solvedRound.verdict, 'yes', 'Sentence-initial "Round things are green" must chain with "rabbit is round"')
 })

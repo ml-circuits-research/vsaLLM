@@ -142,6 +142,7 @@ const NAMED_SCHEMA_CONSTANTS_BY_FILE = Object.freeze({
   'src/kb/lexicon.mjs': new Set([
     'CURRENCY_LEXICON',
     'PERSONAL_ATTRIBUTE_NOUNS',
+    'FAVORITE_ATTRIBUTE_NOUNS',
     'SILENT_H_STEMS',
     'CONSONANT_SOUND_VOWEL_PREFIXES',
     'UNCOUNTABLE_CATEGORY_HEADS',
@@ -161,6 +162,10 @@ const NAMED_SCHEMA_CONSTANTS_BY_FILE = Object.freeze({
     'CANONICAL_KIND_ROOT_IDS',
     'SCALE_POSITIVE_POLE_IDS',
     'PRICE_POLE_IDS',
+    'GRAPH_OBJECTIVE_SENSE_IDS',
+    'RELATION_CONCEPT_SENSE_IDS',
+    'ARITHMETIC_QUERY_SENSE_IDS',
+    'K_ACTIONS_SCHEMA_ENUM',
     'VERB_MEASURE_SUPERSENSES',
     'META_OR_RELATIONAL_SUPERSENSES',
     'NON_OCCUPATION_SUPERSENSES',
@@ -209,7 +214,8 @@ const STRUCTURAL_CODE_TOKENS = new Set([
   'contradiction', 'conflict', 'tie', 'yes', 'no', 'unknown', 'true', 'false', 'none', 'null', 'all', 'alt',
   'prior', 'latest', 'asked', 'setup', 'distractor', 'target', 'targets', 'options', 'chosen', 'winner', 'runnerUp',
   'user', 'visitor', 'assistant', 'self', 'world', 'public', 'told', 'said', 'derived', 'kb', 'session', 'commonsense',
-  'calculator', 'solver', 'booking', 'reservation', 'request', 'personal', 'story', 'rule', 'entities',
+  'calculator', 'solver', 'booking', 'reservation', 'request', 'cuisine', 'destination', 'departure',
+  'personal', 'story', 'rule', 'entities',
   'noun', 'verb', 'adj', 'adjective', 'adverb', 'singular', 'plural', 'cardinal', 'ordinal', 'declarative',
   'interrogative', 'imperative', 'nonfinite', 'fragment', 'nominal', 'modifier', 'marker', 'auxiliary', 'negation',
   'conjunction', 'discourse', 'quote', 'literal', 'atom', 'str', 'ref', 'slots', 'wires', 'handles', 'features',
@@ -520,20 +526,42 @@ export function scanCodeForOpenClassLists(
     i++
   }
 
-  // 2. Scan regex word alternations (`(?:word1|word2|word3)` or `(word1|word2|word3)`)
+  // 2. Scan regex word alternations — both grouped (`(?:word1|word2|word3)`) and ungrouped (`/word1|word2|word3/`)!
   const altGroupRe = /\((?:\?:)?([A-Za-z]{3,}(?:\|[A-Za-z]{3,}){2,})\)/g
   let rm
+  const seenRegexLines = new Set()
   while ((rm = altGroupRe.exec(codeOnly)) !== null) {
-    const alts = rm[1].split('|')
+    const alts = [...new Set(rm[1].split('|').map(s => s.toLowerCase()))]
     const flagged = alts.filter(s => isFlaggedOpenClassItem(s, catalogOpenClassWords, allowedClosedWords, grammarClosedWords))
     if (flagged.length >= minOpenClassItems) {
       const line = codeOnly.slice(0, rm.index).split('\n').length
+      seenRegexLines.add(line)
       violations.push({
         kind: 'regex-alternation',
         line,
         flagged: flagged.slice(0, 8),
         count: flagged.length
       })
+    }
+  }
+  const codeLines = codeOnly.split('\n')
+  for (let li = 0; li < codeLines.length; li++) {
+    if (seenRegexLines.has(li + 1)) continue
+    for (const regLit of codeLines[li].matchAll(/(?:^|[=(,:!&|?\s])\/((?:\\.|[^/\\\n])+)\/[gimsuy]*/g)) {
+      for (const bareAlt of regLit[1].matchAll(/\b([A-Za-z]{3,}(?:\|[A-Za-z]{3,}){2,})\b/g)) {
+        const alts = [...new Set(bareAlt[1].split('|').map(s => s.toLowerCase()))]
+        const flagged = alts.filter(s => isFlaggedOpenClassItem(s, catalogOpenClassWords, allowedClosedWords, grammarClosedWords))
+        if (flagged.length >= minOpenClassItems) {
+          seenRegexLines.add(li + 1)
+          violations.push({
+            kind: 'regex-alternation',
+            line: li + 1,
+            flagged: flagged.slice(0, 8),
+            count: flagged.length
+          })
+          break
+        }
+      }
     }
   }
 
@@ -551,6 +579,30 @@ export function scanCodeForOpenClassLists(
         flagged: flagged.slice(0, 8),
         count: flagged.length
       })
+    }
+  }
+
+  // 4. Scan sequential inline string comparisons (`x === 'w1' || x === 'w2' || list.includes('w3')`) across a 4-line window (`Astra §4`)
+  let lastSeqFlaggedLine = -10
+  for (let li = 0; li < codeLines.length; li++) {
+    if (li - lastSeqFlaggedLine < 4) continue
+    const winText = codeLines.slice(li, li + 4).join('\n')
+    const cmpWords = [
+      ...new Set(
+        [...winText.matchAll(/(?:===|!==|\.includes\(|\.has\()\s*['"]([A-Za-z]{3,})['"]/g)].map(m => m[1].toLowerCase())
+      )
+    ]
+    if (cmpWords.length >= minOpenClassItems) {
+      const flagged = cmpWords.filter(w => isFlaggedOpenClassItem(w, catalogOpenClassWords, allowedClosedWords, grammarClosedWords))
+      if (flagged.length >= minOpenClassItems) {
+        lastSeqFlaggedLine = li
+        violations.push({
+          kind: 'sequential-string-comparison',
+          line: li + 1,
+          flagged: flagged.slice(0, 8),
+          count: flagged.length
+        })
+      }
     }
   }
 

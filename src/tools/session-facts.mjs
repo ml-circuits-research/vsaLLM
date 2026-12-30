@@ -19,7 +19,8 @@ import {
   withIndefiniteArticle,
   lookupKinshipTerm,
   lookupSpatialRelation,
-  PERSONAL_ATTRIBUTE_NOUNS
+  PERSONAL_ATTRIBUTE_NOUNS,
+  FAVORITE_ATTRIBUTE_NOUNS
 } from '../kb/lexicon.mjs'
 import {get, all as allWireSlots} from '../vsa/wires.mjs'
 import {
@@ -359,11 +360,8 @@ export function unifiedActiveFacts(sessionState, kb = null) {
         const favTail = strippedLow.replace(/^(?:favourite|favorite)\s*/i, '').trim()
         isSelfAttrPremise = true
         semanticCategory = 'preference'
-        if (favTail === 'drink' || favTail === 'beverage') field = 'favorite_drink'
-        else if (favTail === 'color' || favTail === 'colour') field = 'favorite_color'
-        else if (favTail === 'food' || favTail === 'dish' || favTail === 'meal') field = 'favorite_food'
-        else if (favTail === 'music' || favTail === 'song' || favTail === 'band') field = 'favorite_music'
-        else field = 'preference'
+        const mappedFav = Object.hasOwn(FAVORITE_ATTRIBUTE_NOUNS, favTail) ? FAVORITE_ATTRIBUTE_NOUNS[favTail] : ''
+        field = mappedFav || 'preference'
       } else if (Object.hasOwn(PERSONAL_ATTRIBUTE_NOUNS, strippedLow)) {
         isSelfAttrPremise = true
         field = PERSONAL_ATTRIBUTE_NOUNS[strippedLow]
@@ -1143,14 +1141,21 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
     })
   }
 
-  // 1. Clock time slots (`leave_at`, `arrive_by`, `time`) from `proj.clocks`, `standaloneClock`, and clause complements
+  // 1. Clock time slots (`leave_at`, `arrive_by`, `time`) from `proj.clocks`, `standaloneClock`, and clause complements via VerbNet 3.4
+  const verbMotionCache = new Map()
+  for (const vm of proj.verbMentions) {
+    if (vm.lemma && !verbMotionCache.has(vm.lemma)) {
+      verbMotionCache.set(vm.lemma, await kb?.verbSemanticProfile?.(vm.lemma))
+    }
+  }
   const classifyClockSlotNear = tokPos => {
     const nearVerb = [...proj.verbMentions]
       .filter(v => v.tokenPos <= tokPos && tokPos - v.tokenPos <= 6)
       .at(-1)
     if (nearVerb) {
-      if (nearVerb.lemma === 'arrive' || nearVerb.lemma === 'reach' || nearVerb.nextPrep === 'by') return 'arrive_by'
-      if (nearVerb.lemma === 'leave' || nearVerb.lemma === 'depart') return 'leave_at'
+      const vp = verbMotionCache.get(nearVerb.lemma)
+      if (vp?.isArrivalMotion || nearVerb.nextPrep === 'by') return 'arrive_by'
+      if (vp?.isDepartureMotion) return 'leave_at'
     }
     return 'time'
   }
@@ -2300,7 +2305,12 @@ async function refineRecallSubslotFromReading(
     (p === 'to' && proj.sentences.some(s => s.hasToPrep)) ||
     (p === 'from' && proj.sentences.some(s => s.hasFromPrep))
 
-  if (field === 'preference' || field === 'likes' || !field) {
+  if (
+    field === 'preference' ||
+    field === 'likes' ||
+    (field === 'hobby' && !contentWordsLow.some(w => w.startsWith('hobb'))) ||
+    !field
+  ) {
     if (!isBookingRole) {
       for (const w of contentWordsLow) {
         if (await kb?.isKindOf?.(w, 'vehicle')) return 'vehicle'

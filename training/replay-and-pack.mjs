@@ -589,9 +589,13 @@ export async function replayConversation(
 
     for (let pIdx = 0; pIdx < readRes.parts.length; pIdx++) {
       const partReading = readRes.parts[pIdx]
+      const partHistory =
+        pIdx > 0
+          ? [...history, {turn: turnIndex, reading: readRes.parts.slice(0, pIdx).flat(), calls: [], sameTurnPrefix: true}]
+          : history
       const wm = await buildWorkingMemory({
         sessionState: currentState,
-        history,
+        history: partHistory,
         partReading,
         kb,
         enableDeduction

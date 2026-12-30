@@ -19,6 +19,32 @@
 
 import {datalogStrategy} from './datalog-strategy.mjs'
 import {lookupComparativeAxis} from '../kb/lexicon.mjs'
+import {SHELL_HEADS, INDEFINITES} from '../kb/grammar.mjs'
+
+function parseGenericClassSubject(rawTerm) {
+  const orig = String(rawTerm ?? '').trim()
+  let hadClassMarker = false
+  let cur = orig
+  if (/^(?:all|every|each|any|no)\s+/i.test(cur)) {
+    cur = cur.replace(/^(?:all|every|each|any|no)\s+/i, '').trim()
+    hadClassMarker = true
+  }
+  const toks = cur.split(/\s+/).filter(Boolean)
+  if (toks.length >= 2) {
+    const tail = toks.at(-1).toLowerCase()
+    if (SHELL_HEADS.has(tail) || INDEFINITES.has(tail)) {
+      cur = toks.slice(0, -1).join(' ').trim()
+      hadClassMarker = true
+    }
+  } else {
+    cur = toks.join(' ').trim()
+  }
+  return {stripped: cur || orig, hadClassMarker}
+}
+
+function stripGenericClassShell(rawTerm) {
+  return parseGenericClassSubject(rawTerm).stripped
+}
 
 export const isVar = x => typeof x === 'string' && x.startsWith('?')
 export const normAtomId = x => String(x ?? '').trim().toLowerCase()
@@ -102,7 +128,7 @@ export function makeDeductionConclusion(id, pred, args, displayArgs, truth, verd
     displayArgs,
     truth,
     verdict,
-    polarity: truth === 'true' ? 'pos' : 'neg',
+    polarity: truth === 'true' ? 'pos' : truth === 'false' ? 'neg' : truth === 'contradiction' ? 'contradiction' : 'unknown',
     status: 'derived',
     premiseIds: [],
     ruleId: null,
@@ -110,6 +136,25 @@ export function makeDeductionConclusion(id, pred, args, displayArgs, truth, verd
     scope: 'told',
     sources: ['session'],
     ...extra
+  }
+}
+
+export function mergeProofChains(chains) {
+  const seenSteps = new Set()
+  const proofSteps = []
+  for (const ch of chains) {
+    for (const st of ch?.proofSteps ?? []) {
+      if (!seenSteps.has(st.id)) {
+        seenSteps.add(st.id)
+        proofSteps.push(st)
+      }
+    }
+  }
+  return {
+    proofSteps,
+    basePremiseIds: [...new Set(chains.flatMap(ch => ch?.basePremiseIds ?? []))],
+    allPremiseIds: [...new Set(chains.flatMap(ch => ch?.allPremiseIds ?? []))],
+    ruleIds: [...new Set(chains.flatMap(ch => ch?.ruleIds ?? []))]
   }
 }
 
@@ -446,9 +491,9 @@ export function projectPremisesToTypedAtoms({premises = [], kbFacts = [], declar
   const classTerms = new Set()
   for (const p of premises) {
     if (!p || p.retracted || p.superseded) continue
-    if (p.rel === 'is_a' && p.object) classTerms.add(normAtomId(p.object))
+    if (p.rel === 'is_a' && p.object) classTerms.add(normAtomId(stripGenericClassShell(p.object)))
     if (p.ruleQuantifier === 'all' || p.ruleQuantifier === 'no' || p.weightLabel === 'never') {
-      classTerms.add(normAtomId(p.binarySubj || p.subject))
+      classTerms.add(normAtomId(stripGenericClassShell(p.binarySubj || p.subject)))
     }
   }
 
@@ -580,10 +625,13 @@ export function projectPremisesToTypedAtoms({premises = [], kbFacts = [], declar
     }
 
     const pred = p.rel === 'implies' ? 'has_prop' : normAtomId(p.rel)
-    const s = normAtomId(p.subject)
+    const parsedRawSubj = parseGenericClassSubject(p.rawSubject || p.subject)
+    const canStripSubj = parsedRawSubj.hadClassMarker || !/^[A-Z]/.test(String(p.rawSubject || '').trim())
+    const rawStrippedSubj = canStripSubj ? stripGenericClassShell(p.subject) : p.subject
+    const s = normAtomId(rawStrippedSubj)
     const o = normAtomId(p.object)
     if (!pred || !s || !o) continue
-    recordDisp(s, p.rawSubject || p.subject)
+    recordDisp(s, canStripSubj ? parsedRawSubj.stripped : (p.rawSubject || p.subject))
     recordDisp(o, p.rawObject || p.object)
 
     // 3b. Canonical 3-arg comparative premise `more_than(Axis, High, Low)` (`Opus §2.1`)
@@ -644,6 +692,7 @@ export function projectPremisesToTypedAtoms({premises = [], kbFacts = [], declar
       p.ruleQuantifier === 'all' ||
       p.ruleQuantifier === 'no' ||
       p.weightLabel === 'never' ||
+      parsedRawSubj.hadClassMarker ||
       (!/^[A-Z]/.test(String(p.rawSubject || '').trim()) && (classTerms.has(s) || pred === 'is_a'))
 
     // 4. Universal / Disjoint class rule ("Every frib is a stell", "No stell is a wump", "All red things are bright")
@@ -661,7 +710,8 @@ export function projectPremisesToTypedAtoms({premises = [], kbFacts = [], declar
         ],
         head: {pred, args: ['?X', o], negated}
       })
-      // When `pred === 'has_prop'` ("All red things are bright"), also trigger on `has_prop(?X, s)`
+      // When `pred === 'has_prop'` or `'is_a'` ("All red things are bright", "Round things are green"),
+      // also bridge `has_prop(?X, s)` and `has_prop(?X, o)` so property queries & assertions join regardless of copular `is_a` vs `has_prop`!
       if (pred === 'has_prop' || p.rel === 'implies') {
         rules.push({
           id: `r.${pid}.${++ruleSeq}p`,
@@ -672,6 +722,27 @@ export function projectPremisesToTypedAtoms({premises = [], kbFacts = [], declar
           turn: p.turn ?? 0,
           body: [{pred: 'has_prop', args: ['?X', s], negated: false}],
           head: {pred, args: ['?X', o], negated}
+        })
+      } else if (pred === 'is_a' && !negated && !NON_UNIVERSAL_QUANTS.has(quant)) {
+        rules.push({
+          id: `r.${pid}.${++ruleSeq}hp`,
+          kind: 'universal',
+          quantifier: quant,
+          origin: 'said',
+          source: p.source || 'session',
+          turn: p.turn ?? 0,
+          body: [{pred: 'is_a', args: ['?X', s], negated: false}],
+          head: {pred: 'has_prop', args: ['?X', o], negated: false}
+        })
+        rules.push({
+          id: `r.${pid}.${++ruleSeq}hpp`,
+          kind: 'universal',
+          quantifier: quant,
+          origin: 'said',
+          source: p.source || 'session',
+          turn: p.turn ?? 0,
+          body: [{pred: 'has_prop', args: ['?X', s], negated: false}],
+          head: {pred: 'has_prop', args: ['?X', o], negated: false}
         })
       }
       // Also emit class fact for direct schema queries ("Is a frib a stell?")
@@ -729,7 +800,7 @@ export function projectPremisesToTypedAtoms({premises = [], kbFacts = [], declar
       negated,
       kind: negated && pred === 'is_a' ? 'universal_neg' : 'kb',
       origin: 'kb',
-      quantifier: normAtomId(kf.quantifier || kf.weightLabel || 'all'),
+      quantifier: normAtomId(kf.isDefault ? 'most' : (kf.quantifier || kf.weightLabel || 'all')),
       source: kf.source || kf.origin || 'knowledge'
     })
   }

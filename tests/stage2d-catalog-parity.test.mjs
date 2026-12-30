@@ -25,10 +25,14 @@ import {
   CANONICAL_KIND_ROOT_IDS,
   SCALE_POSITIVE_POLE_IDS,
   PRICE_POLE_IDS,
+  GRAPH_OBJECTIVE_SENSE_IDS,
+  RELATION_CONCEPT_SENSE_IDS,
+  ARITHMETIC_QUERY_SENSE_IDS,
   createKnowledgeBase,
   createBrowserCatalog,
   loadCommonsense
 } from '../src/kb/index.mjs'
+import {emptyReasonState, applyReasonAssert, solveReasonQuery} from '../src/tools/reasoning.mjs'
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {exportKbShards} from '../scripts/export-kb-shards.mjs'
 
@@ -133,9 +137,12 @@ test('Commit 2D-1 (2): Automated WordNet 3.1 gloss & supersense audit on EVERY c
   const allConfiguredIds = new Set([
     ...Object.values(CANONICAL_KIND_ROOT_IDS).flat(),
     ...Object.values(SCALE_POSITIVE_POLE_IDS).flat(),
-    ...Object.values(PRICE_POLE_IDS)
+    ...Object.values(PRICE_POLE_IDS),
+    ...Object.values(GRAPH_OBJECTIVE_SENSE_IDS).flat(),
+    ...Object.values(RELATION_CONCEPT_SENSE_IDS).flatMap(x => x.ids),
+    ...Object.values(ARITHMETIC_QUERY_SENSE_IDS).flat()
   ])
-  assert.ok(allConfiguredIds.size >= 75)
+  assert.ok(allConfiguredIds.size >= 105)
 
   const recordById = new Map()
   for (const wireId of allConfiguredIds) {
@@ -342,4 +349,73 @@ test('Commit 2D-1 (4): Elliptical follow-ups, `guardStats()`, sovereign country 
     enableDeduction: true
   })
   assert.ok(wmEllip.facts.some(f => /mongolia/i.test(f.subject) && f.relation === 'capital' && /ulaanbaatar/i.test(f.value)))
+})
+
+test('Commit 2D-2 (5): Per-owner arithmetic ledgers, per-clause `N containers of M`, fractions, spoken clocks, minimal proof DAG & `"Goodbye!"` guard', async () => {
+  const {config, reader, kb, v4Model} = await getEnv()
+
+  // 1. Per-(owner, item, unit) ledgers: "Ana has 4 apples. Dan has 7 apples. How many apples does Ana have?" -> 4 apples (zero unused_quantity!)
+  const pAna = readVisitorMessage('Ana has 4 apples. Dan has 7 apples. How many apples does Ana have?', reader).parts[0]
+  const wmAna = await buildWorkingMemory({sessionState: createEmptySessionState(), partReading: pAna, kb, enableDeduction: true})
+  assert.equal(wmAna.doubts.some(d => d.kind === 'unused_quantity'), false)
+  assert.equal(wmAna.conclusions[0]?.diff, 4)
+  assert.match(wmAna.conclusions[0]?.answer ?? '', /^4\b/)
+
+  // 2. Per-clause `N containers of M` + change-of-state spoilage: "Ambrus packed 5 crates of 12 lemons and 7 lemons went bad. How many good lemons are there?" -> 53
+  const pAmbrus = readVisitorMessage('Ambrus packed 5 crates of 12 lemons and 7 lemons went bad. How many good lemons are there?', reader).parts[0]
+  const wmAmbrus = await buildWorkingMemory({sessionState: createEmptySessionState(), partReading: pAmbrus, kb, enableDeduction: true})
+  assert.equal(wmAmbrus.doubts.some(d => d.kind === 'unused_quantity'), false)
+  assert.equal(wmAmbrus.conclusions[0]?.diff, 53)
+
+  // 3. Anaphoric `"a quarter of them"` across split parts: "Hanne had 40 marbles and gave a quarter of them away. How many are left?" -> 30
+  const rrHanne = readVisitorMessage('Hanne had 40 marbles and gave a quarter of them away. How many are left?', reader)
+  const histHanne = rrHanne.parts.length > 1
+    ? [{turn: 0, reading: rrHanne.parts.slice(0, -1).flat(), calls: [], sameTurnPrefix: true}]
+    : []
+  const wmHanne = await buildWorkingMemory({
+    sessionState: createEmptySessionState(),
+    history: histHanne,
+    partReading: rrHanne.parts.at(-1),
+    kb,
+    enableDeduction: true
+  })
+  assert.equal(wmHanne.conclusions[0]?.diff, 30)
+
+  // 4. Multi-adjective `sToks.slice(1, -1)` + `sToks.at(-1)` (`Astra §4`)
+  const pPizza = readVisitorMessage(
+    'Nadia ordered 2 large thin pizzas and 3 small thick pizzas. A large thin pizza has 12 slices. A small thick pizza has 6 slices. How many slices are there?',
+    reader
+  ).parts[0]
+  const wmPizza = await buildWorkingMemory({sessionState: createEmptySessionState(), partReading: pPizza, kb, enableDeduction: true})
+  assert.equal(wmPizza.conclusions[0]?.diff, 42)
+
+  // 5. Spoken clock times (`"twenty past five"` -> 5:20, `"quarter to six"` -> 5:45, `"half past four"` -> 4:30) + 100 minutes -> 7:00 (`Opus §3`)
+  assert.equal(kb.parseClockTime('twenty past five')?.formatted, '5:20')
+  assert.equal(kb.parseClockTime('quarter to six')?.formatted, '5:45')
+  assert.equal(kb.parseClockTime('half past four')?.formatted, '4:30')
+  const pMatch = readVisitorMessage('The match begins at twenty past five and runs for 100 minutes. When does it finish?', reader).parts[0]
+  const wmMatch = await buildWorkingMemory({sessionState: createEmptySessionState(), partReading: pMatch, kb, enableDeduction: true})
+  assert.equal(wmMatch.conclusions[0]?.answer, '7:00')
+  if (v4Model) {
+    const sMatch = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const rMatch = await sMatch.send('The match begins at twenty past five and runs for 100 minutes. When does it finish?')
+    assert.match(rMatch.replyText, /\b7:00\b/)
+  }
+
+  // 6. Minimal proof-path premises: unrelated `"Rain is in shed"` must NEVER leak into `"Where is my office?" -> "Leuven"` (`Opus §3.1`)
+  let rsLoc = emptyReasonState()
+  rsLoc = applyReasonAssert(rsLoc, {rel: 'rel.at_loc', polarity: 'mod.pos', weight: 'wt.all', subject: 'Rain', object: 'shed'}, {turn: 1}).reason
+  rsLoc = applyReasonAssert(rsLoc, {rel: 'rel.at_loc', polarity: 'mod.pos', weight: 'wt.all', subject: 'office', object: 'Leuven'}, {turn: 2}).reason
+  const qOffice = solveReasonQuery(rsLoc, {op: 'rop.temporal', rel: 'rel.at_loc', subject: 'office', object: ''}, {isWhQuestion: true})
+  assert.deepEqual(qOffice.values, ['Leuven'])
+  assert.equal(qOffice.steps.some(s => /rain|shed/i.test(s)), false, `Unrelated premise leaked into proof steps: ${JSON.stringify(qOffice.steps)}`)
+  assert.equal(qOffice.steps.length, 1)
+
+  // 7. `"Goodbye!"` guard on non-farewell multi-word requests (`Opus §3.1`)
+  if (v4Model) {
+    const sEth = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const rEth = await sEth.send('Somewhere Ethiopian for dinner, please, near the cathedral.')
+    assert.doesNotMatch(rEth.replyText, /goodbye/i)
+    assert.ok(rEth.exchange.outcomes.some(o => o.resolutions?.some(r => r.evidence === 'strong:non-farewell-request-clause')))
+  }
 })
