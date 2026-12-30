@@ -7,7 +7,7 @@
 import {
   isVar, normAtomId as normId, atomKey, NON_UNIVERSAL_QUANTS as NON_UNIVERSAL,
   assertPureDeductionInput, formatProofStepText as formatStepText,
-  collectProofChain, makeDeductionConclusion as makeConc
+  collectProofChain, makeDeductionConclusion as makeConc, resolveComparativeExtremum
 } from './deduction-strategy.mjs'
 
 const INHERITABLE_PREDS = new Set(['is_a', 'has_prop', 'capable_of', 'has_part', 'made_of', 'used_for'])
@@ -305,6 +305,16 @@ export const datalogStrategy = Object.freeze({
           if (addDerived(f.pred, [f.args[1], f.args[0]], false, [f], `schema.${f.pred}_symmetric`)) changed = true
         }
       }
+      for (const f1 of snapshot) {
+        if (f1.pred !== 'more_than' || f1.negated || f1.args.length !== 3) continue
+        const [ax, a, b] = f1.args
+        if (a !== b && addDerived('more_than', [ax, b, a], true, [f1], 'schema.comparative_asymmetric')) changed = true
+        for (const f2 of snapshot) {
+          if (f2.pred === 'more_than' && !f2.negated && f2.args.length === 3 && f2.args[0] === ax && f2.args[1] === b && f2.args[2] !== a) {
+            if (addDerived('more_than', [ax, a, f2.args[2]], false, [f1, f2], 'schema.comparative_transitive')) changed = true
+          }
+        }
+      }
 
       for (const rule of univRules) {
         const matchBody = (idx, subst, matched) => {
@@ -358,6 +368,9 @@ export const datalogStrategy = Object.freeze({
     }
 
     const qArgs = (q.args ?? []).map(a => (isVar(a) ? a : normId(a)))
+    if (qPred === 'more_than' && qArgs.length === 3 && q.qualifiers?.extremum) {
+      return resolveComparativeExtremum({ax: qArgs[0], wantHigh: q.qualifiers.extremum !== 'min', allFacts, factMap, byId, dispOf, trace})
+    }
     const openIdx = Number.isInteger(q.openVarIndex) ? q.openVarIndex : qArgs.findIndex(isVar)
 
     if (openIdx >= 0) {
@@ -369,9 +382,8 @@ export const datalogStrategy = Object.freeze({
         const distinctVals = distinctAtoms.map(h => h.displayArgs[openIdx] || dispOf(h.args[openIdx]))
         const primaryChain = collectProofChain(distinctAtoms[0], byId, dispOf)
         const doubts = distinctVals.length > 1 ? [{
-          id: 'dd.multi_holder.1', kind: 'multi_holder', pred: qPred, args: qArgs,
-          spanLabel: q.displayArgs?.[1 - openIdx] || dispOf(qArgs[1 - openIdx] || ''), candidates: distinctVals,
-          holders: distinctAtoms.map(a => ({value: a.displayArgs[openIdx] || dispOf(a.args[openIdx]), source: a.source, id: a.id})),
+          id: 'dd.multi_holder.1', kind: 'multi_holder', pred: qPred, args: qArgs, spanLabel: q.displayArgs?.[1 - openIdx] || dispOf(qArgs[1 - openIdx] || ''),
+          candidates: distinctVals, holders: distinctAtoms.map(a => ({value: a.displayArgs[openIdx] || dispOf(a.args[openIdx]), source: a.source, id: a.id})),
           reply: `Multiple valid records found: ${distinctVals.join('; ')}.`
         }] : []
         return {
@@ -381,8 +393,7 @@ export const datalogStrategy = Object.freeze({
             premiseIds: [...new Set(distinctAtoms.flatMap(a => collectProofChain(a, byId, dispOf).basePremiseIds))],
             ruleId: distinctAtoms[0].ruleId ?? null, ruleIds: primaryChain.ruleIds,
             proofSteps: distinctAtoms.flatMap(a => collectProofChain(a, byId, dispOf).proofSteps),
-            scope: distinctAtoms.some(a => a.origin === 'said') ? 'told' : 'public',
-            sources: [...new Set(distinctAtoms.map(a => a.source))]
+            scope: distinctAtoms.some(a => a.origin === 'said') ? 'told' : 'public', sources: [...new Set(distinctAtoms.map(a => a.source))]
           })]
         }
       }
@@ -392,55 +403,40 @@ export const datalogStrategy = Object.freeze({
       if (posHit && negHit) {
         const [cPos, cNeg] = [collectProofChain(posHit, byId, dispOf), collectProofChain(negHit, byId, dispOf)]
         return {
-          unknown: false, needs: [], trace,
-          doubts: [{id: 'dd.contradiction.1', kind: 'contradiction', pred: qPred, args: qArgs, candidates: ['true', 'false']}],
+          unknown: false, needs: [], trace, doubts: [{id: 'dd.contradiction.1', kind: 'contradiction', pred: qPred, args: qArgs, candidates: ['true', 'false']}],
           conclusions: [makeConc('dc.contra.1', qPred, qArgs, dispQArgs, 'false', 'contradiction', {
-            premiseIds: [...new Set([...cPos.basePremiseIds, ...cNeg.basePremiseIds])],
-            ruleId: posHit.ruleId || negHit.ruleId || 'schema.contradiction',
+            premiseIds: [...new Set([...cPos.basePremiseIds, ...cNeg.basePremiseIds])], ruleId: posHit.ruleId || negHit.ruleId || 'schema.contradiction',
             proofSteps: [...cPos.proofSteps, ...cNeg.proofSteps], sources: [...new Set([posHit.source, negHit.source])]
           })]
         }
       }
-      const decided = q.negated
-        ? (negHit ? {hit: negHit, truth: 'true'} : posHit ? {hit: posHit, truth: 'false'} : null)
-        : (posHit ? {hit: posHit, truth: 'true'} : negHit ? {hit: negHit, truth: 'false'} : null)
+      const decided = q.negated ? (negHit ? {hit: negHit, truth: 'true'} : posHit ? {hit: posHit, truth: 'false'} : null) : (posHit ? {hit: posHit, truth: 'true'} : negHit ? {hit: negHit, truth: 'false'} : null)
       if (decided) {
         const chain = collectProofChain(decided.hit, byId, dispOf)
         return {
           unknown: false, needs: [], doubts: [], trace,
           conclusions: [makeConc('dc.polar.1', qPred, qArgs, dispQArgs, decided.truth, decided.truth === 'true' ? 'yes' : 'no', {
             status: decided.hit.status, premiseIds: chain.basePremiseIds, allPremiseIds: chain.allPremiseIds,
-            ruleId: decided.hit.ruleId ?? (chain.ruleIds.at(-1) || null), ruleIds: chain.ruleIds,
-            proofSteps: chain.proofSteps, scope: chain.proofSteps.some(s => s.origin === 'said') ? 'told' : 'public',
-            sources: [...new Set(chain.proofSteps.map(s => byId.get(s.id)?.source || 'session'))]
+            ruleId: decided.hit.ruleId ?? (chain.ruleIds.at(-1) || null), ruleIds: chain.ruleIds, proofSteps: chain.proofSteps,
+            scope: chain.proofSteps.some(s => s.origin === 'said') ? 'told' : 'public', sources: [...new Set(chain.proofSteps.map(s => byId.get(s.id)?.source || 'session'))]
           })]
         }
       }
     }
-
     const partialAtom = nonUnivFacts.find(f => f.pred === qPred && f.args.every((a, idx) => idx === openIdx || a === qArgs[idx]))
     const partialRule = !partialAtom && nonUnivRules.find(r => r.head.pred === qPred && (openIdx >= 0 || r.head.args[1] === qArgs[1]))
     if (partialAtom || partialRule) {
-      return {
-        unknown: true, needs: [], trace, conclusions: [],
-        doubts: [{id: 'dd.quant.1', kind: 'non_universal_quantifier', pred: qPred, args: qArgs, premiseIds: partialAtom ? [partialAtom.id] : [], ruleId: partialRule ? partialRule.id : null}]
-      }
+      return {unknown: true, needs: [], trace, conclusions: [], doubts: [{id: 'dd.quant.1', kind: 'non_universal_quantifier', pred: qPred, args: qArgs, premiseIds: partialAtom ? [partialAtom.id] : [], ruleId: partialRule ? partialRule.id : null}]}
     }
-
     if (closedWorld && openIdx < 0) {
       const truth = q.negated ? 'true' : 'false'
-      return {
-        unknown: false, needs: [], doubts: [], trace,
-        conclusions: [makeConc('dc.cwa.1', qPred, qArgs, qArgs.map((a, i) => q.displayArgs?.[i] || dispOf(a)), truth, truth === 'true' ? 'yes' : 'no', {ruleId: 'schema.closed_world_negation', sources: ['closed_world']})]
-      }
+      return {unknown: false, needs: [], doubts: [], trace, conclusions: [makeConc('dc.cwa.1', qPred, qArgs, qArgs.map((a, i) => q.displayArgs?.[i] || dispOf(a)), truth, truth === 'true' ? 'yes' : 'no', {ruleId: 'schema.closed_world_negation', sources: ['closed_world']})]}
     }
-
     const needs = []
     const wantPred = qPred === 'antonym_of' ? 'antonym_of' : 'is_a'
     const candidateTerms = new Set(qArgs.filter(a => a && !isVar(a)))
     for (const f of allFacts) if (f.pred === 'is_a' && !f.negated && f.args[0] === qArgs[0] && f.args[1]) candidateTerms.add(f.args[1])
     for (const t of candidateTerms) if (!fulfilled.has(`${wantPred}:${t}`)) needs.push({pred: wantPred, term: t})
-
     return {conclusions: [], doubts: [], unknown: true, needs, trace}
   }
 })

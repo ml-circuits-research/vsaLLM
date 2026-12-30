@@ -111,17 +111,23 @@ export function exportKbShards({
         }
       }
 
+      const maxFacts = Math.max(Number(catalog.maxFacts) || 0, 64)
       const terms = {}
       for (const [key, list] of termHits.entries()) {
-        list.sort((a, b) => a[1] - b[1])
-        const seen = new Set()
-        const topIndices = []
-        for (const [fi] of list) {
-          if (seen.has(fi)) continue
-          seen.add(fi)
-          if (topIndices.length < 32) topIndices.push(fi)
+        const minPByFi = new Map()
+        for (const [fi, p] of list) {
+          const prev = minPByFi.get(fi)
+          if (prev === undefined || p < prev) minPByFi.set(fi, p)
         }
-        terms[key] = [list[0][1], seen.size, topIndices]
+        const deduped = [...minPByFi.entries()]
+        deduped.sort((a, b) => {
+          if (a[1] !== b[1]) return a[1] - b[1]
+          const idA = facts[a[0]][0]
+          const idB = facts[b[0]][0]
+          return idA < idB ? -1 : idA > idB ? 1 : 0
+        })
+        const topIndices = deduped.slice(0, maxFacts).map(([fi]) => fi)
+        terms[key] = [deduped[0][1], deduped.length, topIndices]
       }
 
       const labels = (catalog.labels ?? [])
@@ -131,7 +137,7 @@ export function exportKbShards({
       const payloadJson = JSON.stringify({
         version: 1,
         domain,
-        maxFacts: catalog.maxFacts ?? 64,
+        maxFacts,
         labels,
         facts,
         terms

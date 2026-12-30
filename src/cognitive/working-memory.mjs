@@ -9,10 +9,15 @@ import {wire, atom, ref, get} from '../vsa/wires.mjs'
 import {seed} from '../vsa/encoder.mjs'
 import {normalizeDialogueLabels, REASON_RELS, WM_SEM_CATS} from '../tools/menu.mjs'
 import {activeSessionFacts, unifiedActiveFacts, extractPreparedFactCandidates} from '../tools/session-facts.mjs'
-import {resolveKnowledgeFocusAnaphor} from '../tools/knowledge.mjs'
+import {
+  resolveKnowledgeFocusAnaphor,
+  extractEllipticalFollowUpInfo,
+  findLastResolvedKnowledgeField
+} from '../tools/knowledge.mjs'
 import {solveReasonQuery, ensureReasonState, applyReasonAssert} from '../tools/reasoning.mjs'
 import {
   comparativeOf,
+  extractComparativeMorph,
   convertQuantity,
   humanizeQuantity,
   humanizeNumber,
@@ -646,7 +651,7 @@ export async function retrieveFacts(sessionCtx, kb, partReading, history = []) {
         const termRel = typeof kb.relationConceptOf === 'function' ? await kb.relationConceptOf(term) : null
         if (termRel?.concept === 'antonym' || termRel?.concept === 'synonym' || (await kb.isMetaOrRelationalNoun?.(term))) continue
         const antRes = await kb.antonymsOf(term)
-        for (const ant of (antRes?.antonyms ?? []).slice(0, 3)) {
+        for (const [antIdx, ant] of (antRes?.antonyms ?? []).slice(0, 3).entries()) {
           facts.push({
             id: `wm.f${++fIdx}`,
             owner: term,
@@ -656,12 +661,60 @@ export async function retrieveFacts(sessionCtx, kb, partReading, history = []) {
             subject: term,
             relation: 'antonym_of',
             value: ant,
+            senseOrder: antIdx,
             summary: `${term} antonym_of ${ant}`,
             polarity: 'pos',
             quantifier: 'all',
             origin: 'public',
             source: antRes.sources?.[0] || 'wordnet 3.1'
           })
+        }
+      }
+    }
+
+    // Elliptical follow-up inherited-field retrieval ("And of Mongolia?", "What about a lobster?" — `Opus §2.2`)
+    const inheritedField = findLastResolvedKnowledgeField(sessionCtx.rawSessionState, history)
+    if (inheritedField && inheritedField !== 'kb.other' && typeof kb.find === 'function' && typeof kb.get === 'function') {
+      const entityMentions = proj.nominalMentions.filter(
+        m => m.kind === 'nominal' && !m.isWh && m.cleanText && !CLOSED_CLASS_WORDS.has(normKey(m.cleanText))
+      )
+      if (entityMentions.length === 1) {
+        const entM = entityMentions[0]
+        const {isElliptical} = extractEllipticalFollowUpInfo(proj, [entM.cleanText, entM.text])
+        if (isElliptical) {
+          const focusSrc =
+            sessionCtx.rawSessionState?.knowledgeFocus?.source ||
+            (['kb.capital', 'kb.country', 'kb.population', 'kb.currency', 'kb.continent'].includes(inheritedField)
+              ? 'knowledge.places'
+              : 'knowledge.general')
+          const bRes = await kb.find(entM.cleanText, focusSrc)
+          if (bRes?.status === 'found') {
+            const got = kb.get({...bRes, query: entM.cleanText, source: focusSrc}, inheritedField, 'direction.out')
+            if (got?.status === 'found' && got.values?.length) {
+              const relSlot = inheritedField.replace(/^kb\./, '')
+              const val0 = String(got.values[0]).trim()
+              const alreadyHas = facts.some(
+                f => normKey(f.subject) === normKey(entM.cleanText) && normKey(f.relation) === normKey(relSlot) && normKey(f.value) === normKey(val0)
+              )
+              if (!alreadyHas) {
+                facts.push({
+                  id: `wm.f${++fIdx}`,
+                  owner: entM.cleanText,
+                  field: relSlot,
+                  aliases: [],
+                  unit: '',
+                  subject: entM.cleanText,
+                  relation: relSlot,
+                  value: val0,
+                  summary: `${entM.cleanText} ${relSlot} ${val0}`,
+                  polarity: 'pos',
+                  quantifier: 'all',
+                  origin: 'public',
+                  source: focusSrc
+                })
+              }
+            }
+          }
         }
       }
     }
@@ -1787,6 +1840,29 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
         continue
       }
 
+      // Inline qualitative comparative clause ("Mabli is taller than Iorwerth.", "Iorwerth is taller than Gwilym.")
+      if (vLem === 'be') {
+        const thanComp = cl.complements.find(c => c.marker === 'than')
+        const compMod = cl.complements.find(c => !c.marker && (comparativeOf(c.text) || extractComparativeMorph(c.text)))
+        if (thanComp && compMod) {
+          const compProp = compMod.text.trim()
+          if (compProp && kb?.warmComparativeTerm) await kb.warmComparativeTerm(compProp)
+          rs = applyReasonAssert(
+            rs,
+            {
+              rel: 'rel.more_than',
+              polarity: pol,
+              weight: 'wt.all',
+              subject: sFullOrRaw,
+              object: thanComp.expandedText || thanComp.text,
+              prop: compProp
+            },
+            {cs: kb?.commonsense}
+          ).reason
+          continue
+        }
+      }
+
       // Inline simple copular property / category clause ("Gary is green.", "All red things are bright.")
       if (vLem === 'be' && cl.complements.length === 1 && !cl.subjectNP.conjunctiveModifiers?.length) {
         const c0 = cl.complements[0]
@@ -2288,28 +2364,40 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
         }
       }
       let askedComp = null
-      for (const ct of proj.comparativeTokens ?? []) {
-        const ax = lookupComparativeAxis(ct.word)
-        if (ax && ax.primaryAxis !== ct.word && ax.primaryAxis !== 'degree') {
-          askedComp = ct.word
+      const qSentIdx = qSent?.sentIdx ?? 0
+      const qCompTokens = (proj.comparativeTokens ?? []).filter(ct => {
+        const cw = proj.contentWords.find(x => x.pos === ct.pos)
+        return !cw || cw.sentIdx === qSentIdx
+      })
+      for (const ct of qCompTokens.length ? qCompTokens : proj.comparativeTokens ?? []) {
+        let candWord = ct.word
+        if (['more', 'less', 'most', 'least'].includes(candWord)) {
+          const nextAdj = proj.contentWords.find(x => x.pos === ct.pos + 1)
+          if (nextAdj?.low) candWord = `${candWord} ${nextAdj.low}`
+        }
+        if (kb?.warmComparativeTerm) await kb.warmComparativeTerm(candWord)
+        const ax = lookupComparativeAxis(candWord)
+        if (ax && ax.primaryAxis !== 'degree') {
+          askedComp = candWord
           break
         }
       }
       if (conclusions.length === 0 && askedComp) {
-        if (hasWhWord && thanIdx < 0) {
+        const qCl = partClausesAll.find(c => (c.form === 'interrogative' || c.isQuestion) && c.subjectNP)
+        const thanC =
+          qCl?.complements?.find(c => c.marker === 'than') ||
+          proj.nominalMentions.find(m => m.sentIdx === qSentIdx && m.marker === 'than') ||
+          null
+        if (hasWhWord && !thanC) {
           const solvedWhComp = solveReasonQuery(
             rs,
             {op: 'rop.check', rel: 'rel.more_than', subject: '', object: '', prop: askedComp},
             {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState}
           )
           emitFromSolved(solvedWhComp, {kind: 'qualitative-comparative', fallbackRel: 'more_than'})
-        } else if (!hasWhWord && thanIdx > 0) {
-          const qCl = partClausesAll.find(c => c.form === 'interrogative' && c.subjectNP)
+        } else if (!hasWhWord && thanC) {
           const sComp = qCl?.subjectNP ? stripLeadingArticles(qCl.subjectNP.fullText || qCl.subjectNP.rawText) : ''
-          const thanC = qCl?.complements?.find(c => c.marker === 'than')
-          const oComp = thanC
-            ? stripLeadingArticles(thanC.expandedText || thanC.text)
-            : stripLeadingArticles(proj.nominalMentions.find(m => m.marker === 'than')?.cleanText ?? '')
+          const oComp = stripLeadingArticles(thanC.expandedText || thanC.text || thanC.cleanText || '')
           if (sComp && oComp) {
             const solvedPolComp = solveReasonQuery(
               rs,
@@ -3400,8 +3488,9 @@ export async function buildWorkingMemory({
   const summaryWires = summarizeWorkingMemory(wm, partReading)
 
   function knowledgeFacts() {
-    return (wm.facts ?? [])
+    return [...(wm.facts ?? [])]
       .filter(f => (f.quantifier || 'all') === 'all')
+      .sort((a, b) => (a.senseOrder ?? 999) - (b.senseOrder ?? 999))
       .map(f => ({
         subject: normKey(f.subject),
         rel: f.relation === 'role' ? 'is_a' : f.relation,

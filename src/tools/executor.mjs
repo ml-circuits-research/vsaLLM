@@ -239,6 +239,7 @@ export async function executeSelectedTool(
     stepNumber = 1,
     turnIndex = 0,
     sessionState,
+    history = [],
     reasonState,
     workingMemory,
     kb,
@@ -354,7 +355,7 @@ export async function executeSelectedTool(
       outcome = await executeKnowledgeFind(call, {kb, resolveWireText, stepNumber, batchStore, reading, sessionState})
       break
     case 'tool.knowledge-get':
-      outcome = await executeKnowledgeGet(call, {kb, batchStore, reading, sessionState})
+      outcome = await executeKnowledgeGet(call, {kb, batchStore, reading, sessionState, history})
       if (outcome?.status === 'found' && outcome.quantity) {
         const valId = `v${stepNumber}`
         outcome.valueId = valId
@@ -420,6 +421,9 @@ export async function executeSelectedTool(
       const rawSubjHint = resolveWireText(call.args?.subject)
       const rawObjHint = resolveWireText(call.args?.object)
       const rawPropHint = call.args?.prop && call.args.prop !== 'arg.none' ? resolveWireText(call.args.prop) : ''
+      if (rawPropHint && kb?.warmComparativeTerm) {
+        await kb.warmComparativeTerm(rawPropHint)
+      }
       const resolvedAssert = await resolveReasonAssertFromClause({
         rel: call.args?.rel,
         polarity: call.args?.polarity,
@@ -436,6 +440,9 @@ export async function executeSelectedTool(
       let subj = resolvedAssert.subject
       const obj = resolvedAssert.object
       const prop = resolvedAssert.prop
+      if (prop && kb?.warmComparativeTerm) {
+        await kb.warmComparativeTerm(prop)
+      }
       if (obj && kb?.classifyValueSemantics) {
         await kb.classifyValueSemantics(obj)
       }

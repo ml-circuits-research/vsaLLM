@@ -16,7 +16,9 @@ import {
   convertQuantity,
   humanizeQuantity,
   humanizeNumber,
-  lookupUnit
+  lookupUnit,
+  comparativeOf,
+  extractComparativeMorph
 } from '../kb/units.mjs'
 import {
   lookupComparativeAxis,
@@ -1435,91 +1437,44 @@ function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = 
   const dispS = s ? resolveDisplayTerm(s, subject, facts, cs) : ''
   const dispO = o ? resolveDisplayTerm(o, object, facts, cs) : ''
 
-  // Include temporal `before`/`after` edges when comparative axis is `time` (`earlier`/`later`/`before`/`after`)
   const compEdges = facts.sessionFacts.filter(
-    f => (f.rel === 'more_than' || f.rel === 'less_than' || f.rel === 'before' || f.rel === 'after') && f.polarity > 0
+    f => (f.rel === 'more_than' || f.rel === 'less_than' || f.rel === 'before' || f.rel === 'after') && !f.retracted
   )
   if (!compEdges.length) {
     return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: []}
   }
 
+  const typed = projectPremisesToTypedAtoms({
+    premises: compEdges,
+    kbFacts: []
+  })
+  const compFacts = typed.facts.filter(f => f.pred === 'more_than' && f.args.length === 3)
+  if (!compFacts.length) {
+    return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: []}
+  }
+
   let qComp = canonicalComparative(prop, rel)
-  if (!prop) {
-    const axes = [...new Set(compEdges.map(e => e.compAxis ?? (e.rel === 'before' || e.rel === 'after' ? 'time' : 'degree')))]
-    if (axes.length === 1) qComp = {...qComp, axis: axes[0], axes: [axes[0]]}
+  const availableAxes = [...new Set(compFacts.map(f => f.args[0]))]
+  if (!prop && availableAxes.length === 1) {
+    qComp = {...qComp, axis: availableAxes[0], axes: [availableAxes[0]]}
   }
-
-  // Build directed greater-than graph for any edge whose axis overlaps `qComp.axes`
-  // (`height` and `length` both match polysemous `shorter`!).
-  const adj = new Map()
-  const revAdj = new Map()
-  const nodes = new Set()
-  const matchedEdges = []
-
-  const addDir = (u, v, edge) => {
-    nodes.add(u)
-    nodes.add(v)
-    if (!adj.has(u)) adj.set(u, [])
-    adj.get(u).push({to: v, edge})
-    if (!revAdj.has(v)) revAdj.set(v, [])
-    revAdj.get(v).push({from: u, edge})
-    matchedEdges.push(edge)
-  }
-
-  let activeAxis = qComp.axis
-  for (const e of compEdges) {
-    let eAxes = e.compAxes ?? (e.compAxis ? [e.compAxis] : [])
-    let eDir = e.compDir ?? 1
-    if (e.rel === 'before') {
-      eAxes = ['time']
-      eDir = 1 // `earlier`/`before` has sign +1 on `time` axis in `COMPARATIVE_AXIS_DEFS`
-    } else if (e.rel === 'after') {
-      eAxes = ['time']
-      eDir = -1
-    }
-    const sharedAxis = (qComp.axes ?? [qComp.axis]).find(ax => eAxes.includes(ax))
-    if (!sharedAxis) continue
-    activeAxis = sharedAxis
-    const dirOnShared = e.compSignByAxis?.[sharedAxis] ?? eDir
-    if (dirOnShared >= 0) addDir(e.subject, e.object, e)
-    else addDir(e.object, e.subject, e)
-  }
-
+  const activeAxis = (qComp.axes ?? [qComp.axis]).map(a => a.toLowerCase()).find(ax => availableAxes.includes(ax)) ?? String(qComp.axis ?? 'degree').toLowerCase()
   const wantSign = qComp.signByAxis?.[activeAxis] ?? qComp.sign
 
-  // Open WH comparative query ("Who is younger?", "Who is shorter?", "Which one is taller?")
+  // Open WH comparative extremum query ("Who is younger?", "Who is taller?", "Who is shorter?") via shared Datalog solver (`Opus §2.1`)
   if ((isWhQuestion && (!s || !o)) || (!s && !o)) {
-    if (nodes.size < 2) {
-      return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: []}
-    }
-    // Check reachability across all nodes to ensure a unique total-order extremum (not two incomparable sinks)
-    const reachableFrom = start => {
-      const seen = new Set([start])
-      const q = [start]
-      while (q.length) {
-        const cur = q.shift()
-        for (const {to} of adj.get(cur) ?? []) {
-          if (!seen.has(to)) {
-            seen.add(to)
-            q.push(to)
-          }
-        }
+    const dRes = getActiveDeductionEngine().deriveConclusions({
+      ...typed,
+      query: {
+        pred: 'more_than',
+        args: [activeAxis, '?X', '?Y'],
+        qualifiers: {extremum: wantSign >= 0 ? 'max' : 'min'}
       }
-      return seen
-    }
-    const candidates = []
-    for (const n of nodes) {
-      if (wantSign >= 0) {
-        // Unique maximum: reaches every node in the connected component / graph and has 0 incoming greater-than edges
-        if (!(revAdj.get(n)?.length) && reachableFrom(n).size === nodes.size) candidates.push(n)
-      } else {
-        // Unique minimum: every other node reaches `n` and `n` has 0 outgoing greater-than edges
-        const allReachN = [...nodes].every(other => other === n || reachableFrom(other).has(n))
-        if (!(adj.get(n)?.length) && allReachN) candidates.push(n)
-      }
-    }
-    if (candidates.length === 1) {
-      const winDisp = resolveDisplayTerm(candidates[0], '', facts, cs)
+    })
+    if (!dRes.unknown && dRes.conclusions.length > 0) {
+      const c0 = dRes.conclusions[0]
+      const winDisp = resolveDisplayTerm(canonicalTerm(c0.value, cs?.terms), c0.value, facts, cs)
+      const baseSteps = c0.proofSteps.filter(st => st.status !== 'derived').map(st => st.text)
       return {
         verdict: 'yes',
         openQuery: true,
@@ -1532,8 +1487,10 @@ function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = 
         displaySubject: winDisp,
         displayObject: winDisp,
         prop: qComp.label,
-        steps: matchedEdges.map(edgeText),
-        sources: ['session']
+        steps: baseSteps,
+        premiseIds: c0.premiseIds,
+        ruleId: c0.ruleId,
+        sources: c0.sources ?? ['session']
       }
     }
     return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: ['session']}
@@ -1542,33 +1499,68 @@ function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = 
   if (!s || !o) {
     return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: []}
   }
+  if (sameTerm(s, o, cs)) {
+    return {
+      verdict: 'no',
+      polarity: -1,
+      op: 'check',
+      rel,
+      subject: s,
+      object: o,
+      displaySubject: dispS,
+      displayObject: dispO,
+      prop: qComp.label,
+      steps: [`${dispS} cannot be ${qComp.label || 'more'} than itself`],
+      sources: ['solver']
+    }
+  }
 
-  const findPath = (src, dst) => {
-    const q = [{node: src, path: []}]
-    const seen = new Set([src])
-    while (q.length) {
-      const cur = q.shift()
-      if (cur.node === dst && cur.path.length) return cur.path
-      for (const {to, edge} of adj.get(cur.node) ?? []) {
-        if (!seen.has(to)) {
-          seen.add(to)
-          q.push({node: to, path: [...cur.path, edge]})
-        }
+  const [high, low] = wantSign >= 0 ? [s, o] : [o, s]
+  const [dHigh, dLow] = wantSign >= 0 ? [dispS, dispO] : [dispO, dispS]
+  const dRes = getActiveDeductionEngine().deriveConclusions({
+    ...typed,
+    query: {
+      pred: 'more_than',
+      args: [activeAxis, high, low],
+      displayArgs: [activeAxis, dHigh, dLow],
+      negated: false
+    }
+  })
+  if (!dRes.unknown && dRes.conclusions.length > 0) {
+    const c0 = dRes.conclusions[0]
+    const baseSteps = c0.proofSteps.filter(st => st.status !== 'derived').map(st => st.text)
+    if (c0.verdict === 'contradiction') {
+      return {
+        verdict: 'contradiction',
+        polarity: 0,
+        op: 'check',
+        rel,
+        subject: s,
+        object: o,
+        displaySubject: dispS,
+        displayObject: dispO,
+        prop: qComp.label,
+        steps: baseSteps,
+        premiseIds: c0.premiseIds,
+        ruleId: c0.ruleId,
+        sources: ['session']
       }
     }
-    return null
-  }
-  const greater = findPath(s, o)
-  const lesser = findPath(o, s)
-  if (greater && lesser) {
-    return {verdict: 'contradiction', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [...greater, ...lesser].map(edgeText), sources: ['session']}
-  }
-  const wantGreater = wantSign >= 0
-  if (greater) {
-    return {verdict: wantGreater ? 'yes' : 'no', polarity: wantGreater ? 1 : -1, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, prop: qComp.label, steps: greater.map(edgeText), sources: ['session']}
-  }
-  if (lesser) {
-    return {verdict: wantGreater ? 'no' : 'yes', polarity: wantGreater ? -1 : 1, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, prop: qComp.label, steps: lesser.map(edgeText), sources: ['session']}
+    return {
+      verdict: c0.verdict,
+      polarity: c0.verdict === 'yes' ? 1 : -1,
+      op: 'check',
+      rel,
+      subject: s,
+      object: o,
+      displaySubject: dispS,
+      displayObject: dispO,
+      prop: qComp.label,
+      steps: baseSteps,
+      premiseIds: c0.premiseIds,
+      ruleId: c0.ruleId,
+      sources: c0.sources ?? ['session']
+    }
   }
   return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, prop: qComp.label, steps: [], sources: []}
 }
@@ -2516,9 +2508,17 @@ export async function resolveReasonAssertFromClause({
   )
 
   if (!antecedents && !handledSpatialClause && allReadingClauses.length > 0) {
+    const extractClauseComparativeMod = cl =>
+      cl.complements.find(c => !c.marker && (comparativeOf(c.text) || extractComparativeMorph(c.text))) || null
+    const isComparativeClause = cl =>
+      Boolean(cl.complements.some(c => c.marker === 'than') && extractClauseComparativeMod(cl))
     const clauseTargetComp = cl => {
       if (cl.predicate?.rel === 'connected_to') {
         return cl.complements.find(c => c.marker === 'to' || c.marker === 'with') || cl.complements.at(-1) || null
+      }
+      if (isComparativeClause(cl) || ['more_than', 'less_than'].includes(stripPrefix(resolvedRel, 'rel.'))) {
+        const thanC = cl.complements.find(c => c.marker === 'than')
+        if (thanC) return thanC
       }
       return cl.complements.find(c => c.kind === 'nominal' && !c.marker) || cl.complements[0] || null
     }
@@ -2581,6 +2581,23 @@ export async function resolveReasonAssertFromClause({
         if (ownObj && !sameTerm(ownObj, cleanConnObj(resolvedObject), cs)) {
           resolutions.push({slot: 'object', from: resolvedObject, to: ownObj, evidence: 'strong:align-same-clause-complement'})
           resolvedObject = ownObj
+        }
+      }
+
+      // Align comparative relation & modifier `prop` when matched clause is a `than`-comparative ("Mabli is taller than Iorwerth")
+      if (isComparativeClause(matchedDeclClause)) {
+        const compMod = extractClauseComparativeMod(matchedDeclClause)
+        const modText = compMod?.text?.trim() || ''
+        if (!['more_than', 'less_than'].includes(stripPrefix(resolvedRel, 'rel.'))) {
+          resolutions.push({slot: 'rel', from: resolvedRel, to: 'rel.more_than', evidence: 'strong:clause-comparative-than'})
+          resolvedRel = 'rel.more_than'
+        }
+        if (modText && !resolvedProp) {
+          resolutions.push({slot: 'prop', from: resolvedProp, to: modText, evidence: 'strong:clause-comparative-modifier'})
+          resolvedProp = modText
+        }
+        if (resolvedProp && kb?.warmComparativeTerm) {
+          await kb.warmComparativeTerm(resolvedProp)
         }
       }
 
@@ -2683,19 +2700,54 @@ export async function resolveReasonAssertFromClause({
         if (sibIsPluralGeneric && sib.subjectNP.rawTokens?.length >= 2 && Boolean(kb?.peekIsGenericTopNoun?.(sibHead.toLowerCase()))) {
           sibSubj = sib.subjectNP.rawTokens.slice(0, -1).join(' ').trim()
         }
+        const sibIsComp =
+          !sibIsUniv &&
+          !sibIsConn &&
+          sib.verbLemma === 'be' &&
+          !sib.spatialPredicate &&
+          isComparativeClause(sib)
         const sibIsGroundProperCopula =
           !sibIsUniv &&
           !sibIsConn &&
+          !sibIsComp &&
           sib.verbLemma === 'be' &&
           !sib.spatialPredicate &&
           /^[A-Z][\p{L}'-]+$/u.test(sibSubj) &&
           sib.complements.length === 1 &&
           !sib.complements[0].marker &&
           !/\d/.test(sib.complements[0].text || '')
-        if (!sibIsUniv && !sibIsConn && !sibIsGroundProperCopula) {
+        if (!sibIsUniv && !sibIsConn && !sibIsComp && !sibIsGroundProperCopula) {
           continue
         }
         if (!sibSubj) continue
+        if (sibIsComp) {
+          const thanC = sib.complements.find(c => c.marker === 'than')
+          const compMod = extractClauseComparativeMod(sib)
+          const sibObj = thanC ? cleanQuantSubj(thanC.expandedText || thanC.text) : ''
+          const sibProp = compMod?.text?.trim() || ''
+          if (sibObj && sibProp) {
+            if (sameTerm(sibSubj, resolvedSubject, cs) && sameTerm(sibObj, resolvedObject, cs)) {
+              continue
+            }
+            if (kb?.warmComparativeTerm) await kb.warmComparativeTerm(sibProp)
+            const sibPol = sib.negated || sibIsNo ? 'mod.neg' : 'mod.pos'
+            siblingAssertions.push({
+              rel: 'rel.more_than',
+              polarity: sibPol,
+              weight: 'wt.all',
+              subject: sibSubj,
+              object: sibObj,
+              prop: sibProp
+            })
+            resolutions.push({
+              slot: 'sibling_clause',
+              from: '',
+              to: `rel.more_than(${sibSubj}, ${sibObj}, ${sibProp})`,
+              evidence: 'fallback:rest-of-request-sibling-comparative'
+            })
+          }
+          continue
+        }
         if (sibIsConn) {
           const toC = sib.complements.find(c => c.marker === 'to' || c.marker === 'with') || sib.complements.at(-1)
           const weightC = sib.complements.find(c => c.marker === 'with' && /\b(?:weight|cost|length|distance)\b.*[+-]?\d|^[+-]?\d+(?:\.\d+)?$/i.test(c.expandedText || c.text))
@@ -2840,6 +2892,7 @@ export async function resolveReasonQueryFromClause({
   kb = null
 }) {
   const resolutions = []
+  let resolvedOp = op
   let resolvedRel = rel
   let resolvedSubject = String(subject ?? '').trim()
   let resolvedObject = String(object ?? '').trim()
@@ -2847,7 +2900,7 @@ export async function resolveReasonQueryFromClause({
   let queryNegated = false
 
   if (!Array.isArray(reading) || !reading.length) {
-    return {op, rel: resolvedRel, subject: resolvedSubject, object: resolvedObject, prop: resolvedProp, queryNegated, resolutions}
+    return {op: resolvedOp, rel: resolvedRel, subject: resolvedSubject, object: resolvedObject, prop: resolvedProp, queryNegated, resolutions}
   }
 
   const liveTerms = collectLiveEntityTerms(reasonState, sessionState, cs)
@@ -3012,6 +3065,56 @@ export async function resolveReasonQueryFromClause({
     resolvedObject = nextObj
   }
 
+  // Restore `rel.antonym_of` + `rop.check` when an interrogative copular clause explicitly asks for the `opposite`/`antonym`
+  // of a target word ("What is the opposite of generous?" — `Opus §3`), and warm comparative terms on comparative queries.
+  for (const ct of proj.comparativeTokens ?? []) {
+    if (kb?.warmComparativeTerm) await kb.warmComparativeTerm(ct.word)
+  }
+  if (resolvedProp && kb?.warmComparativeTerm) {
+    await kb.warmComparativeTerm(resolvedProp)
+  }
+  if (qCl && qCl.verbLemma !== 'have' && kb?.relationConceptOf) {
+    const relConcepts = (await Promise.all(proj.contentLemmas.map(w => kb.relationConceptOf(w)))).filter(Boolean)
+    const asksAntonymInClause = relConcepts.some(rc => rc.concept === 'antonym') || Boolean(proj.quoteFrame?.asksAntonym)
+    if (asksAntonymInClause && (qCl.verbLemma === 'be' || !qCl.verbLemma)) {
+      if (stripPrefixes(resolvedRel) !== 'antonym_of') {
+        resolutions.push({
+          slot: 'rel',
+          from: resolvedRel,
+          to: 'rel.antonym_of',
+          evidence: 'strong:interrogative-clause-antonym-relation'
+        })
+        resolvedRel = 'rel.antonym_of'
+      }
+      if (stripPrefixes(resolvedOp) !== 'check') {
+        resolutions.push({
+          slot: 'op',
+          from: resolvedOp,
+          to: 'rop.check',
+          evidence: 'strong:interrogative-clause-antonym-relation'
+        })
+        resolvedOp = 'rop.check'
+      }
+      const ofNom =
+        proj.nominalMentions.find(m => m.marker === 'of' && m.cleanText) ||
+        (qCl.complements?.find(c => c.ofTokens?.length) ? {cleanText: qCl.complements.find(c => c.ofTokens?.length).ofTokens.join(' ')} : null) ||
+        (qCl.subjectNP?.ofModifierTokens?.length ? {cleanText: qCl.subjectNP.ofModifierTokens.join(' ')} : null)
+      const subjRc = resolvedSubject ? await kb.relationConceptOf(resolvedSubject) : null
+      if (ofNom?.cleanText && (!resolvedSubject || WH_WORDS.has(resolvedSubject.toLowerCase()) || subjRc?.concept === 'antonym')) {
+        const cleanTarget = ofNom.cleanText.replace(/^(?:the|a|an)\s+/i, '').trim()
+        if (cleanTarget) {
+          resolutions.push({
+            slot: 'subject',
+            from: resolvedSubject,
+            to: cleanTarget,
+            evidence: 'strong:interrogative-clause-antonym-target'
+          })
+          resolvedSubject = cleanTarget
+        }
+      }
+    }
+  }
+
   // Motion-verb reachability query over active `connected_to` graph ("Can you travel from Tarvik to Ospra?" — Opus §3.3)
   if (hasConnPremises && qVerbProf?.isScheduleOrMotion && qCl) {
     const fromC = qCl.complements.find(c => c.marker === 'from')
@@ -3146,7 +3249,7 @@ export async function resolveReasonQueryFromClause({
   }
 
   return {
-    op,
+    op: resolvedOp,
     rel: resolvedRel,
     subject: resolvedSubject,
     object: resolvedObject,
@@ -3368,7 +3471,7 @@ export function solveReasonQuery(
       Boolean(subjClean) &&
       !WH_WORDS.has(subjClean) &&
       facts.sessionFacts.some(f => sameTerm(subjClean, f.subject, cs) || sameTerm(subjClean, f.object, cs))
-    if (candComp && candComp.primaryAxis !== (object || prop).toLowerCase() && !hasNamedEntityInQuery) {
+    if (candComp && candComp.primaryAxis !== 'degree' && !hasNamedEntityInQuery) {
       return finalizeVerdict(solveComparative('', 'more_than', '', object || prop, facts, cs, true))
     }
   }

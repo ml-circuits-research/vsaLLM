@@ -1,0 +1,345 @@
+// Stage 2D (Commit 2D-1) Verification Suite (`tests/stage2d-catalog-parity.test.mjs`):
+//   1. Exact Node-vs-Browser accessible record ID list equality (`(p ASC, id ASC)`, 64-cap) across polysemous cross-shard terms (`Astra §2`).
+//   2. Automated WordNet 3.1 gloss & supersense audit on EVERY configured wire ID in `CANONICAL_KIND_ROOT_IDS`,
+//      `SCALE_POSITIVE_POLE_IDS`, and `PRICE_POLE_IDS` across BOTH Node and Browser catalogs.
+//   3. Sense-ID hypernym preservation (`factory != plant`, `canoe != container`, `bowl != food_or_beverage`, `affair != substance`),
+//      transient `'unavailable'` non-caching across all KB levels, and `lemmatiseWord` array handling.
+//   4. Elliptical follow-up focus inheritance (`"And of Mongolia?"`, `"What about a lobster?"`), `kb.guardStats()` telemetry,
+//      free-wording population + sovereign country preference (`"people live in Luxembourg"`), `"opposite of generous"`,
+//      and Datalog 3-arg comparative transitivity, strict asymmetry, & open WH extremum (`Opus §2.1, §2.2, §2.3, §3, §4`).
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join, resolve} from 'node:path'
+import {gunzipSync} from 'node:zlib'
+import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
+import {openSyntaxReader, readVisitorMessage, buildPartInputWires, projectPartReading} from '../src/cognitive/reading.mjs'
+import {createEmptySessionState} from '../src/cognitive/state.mjs'
+import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
+import {createCognitiveSession} from '../src/cognitive/loop.mjs'
+import {createVsaModel} from '../src/vsa/network.mjs'
+import {executeSelectedTool} from '../src/tools/executor.mjs'
+import {
+  CANONICAL_KIND_ROOT_IDS,
+  SCALE_POSITIVE_POLE_IDS,
+  PRICE_POLE_IDS,
+  createKnowledgeBase,
+  createBrowserCatalog,
+  loadCommonsense
+} from '../src/kb/index.mjs'
+import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
+import {exportKbShards} from '../scripts/export-kb-shards.mjs'
+
+const SOPWORLDS = resolve(import.meta.dirname, '../..')
+const ROOT = resolve(import.meta.dirname, '..')
+const CHUNKER_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
+const WASM_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
+const CS_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz')
+const CATALOG_DIR = resolve(SOPWORLDS, 'sop-llm-dataset/worlds/common/catalog')
+const V4_ARCHIVE_PRIMARY = resolve(ROOT, 'weights/vsallm-runA.zip')
+const V4_ARCHIVE_STAGED = resolve(SOPWORLDS, 'nlu-demo/docs/vsaLLM/assets/vsallm.zip')
+
+let sharedEnv = null
+async function getEnv() {
+  if (sharedEnv) return sharedEnv
+  const config = await compileVsaLlmMenu()
+  const wasmBuf = existsSync(WASM_PATH) ? readFileSync(WASM_PATH) : null
+  const reader = await openSyntaxReader(readFileSync(CHUNKER_PATH), {wasm: wasmBuf})
+  const cs = existsSync(CS_PATH) ? await loadCommonsense(readFileSync(CS_PATH)) : null
+  const nodeCatalog = openNodeCatalog(CATALOG_DIR)
+
+  const tmpShardDir = mkdtempSync(join(tmpdir(), 'vsallm-2d-shards-'))
+  exportKbShards({catalogDir: CATALOG_DIR, outDir: tmpShardDir})
+  const browserCatalog = createBrowserCatalog({
+    commonsense: cs,
+    loadDomainShard: async domain => {
+      const p = join(tmpShardDir, `${domain}.json.gz`)
+      if (!existsSync(p)) return null
+      return JSON.parse(gunzipSync(readFileSync(p)).toString('utf8'))
+    }
+  })
+
+  const kb = createKnowledgeBase({commonsense: cs, catalog: nodeCatalog})
+  const browserKb = createKnowledgeBase({commonsense: cs, catalog: browserCatalog})
+  const archivePath = existsSync(V4_ARCHIVE_PRIMARY)
+    ? V4_ARCHIVE_PRIMARY
+    : existsSync(V4_ARCHIVE_STAGED)
+      ? V4_ARCHIVE_STAGED
+      : null
+  let v4Model = null
+  if (archivePath) {
+    const buf = readFileSync(archivePath)
+    v4Model = await createVsaModel({
+      archiveBytes: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+      wasmBytes: wasmBuf,
+      config
+    })
+  }
+  sharedEnv = {config, reader, cs, nodeCatalog, browserCatalog, kb, browserKb, v4Model, tmpShardDir}
+  return sharedEnv
+}
+
+test.after(() => {
+  if (sharedEnv?.nodeCatalog) sharedEnv.nodeCatalog.close()
+  if (sharedEnv?.browserCatalog) sharedEnv.browserCatalog.close()
+  if (sharedEnv?.tmpShardDir) rmSync(sharedEnv.tmpShardDir, {recursive: true, force: true})
+})
+
+test('Commit 2D-1 (1): Exact Node-vs-Browser accessible record ID list & order parity on polysemous cross-shard terms (`Astra §2`)', async () => {
+  const {nodeCatalog, browserCatalog} = await getEnv()
+
+  const probes = [
+    ['right', 'knowledge.language'],
+    ['light', 'knowledge.language'],
+    ['generous', 'knowledge.language'],
+    ['plant', 'knowledge.language'],
+    ['craft', 'knowledge.language'],
+    ['vessel', 'knowledge.language'],
+    ['dish', 'knowledge.language'],
+    ['matter', 'knowledge.language'],
+    ['give', 'knowledge.language'],
+    ['give', 'knowledge.procedures'],
+    ['luxembourg', 'knowledge.places']
+  ]
+
+  for (const [term, domain] of probes) {
+    const nodeRes = await nodeCatalog.find(term, domain)
+    const browserRes = await browserCatalog.find(term, domain)
+    assert.equal(nodeRes.status, 'found', `Node catalog should find ${term} in ${domain}`)
+    assert.equal(browserRes.status, 'found', `Browser catalog should find ${term} in ${domain}`)
+    assert.equal(nodeRes.matched, browserRes.matched, `Matched form parity for ${term} in ${domain}`)
+    assert.equal(nodeRes.total, browserRes.total, `Accessible total parity for ${term} in ${domain}`)
+    assert.equal(nodeRes.matchedTotal, browserRes.matchedTotal, `Raw matchedTotal parity for ${term} in ${domain}`)
+
+    const nodeIds = nodeRes.records.map(r => r.id)
+    const browserIds = browserRes.records.map(r => r.id)
+    assert.deepEqual(browserIds, nodeIds, `Exact ID list & order parity failed on ${term} (${domain})`)
+    assert.equal(new Set(nodeIds).size, nodeIds.length, `Zero duplicate IDs for ${term} (${domain})`)
+    assert.ok(nodeIds.length <= 64, `Capped at 64 for ${term} (${domain})`)
+  }
+
+  // Specifically verify `right` (50 records across language-0/1) and `light` (46 records across language-0/1) are NOT truncated at 32!
+  const rightBrowser = await browserCatalog.find('right', 'knowledge.language')
+  const lightBrowser = await browserCatalog.find('light', 'knowledge.language')
+  assert.ok(rightBrowser.records.length >= 45, `Expected >32 accessible records for 'right', got ${rightBrowser.records.length}`)
+  assert.ok(lightBrowser.records.length >= 40, `Expected >32 accessible records for 'light', got ${lightBrowser.records.length}`)
+})
+
+test('Commit 2D-1 (2): Automated WordNet 3.1 gloss & supersense audit on EVERY configured wire ID across Node & Browser catalogs', async () => {
+  const {nodeCatalog, browserCatalog} = await getEnv()
+
+  const allConfiguredIds = new Set([
+    ...Object.values(CANONICAL_KIND_ROOT_IDS).flat(),
+    ...Object.values(SCALE_POSITIVE_POLE_IDS).flat(),
+    ...Object.values(PRICE_POLE_IDS)
+  ])
+  assert.ok(allConfiguredIds.size >= 75)
+
+  const recordById = new Map()
+  for (const wireId of allConfiguredIds) {
+    const m = /^k\.words\.([a-z0-9_-]+)\.(noun|verb|adjective|adverb)\.(\d+)$/.exec(wireId)
+    assert.ok(m, `Malformed SOPLang wire ID: ${wireId}`)
+    const lemma = m[1].replace(/_/g, ' ')
+    const wantPos = m[2]
+    const wantN = Number(m[3])
+
+    const nRes = await nodeCatalog.find(lemma, 'knowledge.language')
+    const bRes = await browserCatalog.find(lemma, 'knowledge.language')
+    const nHit = (nRes.records ?? []).find(r => r.id === wireId)
+    const bHit = (bRes.records ?? []).find(r => r.id === wireId)
+    assert.ok(nHit, `Configured wire ID ${wireId} missing in Node catalog`)
+    assert.ok(bHit, `Configured wire ID ${wireId} missing in Browser catalog`)
+    assert.equal(nHit.fields.pos, wantPos)
+    assert.equal(Number(nHit.fields.n), wantN)
+    assert.equal(bHit.fields.supersense, nHit.fields.supersense)
+    recordById.set(wireId, nHit)
+  }
+
+  // Mandatory domain sense assertions (`Astra §2` + Gloss Audit Gate):
+  // 1. `plant`: botanical organism (`plant.noun.2`), NOT industrial factory (`plant.noun.1`)
+  const plantRec = recordById.get('k.words.plant.noun.2')
+  assert.match(String(plantRec.fields.gloss), /botany|living organism/i)
+  assert.doesNotMatch(String(plantRec.fields.gloss), /industrial|labor|factory/i)
+
+  // 2. `vehicle`: `craft.noun.2` (`noun.artifact` vehicle), NOT skill/occupation (`craft.noun.1`)
+  const craftRec = recordById.get('k.words.craft.noun.2')
+  assert.equal(craftRec.fields.supersense, 'noun.artifact')
+  assert.match(String(craftRec.fields.gloss), /vehicle/i)
+
+  // 3. `container`: `vessel.noun.3` (`noun.artifact` container), NOT blood vessel (`vessel.noun.1`)
+  const vesselRec = recordById.get('k.words.vessel.noun.3')
+  assert.equal(vesselRec.fields.supersense, 'noun.artifact')
+  assert.match(String(vesselRec.fields.gloss), /container/i)
+
+  // 4. `food_or_beverage`: `dish.noun.2` (`noun.food`), NOT crockery (`dish.noun.1`)
+  const dishRec = recordById.get('k.words.dish.noun.2')
+  assert.equal(dishRec.fields.supersense, 'noun.food')
+  assert.match(String(dishRec.fields.gloss), /food/i)
+
+  // 5. `substance`: `matter.noun.3` (physical mass/space) & `gas.noun.2` (`noun.substance`), NOT cognitive concern/topic
+  const matterRec = recordById.get('k.words.matter.noun.3')
+  assert.match(String(matterRec.fields.gloss), /mass|occupies space/i)
+  assert.notEqual(matterRec.fields.supersense, 'noun.cognition')
+  const gasRec = recordById.get('k.words.gas.noun.2')
+  assert.equal(gasRec.fields.supersense, 'noun.substance')
+
+  // 6. Additional sense fixes verified by gloss audit:
+  const creatorRec = recordById.get('k.words.creator.noun.2')
+  assert.match(String(creatorRec.fields.gloss), /person who grows or makes or invents/i)
+  const estRec = recordById.get('k.words.establishment.noun.2')
+  assert.notEqual(estRec.fields.supersense, 'noun.act')
+  const munRec = recordById.get('k.words.municipality.noun.2')
+  assert.notEqual(munRec.fields.supersense, 'noun.act')
+})
+
+test('Commit 2D-1 (3): Sense-ID hypernym disambiguation, transient `unavailable` non-caching, and `lemmatiseWord` array fix', async () => {
+  const {kb, reader, cs} = await getEnv()
+
+  // Sense-ID preservation across polysemous hypernyms (`Astra §2`):
+  assert.equal(await kb.isKindOf('oak', 'plant'), true)
+  assert.equal(await kb.isKindOf('k.words.plant.noun.2', 'plant'), true)
+  assert.equal(await kb.isKindOf('k.words.plant.noun.1', 'plant'), false, 'Industrial factory sense must never match flora')
+  assert.equal(await kb.isKindOf('factory', 'plant'), false, 'Factory (`is_a: plant.noun.1`) must never match flora')
+
+  assert.equal(await kb.isKindOf('canoe', 'vehicle'), true)
+  assert.equal(await kb.isKindOf('canoe', 'container'), false, 'Watercraft (`vessel.noun.2`) must never match container (`vessel.noun.3`)')
+  assert.equal(await kb.isKindOf('bowl', 'container'), true)
+  assert.equal(await kb.isKindOf('bowl', 'food_or_beverage'), false, 'Tableware (`dish.noun.1`) must never match food (`dish.noun.2`)')
+  assert.equal(await kb.isKindOf('stew', 'food_or_beverage'), true)
+  assert.equal(await kb.isKindOf('affair', 'substance'), false, 'Cognitive concern (`matter.noun.1`) must never match physical substance (`matter.noun.3`)')
+  assert.equal(await kb.isKindOf('water', 'substance'), true)
+  assert.equal(await kb.isKindOf('architect', 'occupation'), true)
+
+  // Transient `'unavailable'` failure MUST NOT poison `findCache`, `sensesCache`, or `kindOfCache`!
+  let shouldFail = true
+  const flakyBrowserCatalog = createBrowserCatalog({
+    commonsense: cs,
+    loadDomainShard: async domain => {
+      if (shouldFail) throw new Error('Simulated transient network failure')
+      const p = join(sharedEnv.tmpShardDir, `${domain}.json.gz`)
+      return existsSync(p) ? JSON.parse(gunzipSync(readFileSync(p)).toString('utf8')) : null
+    }
+  })
+  const flakyKb = createKnowledgeBase({commonsense: null, catalog: flakyBrowserCatalog})
+
+  const unavailableRes = await flakyKb.find('generous', 'knowledge.language')
+  assert.equal(unavailableRes.status, 'unavailable')
+  assert.equal(await flakyKb.isKindOf('stew', 'food_or_beverage'), false)
+
+  // Flip network back online: previously unavailable queries must succeed immediately (zero stale empty cache!)
+  shouldFail = false
+  const recoveredRes = await flakyKb.find('generous', 'knowledge.language')
+  assert.equal(recoveredRes.status, 'found')
+  assert.equal(await flakyKb.isKindOf('stew', 'food_or_beverage'), true)
+  const antAfterRecovery = await flakyKb.antonymsOf('generous')
+  assert.ok(antAfterRecovery.antonyms.includes('stingy'))
+
+  // `questionMatchesKbField` (`lemmatiseWord` array iteration)
+  const popProj = projectPartReading(readVisitorMessage('Roughly how many people live in Luxembourg, any idea?', reader).parts[0])
+  assert.equal(await kb.questionMatchesKbField('kb.population', popProj), true)
+  const popInProj = projectPartReading(readVisitorMessage('How many inhabitants are in Luxembourg?', reader).parts[0])
+  assert.equal(await kb.questionMatchesKbField('kb.population', popInProj), true)
+})
+
+test('Commit 2D-1 (4): Elliptical follow-ups, `guardStats()`, sovereign country preference, `"opposite of generous"`, and Datalog comparative chains', async () => {
+  const {config, reader, kb, v4Model} = await getEnv()
+  kb.guardStats().reset()
+
+  // 1. Sovereign country preference on `"Luxembourg"` (`Opus §2.3`)
+  const luxBatch = await kb.find('Luxembourg', 'knowledge.places')
+  const luxPop = kb.get({...luxBatch, query: 'Luxembourg'}, 'kb.population', 'direction.value')
+  assert.equal(luxPop.status, 'found')
+  assert.equal(luxPop.values.length, 1, `Expected single sovereign country population for Luxembourg, got: ${JSON.stringify(luxPop.values)}`)
+  assert.match(luxPop.body, /The population of Luxembourg is 619,896\./)
+
+  // 2. Direct `kb.antonym` extraction on `"generous"` (`Opus §3`)
+  const genBatch = await kb.find('generous', 'knowledge.language')
+  const genAnt = kb.get({...genBatch, query: 'generous'}, 'kb.antonym')
+  assert.equal(genAnt.status, 'found')
+  assert.equal(genAnt.values[0], 'stingy')
+  assert.ok(!genAnt.values.includes('generous'))
+
+  if (v4Model) {
+    // 3. Elliptical follow-up #1: "What is the capital of Chile?" -> "And of Mongolia?" (`Opus §2.2`)
+    const sCap = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const tChile = await sCap.send('What is the capital of Chile?')
+    assert.match(tChile.replyText, /Santiago/i)
+    const tMongolia = await sCap.send('And of Mongolia?')
+    assert.match(tMongolia.replyText, /Ulaanbaatar/i)
+
+    // 4. Elliptical follow-up #2: "How many legs does a spider have?" -> "What about a lobster?" (`Opus §2.2`)
+    const sLegs = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const tSpider = await sLegs.send('How many legs does a spider have?')
+    assert.match(tSpider.replyText, /\b8\b/)
+    const tLobster = await sLegs.send('What about a lobster?')
+    assert.match(tLobster.replyText, /\b10\b/)
+
+    const stats = kb.guardStats()
+    assert.ok(stats.checked >= 4)
+    assert.ok(stats.focusInherited >= 2)
+    assert.equal(stats.checked, stats.passed + stats.blocked)
+
+    // 5. Free-wording population on Luxembourg (`Opus §2.3`)
+    const sLux = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const tLux = await sLux.send('Roughly how many people live in Luxembourg, any idea?')
+    assert.match(tLux.replyText, /619,896/)
+    assert.doesNotMatch(tLux.replyText, /Multiple records match/i)
+
+    // 6. `"What is the opposite of generous?"` (`Opus §3`)
+    const sGen = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const tGen = await sGen.send('What is the opposite of generous?')
+    assert.match(tGen.replyText, /stingy/i)
+
+    // 7. Comparative chain transitivity, strict asymmetry, & open WH extremum (`Opus §2.1`) — multi-turn & single-turn
+    const sComp = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    await sComp.send('Mabli is taller than Iorwerth. Iorwerth is taller than Gwilym.')
+    const tFwd = await sComp.send('Is Mabli taller than Gwilym?')
+    assert.match(tFwd.replyText, /^Yes\b/i)
+    const tRev = await sComp.send('Is Gwilym taller than Mabli?')
+    assert.match(tRev.replyText, /^No\b/i)
+    const tInv = await sComp.send('Is Gwilym shorter than Mabli?')
+    assert.match(tInv.replyText, /^Yes\b/i)
+    const tWh = await sComp.send('Who is shorter?')
+    assert.match(tWh.replyText, /Gwilym/i)
+
+    const sComp1 = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const tSingleFwd = await sComp1.send('Mabli is taller than Iorwerth. Iorwerth is taller than Gwilym. Is Mabli taller than Gwilym?')
+    assert.match(tSingleFwd.replyText, /^Yes\b/i)
+    const sComp2 = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const tSingleRev = await sComp2.send('Mabli is taller than Iorwerth. Iorwerth is taller than Gwilym. Is Gwilym taller than Mabli?')
+    assert.match(tSingleRev.replyText, /^No\b/i)
+  }
+
+  // Also verify field-inheritance fallback when a verbless elliptical follow-up passes `kb.other`
+  const qEllip = readVisitorMessage('And of Mongolia?', reader).parts[0]
+  const inEllip = buildPartInputWires(qEllip)
+  const bsEllip = new Map()
+  const stWithFocus = {
+    ...createEmptySessionState(),
+    knowledgeFocus: {field: 'kb.capital', term: 'Santiago', queriedTerm: 'Chile', source: 'knowledge.places'}
+  }
+  await executeSelectedTool(
+    {type: 'tool.knowledge-find', args: {query: 'Mongolia', source: 'knowledge.places'}},
+    {stepNumber: 1, sessionState: stWithFocus, inputWires: inEllip.wires, reading: qEllip, batchStore: bsEllip, kb}
+  )
+  const gEllip = await executeSelectedTool(
+    {type: 'tool.knowledge-get', args: {batch: '@b1', field: 'kb.other', direction: 'direction.out'}},
+    {stepNumber: 2, sessionState: stWithFocus, inputWires: inEllip.wires, reading: qEllip, batchStore: bsEllip, kb}
+  )
+  assert.equal(gEllip.outcome.status, 'found')
+  assert.equal(gEllip.outcome.field, 'kb.capital')
+  assert.match(gEllip.outcome.reply, /Ulaanbaatar/i)
+  assert.equal(gEllip.outcome.resolutions?.[0]?.evidence, 'strong:elliptical-followup-history-focus-field')
+
+  // Verify workingMemory retrieval also surfaces inherited-field knowledge lookup on elliptical follow-up turns
+  const wmEllip = await buildWorkingMemory({
+    sessionState: stWithFocus,
+    history: [],
+    partReading: qEllip,
+    kb,
+    enableDeduction: true
+  })
+  assert.ok(wmEllip.facts.some(f => /mongolia/i.test(f.subject) && f.relation === 'capital' && /ulaanbaatar/i.test(f.value)))
+})

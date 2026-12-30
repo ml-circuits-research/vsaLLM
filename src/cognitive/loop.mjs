@@ -717,6 +717,7 @@ export async function runCognitiveTurn({
         stepNumber: stepNum,
         turnIndex,
         sessionState: currentState,
+        history,
         reasonState,
         workingMemory: wm,
         kb,

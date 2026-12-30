@@ -31,6 +31,8 @@ import {
   SECOND_PERSON,
   WH_WORDS,
   ANAPHOR_WORDS,
+  INDEFINITES,
+  SHELL_HEADS,
   CLOSED_CLASS_WORDS
 } from '../kb/grammar.mjs'
 import {
@@ -1015,12 +1017,14 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
   }
 
   let hasBookingVerb = false
+  let hasPreferenceVerb = false
   let hasScheduleMotionPrepVerb = false
   let hasScheduleMotionVerb = false
   let hasDiningVerb = false
   for (const vm of proj.verbMentions) {
     const vp = vm.lemma && kb?.verbSemanticProfile ? await kb.verbSemanticProfile(vm.lemma) : null
     if (vp?.isBookingOrReservation) hasBookingVerb = true
+    if (vp?.isPreferenceOrEnjoyment) hasPreferenceVerb = true
     if (vp?.isScheduleOrMotion) {
       hasScheduleMotionVerb = true
       if (vm.nextPrep) hasScheduleMotionPrepVerb = true
@@ -1072,12 +1076,20 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
     return []
   }
 
+  const hasIndefiniteSearchTarget =
+    hasFirstOrSecondPerson &&
+    hasPreferenceVerb &&
+    proj.nominalMentions.some(
+      m => !m.marker && m.role !== 'subject' && (INDEFINITES.has(m.headLow) || SHELL_HEADS.has(m.headLow))
+    ) &&
+    proj.nominalMentions.some(m => ['in', 'near', 'around', 'at'].includes(m.marker) && m.isProper)
   const hasLocAnaphor = proj.anaphorMentions.some(a => a.word === 'there' || a.word === 'here')
   const standaloneSent = proj.sentences.find(s => Boolean(s.standaloneClock))
   const isBookingFrame =
     hasActiveBooking ||
     hasBookingVerb ||
     hasVenueMention ||
+    hasIndefiniteSearchTarget ||
     (hasDiningVerb && (proj.clocks.length > 0 || hasCompassAreaMention || hasLocAnaphor)) ||
     (hasFoodOrOriginMention &&
       (clauses.length === 0 ||

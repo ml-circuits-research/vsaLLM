@@ -18,6 +18,7 @@
 //      remains active on this same engine.
 
 import {datalogStrategy} from './datalog-strategy.mjs'
+import {lookupComparativeAxis} from '../kb/lexicon.mjs'
 
 export const isVar = x => typeof x === 'string' && x.startsWith('?')
 export const normAtomId = x => String(x ?? '').trim().toLowerCase()
@@ -34,9 +35,15 @@ export function assertPureDeductionInput(input = {}) {
 }
 
 export function formatProofStepText(step, dispOf) {
+  if (step.meta?.stepText) return step.meta.stepText
   const dArgs = step.displayArgs?.length === step.args.length ? step.displayArgs : step.args.map(dispOf)
-  const [a = '', b = ''] = dArgs
   const neg = step.negated
+  if (step.pred === 'more_than' && dArgs.length === 3) {
+    const [axis = '', high = '', low = ''] = dArgs
+    const poleWord = axis.includes(':') ? axis.split(':')[0] : axis
+    return `${high} is ${neg ? 'not ' : ''}more ${poleWord} than ${low}`.trim()
+  }
+  const [a = '', b = ''] = dArgs
   if (step.pred === 'is_a' || step.pred === 'has_prop') return `${a} is ${neg ? 'not ' : ''}${b}`
   if (step.pred === 'capable_of') return `${a} ${neg ? 'cannot' : 'can'} ${b}`
   if (step.pred === 'connected_to') return `${a} is ${neg ? 'not ' : ''}connected to ${b}`
@@ -47,6 +54,7 @@ export function formatProofStepText(step, dispOf) {
 
 export function collectProofChain(targetAtom, byId, dispOf) {
   const visited = new Set()
+  const seenCanonIds = new Set()
   const proofSteps = []
   const ruleIds = []
   const basePremiseIds = []
@@ -57,26 +65,31 @@ export function collectProofChain(targetAtom, byId, dispOf) {
       const parent = byId.get(pid)
       if (parent) walk(parent)
     }
-    if (atom.status !== 'derived') basePremiseIds.push(atom.id)
+    const canonId = atom.meta?.canonicalPremiseId || atom.id
+    if (atom.status !== 'derived') basePremiseIds.push(canonId)
     else if (atom.ruleId) ruleIds.push(atom.ruleId)
-    proofSteps.push({
-      id: atom.id,
-      status: atom.status,
-      origin: atom.origin,
-      pred: atom.pred,
-      args: atom.args,
-      displayArgs: atom.displayArgs,
-      negated: atom.negated,
-      ruleId: atom.ruleId ?? null,
-      premiseIds: atom.premiseIds ?? [],
-      text: formatProofStepText(atom, dispOf)
-    })
+    if (!seenCanonIds.has(canonId)) {
+      seenCanonIds.add(canonId)
+      proofSteps.push({
+        id: canonId,
+        status: atom.status,
+        origin: atom.origin,
+        pred: atom.pred,
+        args: atom.args,
+        displayArgs: atom.displayArgs,
+        negated: atom.negated,
+        ruleId: atom.ruleId ?? null,
+        premiseIds: atom.premiseIds ?? [],
+        text: formatProofStepText(atom, dispOf)
+      })
+    }
   }
   walk(targetAtom)
+  const targetCanonId = targetAtom?.meta?.canonicalPremiseId || targetAtom?.id
   return {
     proofSteps,
     basePremiseIds: [...new Set(basePremiseIds)],
-    allPremiseIds: proofSteps.filter(s => s.id !== targetAtom.id || s.status !== 'derived').map(s => s.id),
+    allPremiseIds: proofSteps.filter(s => s.id !== targetCanonId || s.status !== 'derived').map(s => s.id),
     ruleIds: [...new Set(ruleIds)]
   }
 }
@@ -98,6 +111,58 @@ export function makeDeductionConclusion(id, pred, args, displayArgs, truth, verd
     sources: ['session'],
     ...extra
   }
+}
+
+export function resolveComparativeExtremum({ax, wantHigh, allFacts, factMap, byId, dispOf, trace}) {
+  const axFacts = allFacts.filter(f => !f.negated && f.pred === 'more_than' && f.args.length === 3 && f.args[0] === ax)
+  const axisNodes = [...new Set(axFacts.flatMap(f => [f.args[1], f.args[2]]))]
+  if (axisNodes.length >= 2) {
+    const winners = axisNodes.filter(cand =>
+      axisNodes.every(other => {
+        if (other === cand) return true
+        return wantHigh
+          ? factMap.has(atomKey('more_than', [ax, cand, other], false)) && !factMap.has(atomKey('more_than', [ax, other, cand], false))
+          : factMap.has(atomKey('more_than', [ax, other, cand], false)) && !factMap.has(atomKey('more_than', [ax, cand, other], false))
+      })
+    )
+    if (winners.length === 1) {
+      const w = winners[0]
+      const dispW = dispOf(w)
+      const chains = axisNodes
+        .filter(other => other !== w)
+        .map(other => factMap.get(atomKey('more_than', wantHigh ? [ax, w, other] : [ax, other, w], false)))
+        .filter(Boolean)
+        .map(a => collectProofChain(a, byId, dispOf))
+      const seenStepIds = new Set()
+      const proofSteps = []
+      for (const ch of chains) {
+        for (const st of ch.proofSteps) {
+          if (!seenStepIds.has(st.id)) {
+            seenStepIds.add(st.id)
+            proofSteps.push(st)
+          }
+        }
+      }
+      return {
+        unknown: false,
+        needs: [],
+        doubts: [],
+        trace,
+        conclusions: [
+          makeDeductionConclusion('dc.comp.ext', 'more_than', [ax, w, w], [ax, dispW, dispW], 'true', 'value', {
+            value: dispW,
+            values: [dispW],
+            premiseIds: [...new Set(chains.flatMap(ch => ch.basePremiseIds))],
+            ruleId: 'schema.comparative_extremum',
+            proofSteps,
+            scope: 'told',
+            sources: ['session']
+          })
+        ]
+      }
+    }
+  }
+  return {conclusions: [], doubts: [], unknown: true, needs: [], trace}
 }
 
 // Pre-Datalog baseline strategy on the exact same typed-atom contract (`Opus §4` Replaceability Parity Test).
@@ -520,6 +585,60 @@ export function projectPremisesToTypedAtoms({premises = [], kbFacts = [], declar
     if (!pred || !s || !o) continue
     recordDisp(s, p.rawSubject || p.subject)
     recordDisp(o, p.rawObject || p.object)
+
+    // 3b. Canonical 3-arg comparative premise `more_than(Axis, High, Low)` (`Opus §2.1`)
+    if (['more_than', 'less_than', 'before', 'after'].includes(pred)) {
+      const dispS = displayLabels[s] || p.rawSubject || s
+      const dispO = displayLabels[o] || p.rawObject || o
+      let axes = []
+      let signByAxis = {}
+      if (pred === 'before') {
+        axes = ['time']
+        signByAxis = {time: 1}
+      } else if (pred === 'after') {
+        axes = ['time']
+        signByAxis = {time: -1}
+      } else {
+        const compInfo = lookupComparativeAxis(p.prop || '', pred)
+        axes = Array.isArray(p.compAxes) && p.compAxes.length ? p.compAxes : compInfo.axes
+        signByAxis = p.compSignByAxis && Object.keys(p.compSignByAxis).length ? p.compSignByAxis : compInfo.signByAxis
+        // Include any newly registered opposite axes from `lookupComparativeAxis`
+        for (const ax of compInfo.axes) {
+          if (!axes.includes(ax)) axes = [...axes, ax]
+          if (signByAxis[ax] === undefined) signByAxis = {...signByAxis, [ax]: compInfo.signByAxis[ax]}
+        }
+      }
+      const stepWord =
+        pred === 'before' || pred === 'after'
+          ? pred
+          : p.prop
+            ? `${p.prop} than`
+            : pred === 'less_than'
+              ? 'less than'
+              : 'more than'
+      const stepText = `${dispS} is ${negated ? 'not ' : ''}${stepWord} ${dispO}`
+      for (let ai = 0; ai < axes.length; ai++) {
+        const ax = normAtomId(axes[ai])
+        if (!ax) continue
+        const sgn = signByAxis[axes[ai]] ?? signByAxis[ax] ?? p.compDir ?? 1
+        const [high, low] = sgn >= 0 ? [s, o] : [o, s]
+        const [dHigh, dLow] = sgn >= 0 ? [dispS, dispO] : [dispO, dispS]
+        facts.push({
+          id: ai === 0 ? pid : `${pid}#${ax}`,
+          pred: 'more_than',
+          args: [ax, high, low],
+          displayArgs: [ax, dHigh, dLow],
+          negated,
+          kind: 'comparative',
+          origin: 'said',
+          quantifier: quant,
+          meta: {canonicalPremiseId: pid, stepText, compLabel: p.prop || pred},
+          turn: p.turn ?? 0,
+          source: p.source || 'session'
+        })
+      }
+      continue
+    }
 
     const isClassSubject =
       p.ruleQuantifier === 'all' ||

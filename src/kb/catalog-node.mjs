@@ -65,10 +65,12 @@ export function openNodeCatalog(catalogDir) {
     labelMap.get(key).set(lemma, id)
   }
 
+  const maxLimit = Math.max(Number(catalog.maxFacts) || 0, 64)
   const tmp = mkdtempSync(join(tmpdir(), 'vsallm-kb-'))
   const dbs = new Map()
   const countStmts = new Map()
   const fetchStmts = new Map()
+  const idStmts = new Map()
   const memo = new Map()
 
   function getDb(file) {
@@ -86,7 +88,11 @@ export function openNodeCatalog(catalogDir) {
     )
     fetchStmts.set(
       file,
-      db.prepare('SELECT DISTINCT f.id, f.sop, t.priority AS p FROM term t JOIN fact f ON t.hit = f.rowid WHERE t.key = ? ORDER BY t.priority ASC LIMIT 32')
+      db.prepare('SELECT f.id AS id, f.sop AS sop, MIN(t.priority) AS p FROM term t JOIN fact f ON t.hit = f.rowid WHERE t.key = ? GROUP BY f.id ORDER BY p ASC, f.id ASC LIMIT ?')
+    )
+    idStmts.set(
+      file,
+      db.prepare('SELECT DISTINCT f.id AS id FROM term t JOIN fact f ON t.hit = f.rowid WHERE t.key = ?')
     )
     return db
   }
@@ -148,21 +154,44 @@ export function openNodeCatalog(catalogDir) {
       return miss
     }
 
-    const total = Math.min(countsByForm.get(matched) ?? 0, catalog.maxFacts ?? 64)
-    const records = []
-    const seenIds = new Set()
+    const byId = new Map()
+    let anyShardHitLimit = false
     for (const item of existingShards) {
-      const rows = fetchStmts.get(item.file).all(matched)
+      const rows = fetchStmts.get(item.file).all(matched, maxLimit)
+      if (rows.length >= maxLimit) anyShardHitLimit = true
       for (const r of rows) {
-        if (seenIds.has(r.id)) continue
-        seenIds.add(r.id)
-        const parsed = parseSopRecord(r.sop)
-        if (parsed) records.push(parsed)
+        const p = Number(r.p)
+        const prev = byId.get(r.id)
+        if (!prev || p < prev.p) {
+          byId.set(r.id, {id: r.id, sop: r.sop, p})
+        }
       }
     }
+
+    const candidates = [...byId.values()]
+    candidates.sort((a, b) => a.p - b.p || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    const topCandidates = candidates.slice(0, maxLimit)
+    const records = []
+    for (const c of topCandidates) {
+      const parsed = parseSopRecord(c.sop)
+      if (parsed) records.push(parsed)
+    }
+
+    let matchedTotal = byId.size
+    if (existingShards.length === 1) {
+      matchedTotal = countsByForm.get(matched) ?? byId.size
+    } else if (anyShardHitLimit) {
+      const allIds = new Set()
+      for (const item of existingShards) {
+        for (const r of idStmts.get(item.file).all(matched)) allIds.add(r.id)
+      }
+      matchedTotal = allIds.size
+    }
+    const total = Math.min(matchedTotal, maxLimit)
     const res = {
-      status: total > 0 ? 'found' : 'miss',
-      total,
+      status: total > 0 && records.length > 0 ? 'found' : 'miss',
+      total: records.length,
+      matchedTotal,
       matched,
       domain,
       records
@@ -184,6 +213,7 @@ export function openNodeCatalog(catalogDir) {
       dbs.clear()
       countStmts.clear()
       fetchStmts.clear()
+      idStmts.clear()
       try {
         rmSync(tmp, {recursive: true, force: true})
       } catch {}
