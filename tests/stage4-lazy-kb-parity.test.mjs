@@ -28,7 +28,8 @@ import {
   createKnowledgeBase,
   loadCommonsense
 } from '../src/kb/index.mjs'
-import {executeKnowledgeFind} from '../src/tools/knowledge.mjs'
+import {executeKnowledgeFind, executeKnowledgeGet} from '../src/tools/knowledge.mjs'
+import {openSyntaxReader, readVisitorMessage} from '../src/cognitive/reading.mjs'
 import {exportKbShards, BROWSER_KB_DOMAINS} from '../scripts/export-kb-shards.mjs'
 
 const WORKSPACE_DIR = resolve(import.meta.dirname, '../..')
@@ -316,6 +317,85 @@ test('Track 4 (5): Cross-domain encyclopedic priority routing (queued task #63) 
     assert.equal(elemOut.items[0].fields.symbol, 'H')
     assert.equal(elemOut.items[0].fields.atomic_number, 1)
   }
+
+  browserCat.close()
+})
+
+test('Track 4 (6): Schema-driven kb.other slot matching resolves exact encyclopedia slots and abstains cleanly on unmatched relations', async () => {
+  const {cs, makeBrowserCat} = await getEnv()
+  const chunkerPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
+  const wasmPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
+  const reader = await openSyntaxReader(readFileSync(chunkerPath), {wasm: existsSync(wasmPath) ? readFileSync(wasmPath) : null})
+  const browserCat = makeBrowserCat()
+  const kb = createKnowledgeBase({commonsense: cs, catalog: browserCat})
+
+  async function askKbOther(question, query, source) {
+    const {parts} = readVisitorMessage(question, reader)
+    const reading = parts[0] ?? []
+    const batchStore = new Map()
+    const findOut = await executeKnowledgeFind(
+      {type: 'tool.knowledge-find', args: {query, source}},
+      {kb, resolveWireText: x => String(x ?? ''), stepNumber: 1, batchStore, reading}
+    )
+    assert.equal(findOut.status, 'found', `expected find hit for ${query} (${source})`)
+    const getOut = await executeKnowledgeGet(
+      {type: 'tool.knowledge-get', args: {batch: `@${findOut.batchId}`, field: 'kb.other', direction: 'direction.out'}},
+      {kb, batchStore, reading}
+    )
+    return {findOut, getOut}
+  }
+
+  // 1. official_language on Belgium (YAGO places-3)
+  const bel = await askKbOther('What is the official language of Belgium?', 'belgium', 'knowledge.places')
+  assert.equal(bel.getOut.status, 'found')
+  assert.deepEqual(bel.getOut.matchedSchemaSlots, ['official_language'])
+  assert.match(bel.getOut.reply, /official language/i)
+  assert.match(bel.getOut.reply, /Dutch/i)
+  assert.ok(!/Sovereign state|African Union/i.test(bel.getOut.reply))
+
+  // 2. atomic_number on Hydrogen (PubChem general-1)
+  const hNum = await askKbOther('What is the atomic number of hydrogen?', 'hydrogen', 'knowledge.general')
+  assert.equal(hNum.getOut.status, 'found')
+  assert.deepEqual(hNum.getOut.matchedSchemaSlots, ['atomic_number'])
+  assert.equal(hNum.getOut.items[0], '1')
+  assert.match(hNum.getOut.reply, /atomic number.*1/i)
+
+  // 3. symbol on Gold (PubChem general-1)
+  const goldSym = await askKbOther('What is the symbol of gold?', 'gold', 'knowledge.general')
+  assert.equal(goldSym.getOut.status, 'found')
+  assert.deepEqual(goldSym.getOut.matchedSchemaSlots, ['symbol'])
+  assert.equal(goldSym.getOut.items[0], 'Au')
+
+  // 4. director on The Godfather (YAGO general-1)
+  const gf = await askKbOther('Who is the director of The Godfather?', 'the godfather', 'knowledge.general')
+  assert.equal(gf.getOut.status, 'found')
+  assert.deepEqual(gf.getOut.matchedSchemaSlots, ['director'])
+  assert.match(gf.getOut.reply, /Coppola/i)
+
+  // 5. area on France (YAGO places-3 / curated)
+  const frArea = await askKbOther('What is the area of France?', 'france', 'knowledge.places')
+  assert.equal(frArea.getOut.status, 'found')
+  assert.deepEqual(frArea.getOut.matchedSchemaSlots, ['area'])
+  assert.ok(Number(frArea.getOut.items[0]) > 500000)
+
+  // 6. birth_place / birthplace on Albert Einstein (curated biography-0 + YAGO biography-1)
+  const ae = await askKbOther('What is the birth place of Albert Einstein?', 'albert einstein', 'knowledge.biography')
+  assert.equal(ae.getOut.status, 'found')
+  assert.ok(ae.getOut.matchedSchemaSlots.some(s => s === 'birth_place' || s === 'birthplace'))
+  assert.match(ae.getOut.reply, /Ulm/i)
+
+  // 7. Strict abstention on unmatched kb.other queries — NEVER dump unrelated Poland/Ethiopia fields!
+  const polAbst = await askKbOther('What is the favorite song of Poland?', 'poland', 'knowledge.places')
+  assert.equal(polAbst.getOut.status, 'miss')
+  assert.equal(polAbst.getOut.guardrailBlocked, true)
+  assert.match(polAbst.getOut.reply, /I don't know/i)
+  assert.ok(!/Central Europe|Polish language|Commonwealth/i.test(polAbst.getOut.reply))
+
+  const ethAbst = await askKbOther('What is the mascot of Ethiopia?', 'ethiopia', 'knowledge.places')
+  assert.equal(ethAbst.getOut.status, 'miss')
+  assert.equal(ethAbst.getOut.guardrailBlocked, true)
+  assert.match(ethAbst.getOut.reply, /I don't know/i)
+  assert.ok(!/Amharic|East Africa|African Union/i.test(ethAbst.getOut.reply))
 
   browserCat.close()
 })

@@ -129,18 +129,6 @@ const OTHER_RECORD_KEYS = Object.freeze([
   'industry',
   'birthplace',
   'birth_year',
-  'birth_place',
-  'death_year',
-  'death_place',
-  'nationality',
-  'notable_work',
-  'award',
-  'creator',
-  'director',
-  'symbol',
-  'atomic_number',
-  'official_language',
-  'located_in',
   'class',
   'covering',
   'group'
@@ -455,12 +443,18 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
 
     const win = candidates[0]
     const crossDomainFallback = win.source !== normPreferred
+    const alternateHits = candidates.slice(1).map(c => ({
+      ...c.res,
+      source: c.source,
+      resolvedDomain: c.domain
+    }))
     return {
       ...win.res,
       requestedSource: normPreferred,
       source: win.source,
       resolvedDomain: win.domain,
-      crossDomainFallback
+      crossDomainFallback,
+      ...(alternateHits.length ? {alternateHits} : {})
     }
   }
 
@@ -1773,7 +1767,7 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     return ans
   }
 
-  function getFieldFromBatch(batchResult, fieldId, direction = 'direction.out') {
+  function getFieldFromBatch(batchResult, fieldId, direction = 'direction.out', opts = {}) {
     if (!batchResult || batchResult.status === 'pending') {
       return {status: 'pending', field: fieldId, values: [], citations: [], body: ''}
     }
@@ -1783,6 +1777,9 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
 
     const normField = fieldId.startsWith('kb.') ? fieldId : 'kb.' + fieldId
     const queryTerm = batchResult.query ?? batchResult.matched ?? ''
+    const explicitSchemaKeys = Array.isArray(opts?.candidateKeys) && opts.candidateKeys.length > 0
+      ? opts.candidateKeys.map(String).filter(Boolean)
+      : null
 
     if (normField === 'kb.currency') {
       const curHit = cs.lookupCurrency(queryTerm, direction)
@@ -1833,7 +1830,7 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
       }
     }
 
-    let candidateKeys = KB_FIELD_MAP[normField] ?? [normField.slice(3)]
+    let candidateKeys = explicitSchemaKeys ?? KB_FIELD_MAP[normField] ?? [normField.slice(3)]
     const normQuery = normalizeTerm(queryTerm) || normalizeTerm(batchResult.matched ?? '')
     let activeRecords = batchResult.records
 
@@ -2085,6 +2082,18 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
       body = `${articleSubj} ${looksPlural(queryTerm) ? 'have' : 'has'} ${joined} ${legWord}.`
     } else if (normField === 'kb.sound') body = `${articleSubj} ${looksPlural(queryTerm) ? 'make' : 'makes'} a ${joined} sound.`
     else if (normField === 'kb.baby') body = `A young ${queryTerm.toLowerCase()} is called ${withIndefiniteArticle(joined, {cs, isMassFn})}.`
+    else if (explicitSchemaKeys?.length) {
+      const slotLabel = explicitSchemaKeys[0].replace(/_/g, ' ')
+      if (isMultiEntityHolder) {
+        const desc = [...new Set(holders.map(h => {
+          const v0 = h.values.slice(0, 2).join(', ')
+          return h.qualifier && !v0.includes(h.qualifier) ? `${v0} (${h.qualifier})` : v0
+        }))]
+        body = `Multiple records match ${subj} (${slotLabel}): ${desc.join('; ')}.`
+      } else {
+        body = `The ${slotLabel} of ${subj} is ${joined}.`
+      }
+    }
     else if (normField === 'kb.next') body = `${values[0]} comes after ${subj}.`
 
     let quantity = null
@@ -2956,6 +2965,181 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     return null
   }
 
+  // Schema-driven slot matcher for `kb.other`:
+  // Matches typed `syntactic-chunk` question concepts strictly against the matched record's own schema
+  // slot keys (tokenized by `_` / `.`, lemmatized, optionally 1-hop WordNet synonyms) — ZERO hardcoded
+  // open-class word lists and ZERO raw-text second parsers.
+  const SCHEMA_META_KEYS = new Set([
+    'name', 'subject', 'word', 'qid', 'site_links', 'page_id', 'geoname_id',
+    'id', 'derived', 'core.source', 'alt_name', 'yago_type', 'kind', 'description', 'about', 'n'
+  ])
+
+  function expandLemmaForms(raw) {
+    const out = new Set()
+    const clean = normalizeTerm(raw)
+    if (!clean) return out
+    out.add(clean)
+    for (const f of lemmatiseWord(clean)) {
+      const nf = normalizeTerm(f)
+      if (nf) out.add(nf)
+    }
+    for (const bf of baseForms(clean)) {
+      const nbf = normalizeTerm(bf)
+      if (nbf) out.add(nbf)
+    }
+    return out
+  }
+
+  async function matchRecordSchemaSlots(batchResult, proj = null, {entityTerms = []} = {}) {
+    if (!batchResult?.records?.length || !proj) {
+      return {matchedSlots: [], candidateKeys: []}
+    }
+
+    const entityTokens = new Set()
+    for (const raw of entityTerms) {
+      const clean = normalizeTerm(raw)
+      if (!clean) continue
+      for (const tok of clean.split(/\s+/)) {
+        for (const f of expandLemmaForms(tok)) entityTokens.add(f)
+      }
+    }
+
+    const qConceptForms = new Set()
+    const qPrimaryLemmas = new Set()
+    const rawConcepts = [
+      ...(proj.contentLemmas ?? []),
+      ...(proj.verbMentions ?? []).map(v => v?.lemma)
+    ]
+    for (const raw of rawConcepts) {
+      const clean = normalizeTerm(raw)
+      if (!clean || clean === 'be' || grammar.CLOSED_CLASS_WORDS.has(clean)) continue
+      if (entityTokens.has(clean)) continue
+      qPrimaryLemmas.add(clean)
+      for (const f of expandLemmaForms(clean)) {
+        if (!grammar.CLOSED_CLASS_WORDS.has(f)) qConceptForms.add(f)
+      }
+    }
+    if (!qConceptForms.size) {
+      return {matchedSlots: [], candidateKeys: []}
+    }
+
+    // Collect distinct non-meta schema keys actually present (non-empty) on the matched records
+    const keySet = new Set()
+    for (const rec of batchResult.records) {
+      const fields = rec?.fields ?? {}
+      for (const [k, v] of Object.entries(fields)) {
+        if (v === '' || v === null || v === undefined) continue
+        if (SCHEMA_META_KEYS.has(k) || k.endsWith('_source')) continue
+        keySet.add(k)
+      }
+    }
+    if (!keySet.size) {
+      return {matchedSlots: [], candidateKeys: []}
+    }
+
+    const slotInfos = []
+    for (const key of keySet) {
+      const rawTokens = key
+        .split(/[_\-.]+/)
+        .map(t => normalizeTerm(t))
+        .filter(Boolean)
+      const contentTokens = rawTokens.filter(t => !grammar.CLOSED_CLASS_WORDS.has(t))
+      if (!contentTokens.length) continue
+      const tokenForms = contentTokens.map(t => expandLemmaForms(t))
+      const matchedMask = tokenForms.map(forms => {
+        for (const f of forms) {
+          if (qConceptForms.has(f)) return true
+        }
+        return false
+      })
+      const matchedCount = matchedMask.filter(Boolean).length
+      slotInfos.push({
+        key,
+        contentTokens,
+        tokenForms,
+        matchedMask,
+        matchedCount,
+        allMatched: matchedCount === contentTokens.length,
+        headMatched: matchedMask[matchedMask.length - 1]
+      })
+    }
+
+    // Pass 1: exact full-slot matches (all content tokens of the schema key match question concepts)
+    const exactMatches = slotInfos
+      .filter(s => s.allMatched)
+      .sort((a, b) => b.contentTokens.length - a.contentTokens.length || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    if (exactMatches.length > 0) {
+      const topLen = exactMatches[0].contentTokens.length
+      const winners = exactMatches.filter(s => s.contentTokens.length === topLen)
+      return {
+        matchedSlots: winners.map(w => ({key: w.key, score: 10 + w.contentTokens.length, matchType: 'exact-schema-slot'})),
+        candidateKeys: winners.map(w => w.key)
+      }
+    }
+
+    // Pass 2: multi-token head-noun match ONLY when a single unique schema slot owns that matched head token
+    const headCandidates = slotInfos.filter(s => s.contentTokens.length > 1 && s.headMatched)
+    if (headCandidates.length > 0) {
+      const headGroups = new Map()
+      for (const s of headCandidates) {
+        const headTok = s.contentTokens[s.contentTokens.length - 1]
+        if (!headGroups.has(headTok)) headGroups.set(headTok, [])
+        headGroups.get(headTok).push(s)
+      }
+      // Keep only head tokens owned by a SINGLE slot (reject ambiguous bare `place`/`year`/`date` when multiple slots share it!)
+      const uniqueWinners = []
+      for (const group of headGroups.values()) {
+        if (group.length === 1) uniqueWinners.push(group[0])
+      }
+      if (uniqueWinners.length === 1) {
+        const w = uniqueWinners[0]
+        return {
+          matchedSlots: [{key: w.key, score: 4 + w.matchedCount, matchType: 'head-schema-slot'}],
+          candidateKeys: [w.key]
+        }
+      }
+    }
+
+    // Pass 3: 1-hop WordNet synonym match from question concepts to schema slot tokens
+    const qSynForms = new Set()
+    for (const lem of [...qPrimaryLemmas].slice(0, 6)) {
+      const senses = await lookupWordNetSenses(lem)
+      for (const s of senses.slice(0, 2)) {
+        const syns = Array.isArray(s.fields?.synonym) ? s.fields.synonym : s.fields?.synonym ? [s.fields.synonym] : []
+        for (const syn of syns) {
+          for (const f of expandLemmaForms(syn)) {
+            if (!grammar.CLOSED_CLASS_WORDS.has(f)) qSynForms.add(f)
+          }
+        }
+      }
+    }
+    if (qSynForms.size > 0) {
+      const synMatches = []
+      for (const s of slotInfos) {
+        const headForms = s.tokenForms[s.tokenForms.length - 1]
+        let hit = false
+        for (const f of headForms) {
+          if (qSynForms.has(f)) {
+            hit = true
+            break
+          }
+        }
+        if (hit && (s.contentTokens.length === 1 || s.matchedCount >= 1)) {
+          synMatches.push(s)
+        }
+      }
+      if (synMatches.length === 1) {
+        const w = synMatches[0]
+        return {
+          matchedSlots: [{key: w.key, score: 2, matchType: 'wordnet-synonym-schema-slot'}],
+          candidateKeys: [w.key]
+        }
+      }
+    }
+
+    return {matchedSlots: [], candidateKeys: []}
+  }
+
   // KB-grounded `knowledge-get` field guard (`Opus §3.7`):
   // Verifies that the question's typed content/verb concepts match the requested `KB_FIELD_MAP` schema field
   // strictly via `knowledgeBase` (`k.words.sense` synonyms, 1–2 hop `is_a`/`kind_of`, `k.verbnet`/`k.actions` predicates — ZERO word lists!).
@@ -3100,6 +3284,7 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     arithmeticQueryConceptsOf,
     bookingSubslotConceptsOf,
     isMeasureAttributeTerm,
+    matchRecordSchemaSlots,
     questionMatchesKbField,
     recordGuardCheck,
     guardStats,

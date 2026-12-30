@@ -308,9 +308,70 @@ export async function executeKnowledgeGet(call, {kb, batchStore, reading = [], s
   }
 
   const focusMatchesField = focusInherited && activeFocusField === field
+  let schemaSlotCandidateKeys = null
+  let matchedSchemaSlots = null
+  let activeBatch = batch
+
+  if (field === 'kb.other' && qCtx.isQuestion && qCtx.proj && !batch.episodicBlocked && !qCtx.isFirstPersonEpisodic) {
+    if (typeof kb?.matchRecordSchemaSlots === 'function') {
+      let slotMatch = await kb.matchRecordSchemaSlots(activeBatch, qCtx.proj, {
+        entityTerms: [batch.query, batch.matched]
+      })
+      // If the highest-priority domain hit lacked a matching slot (e.g., color `gold` in `basics`
+      // vs chemical element `gold` in `general`), inspect `alternateHits` from cross-domain lookup!
+      if (!slotMatch?.candidateKeys?.length && Array.isArray(batch.alternateHits) && batch.alternateHits.length > 0) {
+        for (const alt of batch.alternateHits) {
+          const altMatch = await kb.matchRecordSchemaSlots(alt, qCtx.proj, {
+            entityTerms: [batch.query, alt.matched]
+          })
+          if (altMatch?.candidateKeys?.length) {
+            slotMatch = altMatch
+            const prevSrc = activeBatch.source || ''
+            activeBatch = {...alt, query: batch.query}
+            if (alt.source && alt.source !== prevSrc) {
+              resolutions.push({
+                slot: 'source',
+                from: prevSrc,
+                to: alt.source,
+                evidence: 'strong:cross-domain-schema-slot-match'
+              })
+            }
+            break
+          }
+        }
+      }
+      if (slotMatch?.candidateKeys?.length) {
+        schemaSlotCandidateKeys = slotMatch.candidateKeys
+        matchedSchemaSlots = slotMatch.matchedSlots
+        resolutions.push({
+          slot: 'field',
+          from: requestedField,
+          to: `schema:${slotMatch.matchedSlots[0].key}`,
+          evidence: `strong:${slotMatch.matchedSlots[0].matchType}`
+        })
+      } else {
+        if (typeof kb?.recordGuardCheck === 'function') {
+          kb.recordGuardCheck({passed: false, focusInherited: false})
+        }
+        return {
+          status: 'miss',
+          count: 0,
+          items: [],
+          field,
+          subject: batch.query,
+          reason: 'no-matching-kb-relation',
+          guardrailBlocked: true,
+          origin: 'tool.knowledge-get',
+          reply: NO_RELATION_ABSTENTION
+        }
+      }
+    }
+  }
+
   const relationMatchesQuestion =
     !qCtx.proj ||
     focusMatchesField ||
+    Boolean(schemaSlotCandidateKeys?.length) ||
     (typeof kb?.questionMatchesKbField === 'function'
       ? await kb.questionMatchesKbField(field, qCtx.proj, predicateLemmas)
       : true)
@@ -340,7 +401,12 @@ export async function executeKnowledgeGet(call, {kb, batchStore, reading = [], s
     }
   }
 
-  const out = kb.get(batch, field, direction)
+  const out = kb.get(
+    activeBatch,
+    field,
+    direction,
+    schemaSlotCandidateKeys ? {candidateKeys: schemaSlotCandidateKeys, matchedSlots: matchedSchemaSlots} : undefined
+  )
   if (out.status === 'ambiguous') {
     return {
       status: 'ambiguous',
@@ -397,6 +463,7 @@ export async function executeKnowledgeGet(call, {kb, batchStore, reading = [], s
     ...(out.multiHolder ? {multiHolder: true, holders: out.holders} : {}),
     citations: out.citations ?? [],
     ...(out.quantity ? {quantity: out.quantity} : {}),
+    ...(matchedSchemaSlots?.length ? {matchedSchemaSlots: matchedSchemaSlots.map(s => s.key)} : {}),
     ...(resolutions.length ? {originalHints: {field: requestedField}, resolutions} : {}),
     field,
     subject: batch.query,
