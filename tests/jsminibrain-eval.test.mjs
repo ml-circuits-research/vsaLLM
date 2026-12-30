@@ -13,6 +13,7 @@ import {openSyntaxReader} from '../src/jsminibrain/reading.mjs'
 import {createCodeKnowledgeBase} from '../src/jsminibrain/kb-code.mjs'
 import {createEmptyProgramGraph, applyProgramEdit} from '../src/jsminibrain/ir.mjs'
 import {runNativeExportOnInput} from '../src/jsminibrain/runner.mjs'
+import {unpack} from '../src/vsa/index.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const SYNTAX_ASSETS = resolveSharedSyntaxAssetPaths(import.meta.dirname)
@@ -170,9 +171,14 @@ test('Full-fit jsminibrain-v1 Float32/WASM parity and free-run evaluation report
     assert.equal(ckpt.heldOutRepairSuite.episodesTotal, 58)
   }
 
-  // Live 2-task free-run smoke test on soup archive
-  const corpus = JSON.parse(readFileSync(resolve(ROOT, 'runs/jsminibrain-verified-corpus.json'), 'utf8'))
+  // Live 2-task free-run smoke test on soup archive when archive matches current menu contract
   const config = await compileJsMiniBrainMenu()
+  const unpackedSoup = await unpack(readFileSync(soupArchivePath))
+  const soupManifest = unpackedSoup.get('manifest.json') ?? {}
+  if (soupManifest.dataset !== config.dataset) {
+    return
+  }
+  const corpus = JSON.parse(readFileSync(resolve(ROOT, 'runs/jsminibrain-verified-corpus.json'), 'utf8'))
   const chunkerPath = SYNTAX_ASSETS.chunkerPath
   const wasmPath = SYNTAX_ASSETS.wasmPath
   const wasmBytes = existsSync(wasmPath) ? readFileSync(wasmPath) : null

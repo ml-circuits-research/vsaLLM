@@ -17,5 +17,8 @@
     "eval-jsminibrain": "node eval/evaluate-jsminibrain.mjs",
     "stage-web": "node scripts/stage-web.mjs",
     "stage-web-jsminibrain": "node scripts/stage-web-jsminibrain.mjs"
+  },
+  "devDependencies": {
+    "acorn": "^8.19.2"
   }
 }

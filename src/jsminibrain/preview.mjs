@@ -169,7 +169,7 @@ export function previewProgramOnInput(
     }
   }
 
-  function invokeFn(fnId, rawArgs, depth) {
+  function invokeFn(fnId, rawArgs, depth, parentResolve = null) {
     bumpStep(1)
     if (depth > maxCallDepth) {
       const err = new Error(`call_depth_exceeded:${maxCallDepth}`)
@@ -207,6 +207,8 @@ export function previewProgramOnInput(
     if (callFrames.length < 32) callFrames.push(frameRec)
     if (depth === 0 && !topFrameRecord) topFrameRecord = frameRec
 
+    const resolveOuter = parentResolve
+
     const resolveRef = handle => {
       if (!handle || handle === 'arg.none') return undefined
       if (JS_CONST_BY_ID.has(handle)) {
@@ -219,10 +221,22 @@ export function previewProgramOnInput(
         return paramEnv.get(handle)
       }
       if (fnById.has(handle)) {
-        return {__fnRef: handle}
+        const entryId = prog.functions?.[0]?.id
+        const closure =
+          fnId === entryId ? resolveRef : resolveOuter
+        return {__fnRef: handle, __closure: closure}
       }
       if (nodeById.has(handle)) {
-        return evalNode(handle)
+        const targetNode = nodeById.get(handle)
+        if (targetNode.fnId === fnId) {
+          return evalNode(handle)
+        }
+        if (resolveOuter) {
+          return resolveOuter(handle)
+        }
+      }
+      if (resolveOuter) {
+        return resolveOuter(handle)
       }
       const err = new Error(`dangling_ref:${handle}`)
       err.code = 'dangling_ref'
@@ -236,7 +250,12 @@ export function previewProgramOnInput(
         err.code = 'type_error'
         throw err
       }
-      return invokeFn(targetId, argsList, depth + 1)
+      const entryId = prog.functions?.[0]?.id
+      const closure =
+        targetId === entryId
+          ? null
+          : fnVal?.__closure ?? (fnId === entryId ? resolveRef : resolveOuter)
+      return invokeFn(targetId, argsList, depth + 1, closure)
     }
 
     function evalNode(nodeId) {
@@ -417,6 +436,30 @@ function evalEagerOp(op, a, b, c, rawArgs, callFnRef, bumpStep, maxCollectionLen
       const k = String(b)
       return Object.hasOwn(a, k) && a[k] !== undefined ? a[k] : fallback
     }
+    case 'op.regex_match_all': {
+      const s = String(a ?? '')
+      if (s.length > 16384) throw Object.assign(new Error('regex_input_too_long'), {code: 'step_budget_exceeded'})
+      const flagsRaw = rawArgs.c !== 'arg.none' && c !== undefined ? String(c) : ''
+      const cleanFlags = flagsRaw.replace(/[^gimsuy]/g, '')
+      const flags = cleanFlags.includes('g') ? cleanFlags : `${cleanFlags}g`
+      let re
+      try {
+        re = new RegExp(String(b ?? ''), flags)
+      } catch (e) {
+        throw Object.assign(new Error(`invalid_regex:${e.message}`), {code: 'domain_error'})
+      }
+      const out = []
+      let m
+      while ((m = re.exec(s)) !== null) {
+        bumpStep(1)
+        if (out.length >= maxCollectionLen) {
+          throw Object.assign(new Error('collection_budget_exceeded'), {code: 'step_budget_exceeded'})
+        }
+        out.push(m.length === 2 ? m[1] : m.length > 2 ? Array.from(m.slice(1)) : m[0])
+        if (m[0].length === 0) re.lastIndex++
+      }
+      return out
+    }
 
     // 2. Transform
     case 'op.transform_map': {
@@ -438,6 +481,15 @@ function evalEagerOp(op, a, b, c, rawArgs, callFnRef, bumpStep, maxCollectionLen
     }
     case 'op.list_reverse':
       return [...asArray(a, op)].reverse()
+    case 'op.list_set': {
+      const arr = [...asArray(a, op)]
+      const idx = Math.trunc(Number(b))
+      const realIdx = idx < 0 ? arr.length + idx : idx
+      if (realIdx >= 0 && realIdx < arr.length) {
+        arr[realIdx] = deepCloneValue(c)
+      }
+      return arr
+    }
     case 'op.str_reverse':
       return [...String(a ?? '')].reverse().join('')
     case 'op.str_lower':
@@ -462,6 +514,17 @@ function evalEagerOp(op, a, b, c, rawArgs, callFnRef, bumpStep, maxCollectionLen
     }
     case 'op.str_replace':
       return String(a ?? '').replaceAll(String(b ?? ''), String(c ?? ''))
+    case 'op.regex_replace': {
+      const s = String(a ?? '')
+      if (s.length > 16384) throw Object.assign(new Error('regex_input_too_long'), {code: 'step_budget_exceeded'})
+      let re
+      try {
+        re = new RegExp(String(b ?? ''), 'g')
+      } catch (e) {
+        throw Object.assign(new Error(`invalid_regex:${e.message}`), {code: 'domain_error'})
+      }
+      return s.replace(re, String(c ?? ''))
+    }
     case 'op.char_code': {
       const s = String(a ?? '')
       return s.length > 0 ? s.codePointAt(0) : -1
@@ -819,8 +882,14 @@ function evalEagerOp(op, a, b, c, rawArgs, callFnRef, bumpStep, maxCollectionLen
       return Math.acos(Number(a))
     case 'op.math_atan2':
       return Math.atan2(Number(a), Number(b))
+    case 'op.math_hypot':
+      return Math.hypot(Number(a), Number(b))
     case 'op.math_log':
       return Math.log(Number(a))
+    case 'op.math_log2':
+      return Math.log2(Number(a))
+    case 'op.math_log10':
+      return Math.log10(Number(a))
     case 'op.math_exp':
       return Math.exp(Number(a))
     case 'op.math_sign':
@@ -838,6 +907,8 @@ function evalEagerOp(op, a, b, c, rawArgs, callFnRef, bumpStep, maxCollectionLen
       return Math.trunc(Number(a)) << Math.trunc(Number(b))
     case 'op.bit_shr':
       return Math.trunc(Number(a)) >> Math.trunc(Number(b))
+    case 'op.bit_ushr':
+      return Math.trunc(Number(a)) >>> Math.trunc(Number(b))
     case 'op.bit_popcount': {
       let v = Math.abs(Math.trunc(Number(a)))
       let cnt = 0
@@ -886,6 +957,10 @@ function evalEagerOp(op, a, b, c, rawArgs, callFnRef, bumpStep, maxCollectionLen
       return /^\d+$/.test(String(a ?? ''))
     case 'op.str_is_alpha':
       return /^[A-Za-z]+$/.test(String(a ?? ''))
+    case 'op.str_is_alnum':
+      return /^[A-Za-z0-9]+$/.test(String(a ?? ''))
+    case 'op.str_is_space':
+      return /^\s+$/.test(String(a ?? ''))
     case 'op.str_is_upper': {
       const s = String(a ?? '')
       return s.length > 0 && /[A-Z]/.test(s) && s === s.toUpperCase()
@@ -893,6 +968,18 @@ function evalEagerOp(op, a, b, c, rawArgs, callFnRef, bumpStep, maxCollectionLen
     case 'op.str_is_lower': {
       const s = String(a ?? '')
       return s.length > 0 && /[a-z]/.test(s) && s === s.toLowerCase()
+    }
+    case 'op.regex_test': {
+      const s = String(a ?? '')
+      if (s.length > 16384) throw Object.assign(new Error('regex_input_too_long'), {code: 'step_budget_exceeded'})
+      const flags = rawArgs.c !== 'arg.none' && c !== undefined ? String(c).replace(/[^gimsuy]/g, '') : ''
+      let re
+      try {
+        re = new RegExp(String(b ?? ''), flags)
+      } catch (e) {
+        throw Object.assign(new Error(`invalid_regex:${e.message}`), {code: 'domain_error'})
+      }
+      return re.test(s)
     }
 
     case 'op.call': {

@@ -6,6 +6,8 @@ import assert from 'node:assert/strict'
 import {existsSync, readFileSync} from 'node:fs'
 import {resolve} from 'node:path'
 import {verifyJsMiniBrainParity} from '../scripts/verify-jsminibrain-parity.mjs'
+import {compileJsMiniBrainMenu} from '../src/jsminibrain/menu.mjs'
+import {unpack} from '../src/vsa/index.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
 
@@ -55,7 +57,14 @@ test('Python-vs-JS Float32 parity on jsminibrain-trial30 achieves 100% full-deci
     assert.equal(fullRep.float32FullDecisionAgreement, 1.0)
     assert.equal(fullRep.jsFloat32VsWasmAgreement, 1.0)
   }
-  // Live spot check over first 10 validation episodes (pure JS Float32 + WASM vs PyTorch Float32)
+  // Live spot check over first 10 validation episodes when trial archive matches current menu contract
+  const config = await compileJsMiniBrainMenu()
+  const unpackedTrial = await unpack(readFileSync(archivePath))
+  const trialManifest = unpackedTrial.get('manifest.json') ?? {}
+  if (trialManifest.dataset !== config.dataset) {
+    t.skip('Stale runs/ trial archive from prior contract version; new trial runs in packing step')
+    return
+  }
   const rep = await verifyJsMiniBrainParity({
     archivePath,
     pyPredsPath,

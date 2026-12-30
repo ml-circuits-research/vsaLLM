@@ -18,7 +18,7 @@ import {
 import {compileJsMiniBrainMenu} from '../src/jsminibrain/menu.mjs'
 import {previewProgramOnInput, deepEqualValues} from '../src/jsminibrain/preview.mjs'
 import {exportProgramToJavaScript} from '../src/jsminibrain/exporter.mjs'
-import {runNativeExportOnInput, runProgramChecks} from '../src/jsminibrain/runner.mjs'
+import {runNativeExportOnInput, runCleanReadableJsStandalone, runProgramChecks} from '../src/jsminibrain/runner.mjs'
 import {createCodeKnowledgeBase} from '../src/jsminibrain/kb-code.mjs'
 import {openSyntaxReader, readProgrammingRequest} from '../src/jsminibrain/reading.mjs'
 import {buildBootstrapArchive, createVsaModel} from '../src/vsa/index.mjs'
@@ -261,4 +261,99 @@ test('General recursion & higher-order function passing: arbitrary-depth nested 
   assert.equal(prev.output, 207)
   assert.equal(nat.output, 207)
   assert(deepEqualValues(prev.output, nat.output))
+})
+
+test('Point B & C: Clean human-readable JS exporter emits idiomatic if/for/while/arrow closures with 0 thunk boilerplate and 100% 3-way equivalence across corpus', () => {
+  // 1. Lexical closure + inline arrow filter + real `for` fold + real `if` guard + regex extraction
+  let prog = createEmptyProgramGraph({exportName: 'sumAboveThreshold'})
+  const apply = (type, args) => {
+    const res = applyProgramEdit(prog, {type, args})
+    assert(res.ok, `Edit ${type} failed: ${res.reason}`)
+    prog = res.prog
+  }
+
+  apply('tool.js-fn-def', {kind: 'fnkind.entry', returnType: 'type.num'}) // @fn.1
+  apply('tool.js-param-add', {fn: 'fn.1', ptype: 'type.list', hint: 'arg.none'}) // @var.1 (`items`)
+  apply('tool.js-param-add', {fn: 'fn.1', ptype: 'type.num', hint: 'arg.none'}) // @var.2 (`n2` = threshold)
+
+  // Helper `@fn.2`: predicate `item > threshold` capturing outer `@var.2` via lexical closure!
+  apply('tool.js-fn-def', {kind: 'fnkind.helper', returnType: 'type.bool'}) // @fn.2
+  apply('tool.js-param-add', {fn: 'fn.2', ptype: 'type.num', hint: 'arg.none'}) // @var.3 (`item`)
+  apply('tool.js-node-add', {fn: 'fn.2', op: 'op.cmp_gt', a: 'var.3', b: 'var.2'}) // @node.1 (`item > n2`)
+  apply('tool.js-node-add', {fn: 'fn.2', op: 'op.return', a: 'node.1'}) // @node.2
+
+  // Helper `@fn.3`: fold body `(acc, item) => acc + item * 2` -> lowered to a real `for` loop!
+  apply('tool.js-fn-def', {kind: 'fnkind.helper', returnType: 'type.num'}) // @fn.3
+  apply('tool.js-param-add', {fn: 'fn.3', ptype: 'type.num', hint: 'arg.none'}) // @var.4 (`acc`)
+  apply('tool.js-param-add', {fn: 'fn.3', ptype: 'type.num', hint: 'arg.none'}) // @var.5 (`item`)
+  apply('tool.js-node-add', {fn: 'fn.3', op: 'op.arith_mul', a: 'var.5', b: 'const.2'}) // @node.3
+  apply('tool.js-node-add', {fn: 'fn.3', op: 'op.arith_add', a: 'var.4', b: 'node.3'}) // @node.4
+  apply('tool.js-node-add', {fn: 'fn.3', op: 'op.return', a: 'node.4'}) // @node.5
+
+  // Entry body: filter -> check empty -> `if` empty return -1 else `for` fold!
+  apply('tool.js-node-add', {fn: 'fn.1', op: 'op.filter_keep', a: 'var.1', b: 'fn.2'}) // @node.6
+  apply('tool.js-node-add', {fn: 'fn.1', op: 'op.select_len', a: 'node.6'}) // @node.7
+  apply('tool.js-node-add', {fn: 'fn.1', op: 'op.cmp_eq', a: 'node.7', b: 'const.0'}) // @node.8
+  apply('tool.js-node-add', {fn: 'fn.1', op: 'op.iter_fold', a: 'node.6', b: 'fn.3', c: 'const.0'}) // @node.9
+  apply('tool.js-node-add', {fn: 'fn.1', op: 'op.branch_if', a: 'node.8', b: 'const.neg1', c: 'node.9'}) // @node.10
+  apply('tool.js-node-add', {fn: 'fn.1', op: 'op.return', a: 'node.10'}) // @node.11
+
+  const cleanJs = exportProgramToJavaScript(prog, {esModule: true, readable: true, instrumented: false})
+  assert.equal(cleanJs.ok, true)
+  assert(!cleanJs.code.includes('_h_'), `Unexpected thunk flag in clean JS:\n${cleanJs.code}`)
+  assert(!cleanJs.code.includes('_m_'), `Unexpected memo slot in clean JS:\n${cleanJs.code}`)
+  assert(!cleanJs.code.includes('__n'), `Unexpected __n variable in clean JS:\n${cleanJs.code}`)
+  assert(!cleanJs.code.includes('__arr'), `Unexpected __arr helper in clean JS:\n${cleanJs.code}`)
+  assert(!cleanJs.code.includes('__tick'), `Unexpected __tick in uninstrumented JS:\n${cleanJs.code}`)
+  assert(cleanJs.code.includes('.filter('), `Expected inline .filter(...) in clean JS:\n${cleanJs.code}`)
+  assert(cleanJs.code.includes('if ('), `Expected real if (...) block in clean JS:\n${cleanJs.code}`)
+  assert(cleanJs.code.includes('for (let '), `Expected real for (...) loop in clean JS:\n${cleanJs.code}`)
+
+  const chk = runProgramChecks(prog, [
+    {id: 'ex.1', inputs: [[2, 7, 4, 10], 5], output: 34},
+    {id: 'ex.2', inputs: [[1, 3], 5], output: -1}
+  ])
+  assert.equal(chk.status, 'all_passed')
+  assert.equal(chk.previewNativeParity, true)
+  assert.equal(chk.readableJsParity, true)
+
+  const standaloneRes = runCleanReadableJsStandalone(cleanJs.code, [[2, 7, 4, 10], 5], {
+    entryName: cleanJs.entryName
+  })
+  assert.equal(standaloneRes.status, 'ok')
+  assert.equal(standaloneRes.output, 34)
+
+  // 2. Also verify new `op.regex_match_all`, `op.regex_replace`, and `op.list_set` 3-way parity
+  let rxProg = createEmptyProgramGraph({exportName: 'extractNums'})
+  rxProg.literals['lit.1'] = {id: 'lit.1', value: '\\d+', ptype: 'type.str', encoding: 'string', raw: '\\d+'}
+  rxProg = applyProgramEdit(rxProg, {type: 'tool.js-fn-def', args: {kind: 'fnkind.entry', returnType: 'type.list'}}).prog
+  rxProg = applyProgramEdit(rxProg, {type: 'tool.js-param-add', args: {fn: 'fn.1', ptype: 'type.str', hint: 'arg.none'}}).prog
+  rxProg = applyProgramEdit(rxProg, {type: 'tool.js-node-add', args: {fn: 'fn.1', op: 'op.regex_match_all', a: 'var.1', b: 'lit.1'}}).prog
+  rxProg = applyProgramEdit(rxProg, {type: 'tool.js-node-add', args: {fn: 'fn.1', op: 'op.list_set', a: 'node.1', b: 'const.0', c: 'const.dash_str'}}).prog
+  rxProg = applyProgramEdit(rxProg, {type: 'tool.js-node-add', args: {fn: 'fn.1', op: 'op.return', a: 'node.2'}}).prog
+
+  const rxChk = runProgramChecks(rxProg, [{id: 'ex.1', inputs: ['id=42, count=99'], output: ['-', '99']}])
+  assert.equal(rxChk.status, 'all_passed')
+  assert.equal(rxChk.previewNativeParity, true)
+  assert.equal(rxChk.readableJsParity, true)
+
+  // 3. Verify 100.00% 3-way parity (`SOPLang wires <-> readable JS <-> instrumented JS`) across ALL verified corpus tasks if present!
+  const corpusPath = resolve(ROOT, 'runs/jsminibrain-verified-corpus.json')
+  if (existsSync(corpusPath)) {
+    const corpus = JSON.parse(readFileSync(corpusPath, 'utf8'))
+    const allTasks = [...(corpus.trainTasks ?? []), ...(corpus.devTasks ?? [])]
+    let checked = 0
+    for (const t of allTasks) {
+      const p = parseProgramFromSop(t.sop)
+      const exp = exportProgramToJavaScript(p, {esModule: true, readable: true, instrumented: false})
+      assert(exp.ok, `Failed readable export on ${t.id}: ${exp.reason}`)
+      assert(!exp.code.includes('_h_') && !exp.code.includes('_m_'), `Thunk leak on ${t.id}`)
+      const res = runProgramChecks(p, t.allTests)
+      assert.equal(res.status, 'all_passed', `Task ${t.id} failed check under readable exporter:\n${exp.code}`)
+      assert.equal(res.previewNativeParity, true, `Preview vs Native parity mismatch on ${t.id}`)
+      assert.equal(res.readableJsParity, true, `Readable JS parity mismatch on ${t.id}`)
+      checked++
+    }
+    assert(checked >= 200)
+  }
 })

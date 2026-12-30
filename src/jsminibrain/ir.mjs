@@ -49,8 +49,10 @@ export const JS_CONST_DEFS = Object.freeze([
   {id: 'const.0', ptype: 'type.int', value: 0, label: '0'},
   {id: 'const.1', ptype: 'type.int', value: 1, label: '1'},
   {id: 'const.2', ptype: 'type.int', value: 2, label: '2'},
+  {id: 'const.3', ptype: 'type.int', value: 3, label: '3'},
   {id: 'const.neg1', ptype: 'type.int', value: -1, label: '-1'},
   {id: 'const.10', ptype: 'type.int', value: 10, label: '10'},
+  {id: 'const.100', ptype: 'type.int', value: 100, label: '100'},
   {id: 'const.half', ptype: 'type.num', value: 0.5, label: '0.5'},
   {id: 'const.pi', ptype: 'type.num', value: Math.PI, label: 'Math.PI'},
   {id: 'const.true', ptype: 'type.bool', value: true, label: 'true'},
@@ -58,6 +60,11 @@ export const JS_CONST_DEFS = Object.freeze([
   {id: 'const.null', ptype: 'type.null', value: null, label: 'null'},
   {id: 'const.empty_str', ptype: 'type.str', value: '', label: '""'},
   {id: 'const.space_str', ptype: 'type.str', value: ' ', label: '" "'},
+  {id: 'const.comma_str', ptype: 'type.str', value: ',', label: '","'},
+  {id: 'const.dot_str', ptype: 'type.str', value: '.', label: '"."'},
+  {id: 'const.dash_str', ptype: 'type.str', value: '-', label: '"-"'},
+  {id: 'const.under_str', ptype: 'type.str', value: '_', label: '"_"'},
+  {id: 'const.newline_str', ptype: 'type.str', value: '\n', label: '"\\n"'},
   {id: 'const.empty_list', ptype: 'type.list', value: Object.freeze([]), label: '[]'},
   {id: 'const.empty_rec', ptype: 'type.record', value: Object.freeze({}), label: '{}'}
 ])
@@ -106,11 +113,13 @@ export const JS_OP_SPECS = Object.freeze({
   'op.select_slice': {family: 'select', req: 2, max: 3, out: 'type.any'},
   'op.select_step': {family: 'select', req: 2, max: 2, out: 'type.any'},
   'op.select_field': {family: 'select', req: 2, max: 3, out: 'type.any'},
+  'op.regex_match_all': {family: 'select', req: 2, max: 3, out: 'type.list'},
 
   // 2. Transform family
   'op.transform_map': {family: 'transform', req: 2, max: 2, out: 'type.list'},
   'op.transform_flat': {family: 'transform', req: 1, max: 2, out: 'type.list'},
   'op.list_reverse': {family: 'transform', req: 1, max: 1, out: 'type.list'},
+  'op.list_set': {family: 'transform', req: 3, max: 3, out: 'type.list'},
   'op.str_reverse': {family: 'transform', req: 1, max: 1, out: 'type.str'},
   'op.str_lower': {family: 'transform', req: 1, max: 1, out: 'type.str'},
   'op.str_upper': {family: 'transform', req: 1, max: 1, out: 'type.str'},
@@ -119,6 +128,7 @@ export const JS_OP_SPECS = Object.freeze({
   'op.str_chars': {family: 'transform', req: 1, max: 1, out: 'type.list'},
   'op.str_join': {family: 'transform', req: 1, max: 2, out: 'type.str'},
   'op.str_replace': {family: 'transform', req: 3, max: 3, out: 'type.str'},
+  'op.regex_replace': {family: 'transform', req: 3, max: 3, out: 'type.str'},
   'op.char_code': {family: 'transform', req: 1, max: 1, out: 'type.int'},
   'op.from_char_code': {family: 'transform', req: 1, max: 1, out: 'type.str'},
   'op.to_str': {family: 'transform', req: 1, max: 2, out: 'type.str'},
@@ -193,7 +203,10 @@ export const JS_OP_SPECS = Object.freeze({
   'op.math_asin': {family: 'compute', req: 1, max: 1, out: 'type.num'},
   'op.math_acos': {family: 'compute', req: 1, max: 1, out: 'type.num'},
   'op.math_atan2': {family: 'compute', req: 2, max: 2, out: 'type.num'},
+  'op.math_hypot': {family: 'compute', req: 2, max: 2, out: 'type.num'},
   'op.math_log': {family: 'compute', req: 1, max: 1, out: 'type.num'},
+  'op.math_log2': {family: 'compute', req: 1, max: 1, out: 'type.num'},
+  'op.math_log10': {family: 'compute', req: 1, max: 1, out: 'type.num'},
   'op.math_exp': {family: 'compute', req: 1, max: 1, out: 'type.num'},
   'op.math_sign': {family: 'compute', req: 1, max: 1, out: 'type.int'},
   'op.bit_and': {family: 'compute', req: 2, max: 2, out: 'type.int'},
@@ -202,6 +215,7 @@ export const JS_OP_SPECS = Object.freeze({
   'op.bit_not': {family: 'compute', req: 1, max: 1, out: 'type.int'},
   'op.bit_shl': {family: 'compute', req: 2, max: 2, out: 'type.int'},
   'op.bit_shr': {family: 'compute', req: 2, max: 2, out: 'type.int'},
+  'op.bit_ushr': {family: 'compute', req: 2, max: 2, out: 'type.int'},
   'op.bit_popcount': {family: 'compute', req: 1, max: 1, out: 'type.int'},
   'op.cmp_eq': {family: 'compute', req: 2, max: 2, out: 'type.bool'},
   'op.cmp_neq': {family: 'compute', req: 2, max: 2, out: 'type.bool'},
@@ -223,8 +237,11 @@ export const JS_OP_SPECS = Object.freeze({
   'op.str_ends_with': {family: 'compute', req: 2, max: 2, out: 'type.bool'},
   'op.str_is_digit': {family: 'compute', req: 1, max: 1, out: 'type.bool'},
   'op.str_is_alpha': {family: 'compute', req: 1, max: 1, out: 'type.bool'},
+  'op.str_is_alnum': {family: 'compute', req: 1, max: 1, out: 'type.bool'},
+  'op.str_is_space': {family: 'compute', req: 1, max: 1, out: 'type.bool'},
   'op.str_is_upper': {family: 'compute', req: 1, max: 1, out: 'type.bool'},
   'op.str_is_lower': {family: 'compute', req: 1, max: 1, out: 'type.bool'},
+  'op.regex_test': {family: 'compute', req: 2, max: 3, out: 'type.bool'},
   'op.call': {family: 'compute', req: 1, max: 3, out: 'type.any'},
   'op.call_args': {family: 'compute', req: 2, max: 2, out: 'type.any'},
 
@@ -425,7 +442,9 @@ function slotKeyOf(slotArg) {
   return null
 }
 
-// Check whether `valId` is a valid in-scope reference for a node inside `fnId` (no dangling refs, no cross-fn local leaks, no value cycles).
+// Check whether `valId` is a valid in-scope reference for a node inside `fnId`
+// (supports lexical closure capture from the enclosing entry function `fn.1` into helper functions,
+// while blocking cross-helper local leaks, dangling refs, and direct/closure value cycles!).
 export function validateValueRefInScope(prog, fnId, valId, {selfNodeId = null} = {}) {
   const clean = normalizeHandle(valId)
   if (clean === 'arg.none') return {ok: true, normalized: 'arg.none'}
@@ -435,9 +454,12 @@ export function validateValueRefInScope(prog, fnId, valId, {selfNodeId = null} =
   const fnHit = prog.functions.find(f => f.id === clean)
   if (fnHit) return {ok: true, normalized: clean}
 
+  const entryFnId = prog.functions[0]?.id ?? null
+  const isHelperFn = entryFnId !== null && fnId !== entryFnId
+
   const paramHit = prog.params.find(p => p.id === clean)
   if (paramHit) {
-    if (paramHit.fnId !== fnId) {
+    if (paramHit.fnId !== fnId && !(isHelperFn && paramHit.fnId === entryFnId)) {
       return {ok: false, reason: `param_out_of_scope:${clean}_belongs_to_${paramHit.fnId}_not_${fnId}`}
     }
     return {ok: true, normalized: clean}
@@ -445,7 +467,7 @@ export function validateValueRefInScope(prog, fnId, valId, {selfNodeId = null} =
 
   const nodeHit = prog.nodes.find(n => n.id === clean && !n.deleted)
   if (nodeHit) {
-    if (nodeHit.fnId !== fnId) {
+    if (nodeHit.fnId !== fnId && !(isHelperFn && nodeHit.fnId === entryFnId)) {
       return {ok: false, reason: `node_out_of_scope:${clean}_belongs_to_${nodeHit.fnId}_not_${fnId}`}
     }
     if (nodeHit.op === 'op.return') {
@@ -457,10 +479,35 @@ export function validateValueRefInScope(prog, fnId, valId, {selfNodeId = null} =
     if (selfNodeId && reachesNode(prog, clean, selfNodeId)) {
       return {ok: false, reason: `circular_value_dependency:${selfNodeId}->${clean}`}
     }
+    if (isHelperFn && nodeHit.fnId === entryFnId && nodeDependsOnFn(prog, clean, fnId)) {
+      return {ok: false, reason: `closure_cycle:${fnId}->${clean}`}
+    }
     return {ok: true, normalized: clean}
   }
 
   return {ok: false, reason: `dangling_reference:${clean}`}
+}
+
+function nodeDependsOnFn(prog, startNodeId, targetFnId, seen = new Set()) {
+  if (seen.has(startNodeId)) return false
+  seen.add(startNodeId)
+  const n = prog.nodes.find(x => x.id === startNodeId && !x.deleted)
+  if (!n) return false
+  for (const k of ['a', 'b', 'c']) {
+    const sub = n.args?.[k]
+    if (!sub || sub === 'arg.none') continue
+    if (sub === targetFnId) return true
+    if (sub.startsWith('fn.')) {
+      const fnNodes = prog.nodes.filter(x => !x.deleted && x.fnId === sub)
+      for (const fnNode of fnNodes) {
+        if (nodeDependsOnFn(prog, fnNode.id, targetFnId, seen)) return true
+      }
+    }
+    if (sub.startsWith('node.') && nodeDependsOnFn(prog, sub, targetFnId, seen)) {
+      return true
+    }
+  }
+  return false
 }
 
 function reachesNode(prog, startId, goalId, seen = new Set()) {
