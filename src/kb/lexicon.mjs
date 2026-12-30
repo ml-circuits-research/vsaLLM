@@ -68,6 +68,36 @@ export const TIME_OF_DAY_TERMS = freezeSet([
   'morning', 'mornings', 'afternoon', 'afternoons', 'evening', 'evenings', 'night', 'nights'
 ])
 
+// Discourse meta-framing & relational shell nouns (Review 79 parameter resolution in `Execution`, `AGENTS.md`).
+export const FRAMING_AND_RELATIONAL_SHELL_NOUNS = freezeSet([
+  'path', 'paths', 'route', 'routes', 'connection', 'connections', 'link', 'links',
+  'relation', 'relations', 'relationship', 'relationships', 'fact', 'facts', 'rule', 'rules',
+  'premise', 'premises', 'sequence', 'sequences', 'event', 'events', 'statement', 'statements',
+  'claim', 'claims', 'above', 'following', 'preceding', 'story', 'context', 'node', 'nodes',
+  'agent', 'agents', 'object', 'objects', 'entity', 'entities', 'verdict', 'conclusion',
+  'true', 'false', 'unknown'
+])
+
+export const GENERIC_RULE_HEAD_NOUNS = freezeSet([
+  'thing', 'things', 'person', 'people', 'someone', 'anyone', 'everybody', 'everyone',
+  'something', 'anything', 'everything', 'one', 'ones', 'item', 'items', 'entity', 'entities', 'object', 'objects'
+])
+
+export const SELF_OP_ARITHMETIC_CUES = freezeSet([
+  'double', 'doubled', 'doubling', 'twice', 'square', 'squared', 'squaring'
+])
+
+export function isFramingOrShellNoun(raw) {
+  const clean = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:the|a|an|this|that|these|those|all|only)\s+/i, '')
+    .replace(/[.,;:!?]+$/g, '')
+    .trim()
+  if (!clean) return false
+  return FRAMING_AND_RELATIONAL_SHELL_NOUNS.has(clean)
+}
+
 // Closed-class personal attribute slot head nouns ("My hobby is cycling" -> field: 'hobby', owner: self;
 // "My sister's job is nursing" -> field: 'work', owner: 'sister').
 export const PERSONAL_ATTRIBUTE_NOUNS = Object.freeze({

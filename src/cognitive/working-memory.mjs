@@ -5,8 +5,10 @@
 // Assigns deterministically ordered selectable wire reference IDs (`wm.c*`, `wm.f*`, `wm.d*`, `wm.n*`, `wm.r*`, `wm.offer*`)
 // with full semantic summary slots so `vsaLLM` selects candidates by content unbinding, never by fixed index #1.
 
-import {wire, str, atom} from '../vsa/wires.mjs'
+import {wire, atom, ref, get} from '../vsa/wires.mjs'
 import {seed} from '../vsa/encoder.mjs'
+import {spans} from '../vsa/words.mjs'
+import {normalizeDialogueLabels, REASON_RELS} from '../tools/menu.mjs'
 import {activeSessionFacts, unifiedActiveFacts, extractPreparedFactCandidates} from '../tools/session-facts.mjs'
 import {solveReasonQuery, ensureReasonState, applyReasonAssert} from '../tools/reasoning.mjs'
 import {
@@ -17,6 +19,9 @@ import {
   lookupUnit,
   parseClockTime,
   formatClockMinutes,
+  parseEntityDesignator,
+  isEntityDesignator,
+  unitDimensionOf,
   parseQuantityPhrase
 } from '../kb/units.mjs'
 import {
@@ -25,9 +30,19 @@ import {
   lookupComparativeAxis,
   lookupKinshipTerm,
   lookupSpatialRelation,
-  parseSpatialComplement
+  parseSpatialComplement,
+  isFramingOrShellNoun
 } from '../kb/lexicon.mjs'
-import {extractReadingClauses, extractCoordinatedEndpoints} from './reading.mjs'
+import {
+  buildPartInputWires,
+  detectSentenceAct,
+  partHasEntityDesignator,
+  extractReadingClauses,
+  extractCoordinatedEndpoints,
+  extractEmbeddedKinshipRelations,
+  extractConjunctiveRulesFromReading,
+  extractFramingAndRelationalTarget
+} from './reading.mjs'
 import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
 import {
   CLOSED_CLASS_WORDS,
@@ -245,6 +260,38 @@ export function retrieveFromSession(sessionState, history, partReading, kb = nul
     facts.push(rec)
   }
 
+  // Extract NP-internal possessive & appositive 3rd-person kinship premise candidates (`CLUTRR` style:
+  // "<X>'s <kin>, <Y>...", "<X> and his/her <kin> <Y>...", "<X>'s <kin> <Y>...") into `facts` & `embeddedKinshipPremises`
+  // (flagged `isPremiseCandidate: true` so `preparedFacts` for `session-remember` stays 100% pure!).
+  const embeddedKinshipPremises = extractEmbeddedKinshipRelations(partReading)
+  for (const kin of embeddedKinshipPremises) {
+    const dedupK = `${normKey(kin.subject)}|has_prop|${normKey(kin.object)}|${normKey(kin.kinTerm)}|kin-cand`
+    if (seenFactKeys.has(dedupK)) continue
+    seenFactKeys.add(dedupK)
+    facts.push({
+      id: `wm.f${++fIdx}`,
+      owner: kin.subject,
+      subject: kin.subject,
+      subjectKey: normKey(kin.subject),
+      field: 'has_prop',
+      relation: 'has_prop',
+      prop: kin.kinTerm,
+      kinTerm: kin.kinTerm,
+      role: kin.subject,
+      aliases: [],
+      value: kin.object,
+      unit: '',
+      semanticCategory: 'kinship',
+      summary: kin.summary,
+      polarity: 'pos',
+      quantifier: 'all',
+      origin: 'told',
+      source: 'reading.kinship',
+      candidate: true,
+      isPremiseCandidate: true
+    })
+  }
+
   // Also surface active `reasonState.premises` (with negation, quantifiers all/some/none/most, belief scope, connected_to, comparatives!)
   for (const p of rs.premises) {
     if (!p || p.retracted || p.superseded) continue
@@ -342,6 +389,7 @@ export function retrieveFromSession(sessionState, history, partReading, kb = nul
   return {
     facts,
     preparedFacts,
+    embeddedKinshipPremises,
     quantities,
     clockTimes,
     referents,
@@ -366,6 +414,22 @@ export async function retrieveFacts(sessionCtx, kb, partReading) {
     return {...sessionCtx, facts, referents, nothings, conclusions: []}
   }
 
+  // Collect active told third-party proper names so lowercase ConceptNet common-noun homographs
+  // ("Iris" -> flower, "Violet" -> color, "Mason" -> worker, "Amber" -> resin) never pollute proper-name entities!
+  const toldProperEntityKeys = new Set()
+  for (const f of facts) {
+    if (f.origin !== 'told') continue
+    for (const h of [f.owner, f.subject, f.role, ...(f.aliases ?? [])]) {
+      const s = String(h ?? '').trim()
+      if (/^[A-Z]/.test(s)) {
+        toldProperEntityKeys.add(normKey(s))
+        for (const part of s.split(/\s+/)) {
+          if (/^[A-Z][\p{L}'-]+$/u.test(part)) toldProperEntityKeys.add(normKey(part))
+        }
+      }
+    }
+  }
+
   const seenTerms = new Set()
   for (const rows of Array.isArray(partReading) ? partReading : []) {
     const order = rows?.sourceOrder ?? []
@@ -375,6 +439,8 @@ export async function retrieveFacts(sessionCtx, kb, partReading) {
       const clean = stripLeadingArticles(span)
       if (!clean || CLOSED_CLASS_WORDS.has(clean) || seenTerms.has(clean)) continue
       seenTerms.add(clean)
+      if (/^[A-Z]/.test(span) && toldProperEntityKeys.has(clean)) continue
+      if (isFramingOrShellNoun(clean) && sessionCtx.facts.some(f => f.origin === 'told')) continue
 
       const capCity = kb.commonsense?.capitalCityOf?.(clean)
       if (capCity) {
@@ -1332,9 +1398,40 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
     // (e.g. "Alice is Bob's mother. Bob is Clara's father. Who is Clara's grandmother?") into a local
     // Deduction-only working `rs` copy (never mutating `sessionState`!).
     let rs = ensureReasonState(retrieved.reasonState)
+    for (const kin of extractEmbeddedKinshipRelations(partReading)) {
+      rs = applyReasonAssert(
+        rs,
+        {rel: 'rel.has_prop', polarity: 'mod.pos', weight: 'wt.all', subject: kin.subject, object: kin.object, prop: kin.kinTerm},
+        {cs: kb?.commonsense}
+      ).reason
+    }
+    for (const rule of extractConjunctiveRulesFromReading(partReading)) {
+      rs = applyReasonAssert(
+        rs,
+        {
+          rel: 'rel.' + rule.rel,
+          polarity: rule.polarity === 'neg' ? 'mod.neg' : 'mod.pos',
+          weight: rule.quantifier === 'never' ? 'wt.never' : 'wt.all',
+          subject: rule.antecedents.join(', '),
+          object: rule.consequent,
+          antecedents: rule.antecedents,
+          ...(rule.targetEntity ? {targetEntity: rule.targetEntity} : {})
+        },
+        {cs: kb?.commonsense}
+      ).reason
+    }
+    const {relationalPair: partRelationalPair, embeddedClaim: partEmbeddedClaim} = extractFramingAndRelationalTarget(partReading)
     const partClausesAll = extractReadingClauses(partReading)
     for (const cl of partClausesAll) {
       if (cl.form === 'interrogative' || cl.form === 'imperative' || cl.isFragment || !cl.subjectNP) continue
+      // Do not project an embedded target claim inside a truth-evaluation question ("...is it true, false, or unknown that: Gary is red.") as a premise!
+      if (
+        partEmbeddedClaim &&
+        normKey(cl.subjectNP.rawText) === normKey(partEmbeddedClaim.subject) &&
+        cl.complements.some(c => normKey(c.text) === normKey(partEmbeddedClaim.object))
+      ) {
+        continue
+      }
       const sRaw = cl.subjectNP.rawText
       if (!sRaw || WH_WORDS.has(normKey(sRaw)) || cl.subjectNP.isFirstPerson || cl.subjectNP.isSecondPerson) continue
       const pol = cl.negated ? 'mod.neg' : 'mod.pos'
@@ -1423,6 +1520,23 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
             rs = applyReasonAssert(rs, {rel: 'rel.holds_at', polarity: 'mod.neg', weight: 'wt.all', subject: item.text, object: sRaw}, {cs: kb?.commonsense}).reason
           }
           continue
+        }
+      }
+
+      // Inline simple copular property / category clause ("Gary is green.", "All red things are bright.")
+      if (vLem === 'be' && cl.complements.length === 1 && !cl.subjectNP.conjunctiveModifiers?.length) {
+        const c0 = cl.complements[0]
+        if (!c0.marker && !parseClockTime(c0.text) && !parseQuantityPhrase(c0.text)) {
+          const cleanS = sRaw.replace(/^(?:all|every|each)\s+/i, '').trim()
+          const isNegQ = /^no\s+/i.test(sRaw)
+          const effS = isNegQ ? sRaw.replace(/^no\s+/i, '').trim() : cleanS
+          const effPol = isNegQ ? 'mod.neg' : pol
+          const effRel = c0.kind === 'modifier' ? 'rel.has_prop' : /^(?:a|an)\s+/i.test(c0.text) ? 'rel.is_a' : 'rel.has_prop'
+          rs = applyReasonAssert(
+            rs,
+            {rel: effRel, polarity: effPol, weight: 'wt.all', subject: effS, object: c0.text},
+            {cs: kb?.commonsense}
+          ).reason
         }
       }
     }
@@ -1597,26 +1711,28 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
     const hasConnPremises = activePremises.some(p => p.rel === 'connected_to')
     if (hasConnPremises) {
       const partClauses = extractReadingClauses(partReading)
-      let src = ''
-      let dst = ''
-      for (const cl of partClauses) {
-        const fromPP = cl.complements.find(c => c.marker === 'from')
-        const toPP = cl.complements.find(c => c.marker === 'to' || c.marker === 'with')
-        const betweenComps = cl.complements.filter(c => c.marker === 'between' || c.coordinatedWith)
-        if (fromPP && toPP) {
-          src = fromPP.text
-          dst = toPP.text
-          break
-        }
-        if (betweenComps.length >= 2) {
-          src = betweenComps[0].text
-          dst = betweenComps[1].text
-          break
-        }
-        if (cl.subjectNP && !cl.subjectNP.isFirstPerson && !cl.subjectNP.isSecondPerson && toPP) {
-          src = cl.subjectNP.rawText
-          dst = toPP.text
-          break
+      let src = partRelationalPair?.endpointA ?? ''
+      let dst = partRelationalPair?.endpointB ?? ''
+      if (!src || !dst) {
+        for (const cl of partClauses) {
+          const fromPP = cl.complements.find(c => c.marker === 'from')
+          const toPP = cl.complements.find(c => c.marker === 'to' || c.marker === 'with')
+          const betweenComps = cl.complements.filter(c => c.marker === 'between' || c.coordinatedWith)
+          if (fromPP && toPP) {
+            src = fromPP.text
+            dst = toPP.text
+            break
+          }
+          if (betweenComps.length >= 2) {
+            src = betweenComps[0].text
+            dst = betweenComps[1].text
+            break
+          }
+          if (cl.subjectNP && !cl.subjectNP.isFirstPerson && !cl.subjectNP.isSecondPerson && toPP) {
+            src = cl.subjectNP.rawText
+            dst = toPP.text
+            break
+          }
         }
       }
       if (src && dst) {
@@ -1719,16 +1835,22 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
             emitFromSolved(solvedKin, {kind: 'kinship', fallbackRel: 'kinship', oHint: anchor})
           }
         } else if (lowWords.includes('how') || (lowWords.includes('what') && lowWords.includes('to'))) {
-          // Form B: "How is Alice related to Clara?" / "What is Dario to Felix?"
-          const personA = qCl.subjectNP && !WH_WORDS.has(sLow0) ? qCl.subjectNP.rawText : ''
+          // Form B: "How is Alice related to Clara?" / "What is Dario to Felix?" / "What is the relationship of Lillian to Ashley?"
+          const personA =
+            partRelationalPair?.pattern === 'of-to'
+              ? partRelationalPair.endpointA
+              : qCl.subjectNP && !WH_WORDS.has(sLow0)
+                ? qCl.subjectNP.rawText
+                : ''
           const toPP = qCl.complements.find(c => c.marker === 'to')
-          if (personA && toPP?.text) {
+          const personB = partRelationalPair?.pattern === 'of-to' ? partRelationalPair.endpointB : toPP?.text ?? ''
+          if (personA && personB) {
             const solvedKin = solveReasonQuery(
               rs,
-              {op: 'rop.check', rel: 'rel.has_prop', subject: personA, object: toPP.text, prop: 'kinship'},
+              {op: 'rop.check', rel: 'rel.has_prop', subject: personA, object: personB, prop: 'kinship'},
               {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState}
             )
-            emitFromSolved(solvedKin, {kind: 'kinship', fallbackRel: 'kinship', sHint: personA, oHint: toPP.text})
+            emitFromSolved(solvedKin, {kind: 'kinship', fallbackRel: 'kinship', sHint: personA, oHint: personB})
           }
         } else if (qCl.form === 'interrogative' && qCl.subjectNP && qCl.complements.length >= 1) {
           // Form C: "Is Alice Clara's grandmother?"
@@ -1882,9 +2004,56 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
       }
     }
 
-    // 3d. Polar deductive & non-universal quantifier checks (`is_a`, `has_prop`, `capable_of`, `has_part`, `at_loc`, `made_of`, `used_for`)
+    // 3d. Polar deductive, meta-framed truth-evaluation (`...is it true, false, or unknown that: Gary is red.`),
+    //     and non-universal quantifier checks (`is_a`, `has_prop`, `capable_of`, `has_part`, `at_loc`, `made_of`, `used_for`)
     if (conclusions.length === 0 && (retrieved.facts?.length || activePremises.length)) {
-      for (const rows of Array.isArray(partReading) ? partReading : []) {
+      if (partEmbeddedClaim?.subject && partEmbeddedClaim?.object) {
+        const sText = partEmbeddedClaim.subject
+        const oText = partEmbeddedClaim.object
+        const qNeg = Boolean(partEmbeddedClaim.isTruthFrame && partEmbeddedClaim.negated)
+        const candidateRels = partEmbeddedClaim.hasAuxCan
+          ? ['rel.capable_of']
+          : ['in', 'at', 'on'].includes(partEmbeddedClaim.marker)
+            ? ['rel.at_loc']
+            : partEmbeddedClaim.verbLemma === 'have'
+              ? ['rel.has_part', 'rel.has_prop']
+              : partEmbeddedClaim.compKind === 'modifier'
+                ? ['rel.has_prop', 'rel.is_a']
+                : ['rel.has_prop', 'rel.is_a']
+
+        let emittedEmbedded = false
+        for (const relTry of candidateRels) {
+          const solved = solveReasonQuery(
+            rs,
+            {op: relTry === 'rel.at_loc' ? 'rop.temporal' : 'rop.check', rel: relTry, subject: sText, object: oText},
+            {cs: kb?.commonsense, knowledgeFacts: solverFacts, sessionState: rawSessionState, queryNegated: qNeg}
+          )
+          if (emitFromSolved(solved, {kind: 'deductive', fallbackRel: relTry.slice(4), sHint: sText, oHint: oText})) {
+            emittedEmbedded = true
+            break
+          }
+        }
+        if (!emittedEmbedded && partEmbeddedClaim.isTruthFrame) {
+          addConc({
+            id: `wm.c${conclusions.length + 1}`,
+            kind: 'deductive',
+            verdict: 'unknown',
+            subjects: [sText, oText],
+            subject: sText,
+            rel: candidateRels[0].slice(4),
+            object: oText,
+            answer: 'unknown',
+            scope: 'told',
+            summary: `${sText} ${candidateRels[0].slice(4)} ${oText} unknown`,
+            shortAnswer: 'Unknown.',
+            explanation: `I don't have enough evidence to tell whether ${sText} is ${qNeg ? 'not ' : ''}${oText}.`,
+            sources: ['session'],
+            premises: []
+          })
+        }
+      }
+
+      for (const rows of conclusions.length === 0 && Array.isArray(partReading) ? partReading : []) {
         const order = rows?.sourceOrder ?? []
         const chunks = rows?.chunks ?? []
         const qVerb = chunks.find(c => c.kind === 'verb' && c.form === 'interrogative')
@@ -1970,96 +2139,490 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
   }
 }
 
-// Build selectable `@wm.*` wires so vsaLLM can point to them directly in Step 4 Decision!
-export function buildSelectableWorkingMemoryWires(wm) {
+const KNOWN_PUBLIC_FIELDS = new Set(normalizeDialogueLabels().field)
+const KNOWN_PUBLIC_RELS = new Set(REASON_RELS)
+
+const ALLOWED_SEM_CATS = new Set([
+  'time', 'day', 'schedule', 'age', 'money', 'duration', 'quantity', 'work',
+  'pet', 'vehicle', 'place', 'preference', 'hobby', 'name', 'goal', 'feeling',
+  'kinship', 'spatial', 'connectivity', 'comparative', 'taxonomy', 'capability',
+  'antonym', 'belief', 'other'
+])
+
+const SELF_ENTITY_TOKENS = new Set(['', 'visitor', 'user', 'assistant', 'i', 'me', 'my', 'self'])
+
+function attachPayload(w, payload) {
+  Object.defineProperty(w, 'payload', {
+    value: payload,
+    enumerable: false,
+    configurable: true
+  })
+  return w
+}
+
+function lemmaPhrase(raw) {
+  const s = stripLeadingArticles(raw)
+  if (!s) return ''
+  return s
+    .split(/\s+/)
+    .map(lemmaOf)
+    .filter(Boolean)
+    .join(' ')
+}
+
+function buildPartLiteralIndex(partInput) {
+  const words = partInput?.words ?? []
+  const entries = []
+  for (const w of partInput?.wires ?? []) {
+    if (w?.type !== 'vm.value') continue
+    const txt = String(get(w, 'text') ?? '').trim()
+    if (!txt) continue
+    const foundSpans = spans(words, txt)
+    const pos = foundSpans.length ? foundSpans[0][0] : -1
+    entries.push({
+      id: w.id,
+      text: txt,
+      low: normKey(txt),
+      stripped: stripLeadingArticles(txt),
+      lem: lemmaPhrase(txt),
+      desig: parseEntityDesignator(txt),
+      pos
+    })
+  }
+  return {words, entries}
+}
+
+function matchPhraseToLiteral(phrases, litIndex, {uniqueHeadCounts = null, allowUniqueHead = false} = {}) {
+  const list = (Array.isArray(phrases) ? phrases : [phrases])
+    .map(p => String(p ?? '').trim())
+    .filter(p => p && !SELF_ENTITY_TOKENS.has(normKey(p)))
+  if (!list.length || !litIndex.entries.length) return {refId: 'arg.none', pos: -1}
+
+  for (const phrase of list) {
+    const pDesig = parseEntityDesignator(phrase)
+    if (pDesig) {
+      const wantHead = lemmaOf(pDesig.head)
+      const wantIdx = pDesig.index.toLowerCase()
+      const hit = litIndex.entries.find(
+        e => e.desig && lemmaOf(e.desig.head) === wantHead && e.desig.index.toLowerCase() === wantIdx
+      )
+      if (hit) return {refId: hit.id, pos: hit.pos}
+      continue
+    }
+
+    const pLow = normKey(phrase)
+    const pStrip = stripLeadingArticles(phrase)
+    const pLem = lemmaPhrase(phrase)
+
+    const exact = litIndex.entries.find(e => e.low === pLow || (pStrip && (e.low === pStrip || e.stripped === pStrip)))
+    if (exact) return {refId: exact.id, pos: exact.pos}
+
+    if (pLem) {
+      const morph = litIndex.entries.find(e => e.lem === pLem && !e.desig)
+      if (morph) return {refId: morph.id, pos: morph.pos}
+    }
+
+    if (allowUniqueHead && uniqueHeadCounts) {
+      const toks = contentLemmas(phrase)
+      const head = toks.at(-1) || ''
+      if (head && !CLOSED_CLASS_WORDS.has(head) && uniqueHeadCounts.get(head) === 1) {
+        const headHit = litIndex.entries.find(e => !e.desig && (e.lem === head || e.stripped === head))
+        if (headHit) return {refId: headHit.id, pos: headHit.pos}
+      }
+    }
+  }
+
+  return {refId: 'arg.none', pos: -1}
+}
+
+function classifyFactSemCat(f, kb = null) {
+  if (f.kinTerm || (f.prop && lookupKinshipTerm(f.prop)) || f.semanticCategory === 'kinship') return 'kinship'
+  if (f.prop && lookupSpatialRelation(f.prop)) return 'spatial'
+  const rel = normKey(f.relation || f.field)
+  if (rel === 'connected_to') return 'connectivity'
+  if (rel === 'more_than' || rel === 'less_than' || rel === 'before' || rel === 'after') return 'comparative'
+  if (rel === 'antonym_of') return 'antonym'
+  if (rel === 'capable_of') return 'capability'
+  if (f.scopeMode === 'believe' || rel === 'sees' || rel === 'told') return 'belief'
+  if (f.semanticCategory && ALLOWED_SEM_CATS.has(f.semanticCategory)) return f.semanticCategory
+  if (ALLOWED_SEM_CATS.has(rel)) return rel
+  if (rel === 'stay') return 'duration'
+  if (rel === 'city' || rel === 'location' || rel === 'at_loc' || rel === 'moves_to' || rel === 'holds_at') return 'place'
+  if (rel === 'party_size') return 'quantity'
+  if (['cuisine', 'favorite_food', 'favorite_color', 'favorite_drink', 'favorite_music', 'likes'].includes(rel)) {
+    return 'preference'
+  }
+  if (['is_a', 'has_prop', 'has_part', 'made_of', 'used_for', 'implies'].includes(rel)) return 'taxonomy'
+  if (kb?.classifyValueSemantics && f.value) {
+    const sem = kb.classifyValueSemantics(f.value, {subjectHead: rel})
+    if (sem?.category && ALLOWED_SEM_CATS.has(sem.category)) return sem.category
+  }
+  return 'other'
+}
+
+function classifyConclusionSemCat(c) {
+  switch (c.kind) {
+    case 'kinship': return 'kinship'
+    case 'spatial': return 'spatial'
+    case 'graph-connectivity': return 'connectivity'
+    case 'comparative':
+    case 'polar-comparative':
+    case 'difference':
+    case 'qualitative-comparative': return 'comparative'
+    case 'time-calc': return 'time'
+    case 'story-arithmetic': return 'quantity'
+    case 'antonym': return 'antonym'
+    case 'belief': return 'belief'
+    case 'location': return 'place'
+    default:
+      if (c.rel === 'capable_of') return 'capability'
+      if (c.rel === 'at_loc' || c.rel === 'moves_to') return 'place'
+      return 'taxonomy'
+  }
+}
+
+// Build de-lexicalized selectable `@wm.*` VSA wires for Step 4 Decision (Owner's V3 Template + Inter-Wire `ref` Architecture).
+// Every VSA slot on `@wm.*` is strictly a closed-class `atom` or an inter-wire `ref` (`subjRef`, `objRef`, `predRef`, `slotRef`)
+// — ZERO open-class `summary` prose, ZERO raw concrete digit strings, and ZERO proper-noun text flood `Decision`!
+// Full concrete records remain attached via non-enumerable `w.payload` and `wm.*` arrays for Step 5 `Execution` & `render.mjs`.
+export function buildSelectableWorkingMemoryWires(wm, {partReading = [], partInput = null, kb = null} = {}) {
   if (!wm) return []
+  const activePartInput = partInput ?? buildPartInputWires(partReading)
+  const litIndex = buildPartLiteralIndex(activePartInput)
+  const sentenceAct = detectSentenceAct(partReading)
+  const isQueryOrCmd = sentenceAct === 'interrogative' || sentenceAct === 'imperative'
   const wires = []
-  for (const o of wm.offers ?? []) {
-    wires.push(
-      wire(
-        o.id,
-        'wm.offer',
-        atom('kind', o.kind || 'replace'),
-        str('summary', o.summary || o.question || '')
-      )
-    )
-  }
-  for (const c of (wm.conclusions ?? []).slice(0, 4)) {
-    wires.push(
-      wire(
-        c.id,
-        'wm.conclusion',
-        atom('verdict', c.verdict || 'unknown'),
-        str('summary', c.summary || [c.subject, c.rel, c.unit, c.answer].filter(Boolean).join(' ')),
-        str('subject', c.subject || ''),
-        str('rel', c.rel || ''),
-        str('answer', c.answer || ''),
-        ...(c.unit ? [str('unit', c.unit)] : []),
-        ...(c.diff !== undefined ? [atom('diff', String(c.diff))] : []),
-        atom('scope', c.scope || 'public')
-      )
-    )
-  }
-  for (const d of (wm.doubts ?? []).slice(0, 3)) {
-    wires.push(
-      wire(
-        d.id,
-        'wm.doubt',
-        str('summary', d.summary || `${d.spanLabel || ''} ${(d.candidates ?? []).join(' ')}`.trim()),
-        str('spanLabel', d.spanLabel || ''),
-        atom('kind', d.kind || 'ambiguity'),
-        str('reason', d.reason || '')
-      )
-    )
-  }
-  for (const n of (wm.nothings ?? []).slice(0, 3)) {
-    wires.push(
-      wire(
-        n.id,
-        'wm.nothing',
-        str('summary', n.summary || n.spanLabel || ''),
-        str('spanLabel', n.spanLabel || ''),
-        atom('reason', n.reason || 'no-records')
-      )
-    )
-  }
-  for (const r of (wm.referents ?? []).slice(0, 4)) {
-    wires.push(
-      wire(
-        r.id,
-        'wm.referent',
-        str('spanLabel', r.spanLabel || ''),
-        str('label', r.label || ''),
-        atom('kind', r.kind || 'told')
-      )
-    )
-  }
+
+  // Count head-noun frequency across active facts so unique head nouns ("box" vs "bag") link cleanly without colliding shared heads ("cord" vs "cord")
+  const uniqueHeadCounts = new Map()
   for (const f of wm.facts ?? []) {
+    const ownerPhrase = f.owner ?? f.subject ?? ''
+    if (!ownerPhrase || isEntityDesignator(ownerPhrase)) continue
+    const head = contentLemmas(ownerPhrase).at(-1) || ''
+    if (head) uniqueHeadCounts.set(head, (uniqueHeadCounts.get(head) ?? 0) + 1)
+  }
+
+  // 1. `@wm.offer*` (`wm.offer`)
+  const offers = wm.offers ?? []
+  const maxOfferTurn = offers.reduce((m, o) => Math.max(m, Number(o.turn ?? 0)), 0)
+  for (const o of offers) {
+    const targetRoles = (o.targets ?? []).map(t => t?.role).filter(Boolean)
+    const targetVals = (o.targets ?? []).map(t => t?.after).filter(Boolean)
+    const subjMatch = matchPhraseToLiteral([o.role, targetRoles[0]], litIndex, {uniqueHeadCounts, allowUniqueHead: true})
+    const objMatch = matchPhraseToLiteral([targetRoles[1], targetVals[0]], litIndex)
+    const predMatch = matchPhraseToLiteral([o.field], litIndex)
+    const semCat = ALLOWED_SEM_CATS.has(normKey(o.field))
+      ? normKey(o.field)
+      : normKey(o.field) === 'stay'
+        ? 'duration'
+        : 'other'
+    const firstRep = o.replacements?.[0] ?? null
+    const unitDim = unitDimensionOf({
+      scale: firstRep?.scale || '',
+      unit: firstRep?.unit || '',
+      countNoun: firstRep?.countNoun || ''
+    })
+    const anyMentioned = offers.some(off => {
+      const roles = [off.role, ...(off.targets ?? []).map(t => t?.role)].filter(Boolean)
+      return matchPhraseToLiteral(roles, litIndex, {uniqueHeadCounts, allowUniqueHead: true}).pos >= 0
+    })
+    const qRole =
+      subjMatch.pos >= 0 || objMatch.pos >= 0
+        ? 'asked'
+        : anyMentioned
+          ? 'distractor'
+          : 'asked'
+    const rank = offers.length > 1 && Number(o.turn ?? 0) < maxOfferTurn ? 'prior' : 'latest'
+
+    wires.push(
+      attachPayload(
+        wire(
+          o.id,
+          'wm.offer',
+          atom('kind', o.kind || 'replace'),
+          ref('subjRef', subjMatch.refId),
+          ref('objRef', objMatch.refId),
+          ref('predRef', predMatch.refId),
+          atom('qRole', qRole),
+          atom('semCat', semCat),
+          atom('unitDim', unitDim),
+          atom('polarity', 'pos'),
+          atom('rank', rank)
+        ),
+        o
+      )
+    )
+  }
+
+  // 2. `@wm.c*` (`wm.conclusion`)
+  const conclusions = (wm.conclusions ?? []).slice(0, 4)
+  for (const [cIdx, c] of conclusions.entries()) {
+    const subjs = Array.isArray(c.subjects) && c.subjects.length ? c.subjects : [c.subject].filter(Boolean)
+    const subjMatch = matchPhraseToLiteral([c.winner, subjs[0], c.subject], litIndex, {uniqueHeadCounts, allowUniqueHead: true})
+    const objMatch = matchPhraseToLiteral([c.runnerUp, c.object, subjs[1]], litIndex, {uniqueHeadCounts, allowUniqueHead: true})
+    const predMatch = matchPhraseToLiteral([c.rel, c.unit], litIndex)
+    const semCat = classifyConclusionSemCat(c)
+    const unitDim = unitDimensionOf({
+      unit: c.unit || '',
+      raw: isEntityDesignator(c.subject) || isEntityDesignator(c.object) ? (isEntityDesignator(c.subject) ? c.subject : c.object) : ''
+    })
+    const pol =
+      c.verdict === 'no'
+        ? 'neg'
+        : c.verdict === 'unknown' || c.verdict === 'contradiction' || c.verdict === 'conflict'
+          ? 'unknown'
+          : 'pos'
+
+    wires.push(
+      attachPayload(
+        wire(
+          c.id,
+          'wm.conclusion',
+          atom('verdict', c.verdict || 'unknown'),
+          atom('kind', c.kind || 'deductive'),
+          ref('subjRef', subjMatch.refId),
+          ref('objRef', objMatch.refId),
+          ref('predRef', predMatch.refId),
+          atom('qRole', 'asked'),
+          atom('semCat', semCat),
+          atom('unitDim', unitDim),
+          atom('polarity', pol),
+          atom('hasDiff', c.diff !== undefined ? 'true' : 'false'),
+          atom('tie', c.verdict === 'tie' ? 'true' : 'false'),
+          atom('rank', cIdx === 0 ? 'latest' : 'alt'),
+          atom('scope', c.scope || 'public')
+        ),
+        c
+      )
+    )
+  }
+
+  // 3. `@wm.d*` (`wm.doubt`)
+  for (const [dIdx, d] of (wm.doubts ?? []).slice(0, 3).entries()) {
+    const subjMatch = matchPhraseToLiteral([d.spanLabel], litIndex)
+    wires.push(
+      attachPayload(
+        wire(
+          d.id,
+          'wm.doubt',
+          atom('kind', d.kind || 'ambiguity'),
+          ref('subjRef', subjMatch.refId),
+          ref('objRef', 'arg.none'),
+          ref('predRef', 'arg.none'),
+          atom('qRole', 'asked'),
+          atom('semCat', 'other'),
+          atom('unitDim', 'none'),
+          atom('polarity', 'unknown'),
+          atom('rank', dIdx === 0 ? 'latest' : 'alt')
+        ),
+        d
+      )
+    )
+  }
+
+  // 4. `@wm.n*` (`wm.nothing`)
+  for (const [nIdx, n] of (wm.nothings ?? []).slice(0, 3).entries()) {
+    const subjs = Array.isArray(n.subjects) ? n.subjects : []
+    const subjMatch = matchPhraseToLiteral([subjs[0]], litIndex, {uniqueHeadCounts, allowUniqueHead: true})
+    const objMatch = matchPhraseToLiteral([subjs[1]], litIndex, {uniqueHeadCounts, allowUniqueHead: true})
+    const predMatch = matchPhraseToLiteral([n.spanLabel], litIndex)
+    wires.push(
+      attachPayload(
+        wire(
+          n.id,
+          'wm.nothing',
+          atom('reason', n.reason || 'no-records'),
+          ref('subjRef', subjMatch.refId),
+          ref('objRef', objMatch.refId),
+          ref('predRef', predMatch.refId),
+          atom('qRole', 'asked'),
+          atom('semCat', n.reason === 'incompatible-units' ? 'comparative' : 'other'),
+          atom('unitDim', 'none'),
+          atom('polarity', 'unknown'),
+          atom('rank', nIdx === 0 ? 'latest' : 'alt')
+        ),
+        n
+      )
+    )
+  }
+
+  // 5. `@wm.r*` (`wm.referent`)
+  for (const [rIdx, r] of (wm.referents ?? []).slice(0, 4).entries()) {
+    const subjMatch = matchPhraseToLiteral([r.spanLabel], litIndex)
+    const objMatch = matchPhraseToLiteral([r.label], litIndex)
+    wires.push(
+      attachPayload(
+        wire(
+          r.id,
+          'wm.referent',
+          atom('kind', r.kind || 'told'),
+          ref('subjRef', subjMatch.refId),
+          ref('objRef', objMatch.refId),
+          ref('predRef', 'arg.none'),
+          atom('qRole', isQueryOrCmd ? 'asked' : 'subject'),
+          atom('semCat', r.kind === 'public.place' ? 'place' : 'other'),
+          atom('unitDim', 'none'),
+          atom('polarity', 'pos'),
+          atom('rank', rIdx === 0 ? 'latest' : 'alt')
+        ),
+        r
+      )
+    )
+  }
+
+  // 6. `@wm.f*` (`wm.fact`) — pre-match all facts to assign `qRole` (`target_a` vs `target_b` vs `asked` vs `distractor` vs `setup`)
+  const rawFacts = wm.facts ?? []
+  const preMatchedFacts = rawFacts.map(f => {
     const owner = f.owner ?? f.subject ?? ''
     const field = f.field ?? f.relation ?? ''
     const aliases = Array.isArray(f.aliases) ? f.aliases.filter(Boolean) : []
+    const subjMatch = matchPhraseToLiteral([owner, f.subject, ...aliases], litIndex, {
+      uniqueHeadCounts,
+      allowUniqueHead: !f.candidate
+    })
+    const objMatch = matchPhraseToLiteral([f.value, f.prop], litIndex, {
+      uniqueHeadCounts,
+      allowUniqueHead: false
+    })
+    const predMatch = matchPhraseToLiteral([field, f.relation, f.prop, f.unit, f.countNoun], litIndex)
+    const semCat = classifyFactSemCat(f, kb)
+    const hasDesigEndpoint =
+      f.numValue === undefined &&
+      (!f.unit || f.unit === '') &&
+      (isEntityDesignator(owner) || isEntityDesignator(f.subject) || isEntityDesignator(f.value))
+    const unitDim = unitDimensionOf({
+      scale: f.scale || '',
+      unit: f.unit || '',
+      countNoun: f.countNoun || '',
+      isDesignator: hasDesigEndpoint
+    })
+    const entityPos = subjMatch.pos >= 0 ? subjMatch.pos : objMatch.pos
+    const entityRefKey = subjMatch.refId !== 'arg.none' ? subjMatch.refId : objMatch.refId
+    return {f, owner, field, subjMatch, objMatch, predMatch, semCat, unitDim, entityPos, entityRefKey}
+  })
+
+  // Distinct matched entity positions in query/imperative turns determine `target_a` (earlier entity) vs `target_b` (later entity)!
+  const distinctQueryEntityRefs = []
+  if (isQueryOrCmd) {
+    const allMatched = preMatchedFacts.filter(
+      m => !m.f.candidate && m.entityPos >= 0 && m.entityRefKey !== 'arg.none'
+    )
+    const toldMatched = allMatched.filter(m => m.f.origin === 'told')
+    const sortedHits = (toldMatched.length ? toldMatched : allMatched).sort((a, b) => a.entityPos - b.entityPos)
+    for (const h of sortedHits) {
+      if (!distinctQueryEntityRefs.some(x => x.refId === h.entityRefKey)) {
+        distinctQueryEntityRefs.push({refId: h.entityRefKey, pos: h.entityPos})
+      }
+    }
+  }
+
+  // Group max-turn by `(ownerKey, semCat, isCandidate)` for turn-index-invariant `rank` (`latest` vs `prior` vs `alt`)
+  const slotMaxTurn = new Map()
+  const slotSeenCount = new Map()
+  for (const m of preMatchedFacts) {
+    const gk = `${normKey(m.owner)}|${m.semCat}|${Boolean(m.f.candidate)}`
+    const t = Number(m.f.turn ?? 0)
+    if (!slotMaxTurn.has(gk) || t > slotMaxTurn.get(gk)) slotMaxTurn.set(gk, t)
+  }
+
+  const partLowWords = (litIndex.words ?? []).map(normKey)
+  const hasFirstPersonInQuery = isQueryOrCmd && partLowWords.some(w => FIRST_PERSON.has(w))
+
+  for (const m of preMatchedFacts) {
+    const {f, owner, field, subjMatch, objMatch, predMatch, semCat, unitDim, entityRefKey} = m
+    let qRole = 'distractor'
+    if (!isQueryOrCmd) {
+      if (f.candidate || f.isPremiseCandidate) qRole = 'setup'
+      else if (subjMatch.pos >= 0) qRole = 'subject'
+      else if (objMatch.pos >= 0) qRole = 'object'
+      else qRole = 'distractor'
+    } else if (distinctQueryEntityRefs.length >= 2) {
+      if (entityRefKey === distinctQueryEntityRefs[0].refId) qRole = 'target_a'
+      else if (entityRefKey === distinctQueryEntityRefs[1].refId) qRole = 'target_b'
+      else if (m.entityPos >= 0) qRole = 'object'
+      else qRole = 'distractor'
+    } else if (m.entityPos >= 0) {
+      qRole = predMatch.pos >= 0 || distinctQueryEntityRefs.length === 1 ? 'asked' : subjMatch.pos >= 0 ? 'subject' : 'object'
+    } else if (hasFirstPersonInQuery && !f.role && f.subjectKey === 'user') {
+      qRole = predMatch.pos >= 0 ? 'asked' : 'subject'
+    }
+
+    const gk = `${normKey(owner)}|${semCat}|${Boolean(f.candidate)}`
+    const maxT = slotMaxTurn.get(gk) ?? 0
+    const curCount = (slotSeenCount.get(gk) ?? 0) + 1
+    slotSeenCount.set(gk, curCount)
+    const rank =
+      Number(f.turn ?? 0) < maxT
+        ? 'prior'
+        : f.origin !== 'told' && curCount > 1
+          ? 'alt'
+          : 'latest'
+
+    const ownerLow = normKey(owner)
+    const ownerKind = f.isBookingSlot || ownerLow === 'booking'
+      ? 'booking'
+      : ownerLow === 'assistant' || f.subjectKey === 'assistant'
+        ? 'assistant'
+        : !f.role && (ownerLow === 'visitor' || ownerLow === 'user' || f.subjectKey === 'user')
+          ? 'self'
+          : 'third_party'
+
+    const cleanField = normKey(field)
+    const cleanRel = normKey(f.relation || field)
+    const slotRef = KNOWN_PUBLIC_FIELDS.has(cleanField)
+      ? 'field.' + cleanField
+      : KNOWN_PUBLIC_RELS.has(cleanRel)
+        ? 'rel.' + cleanRel
+        : 'arg.none'
+
+    const pol = f.polarity === 'neg' ? 'neg' : 'pos'
+    const quant = ['all', 'most', 'likely', 'even', 'some', 'rarely', 'never'].includes(f.quantifier)
+      ? f.quantifier
+      : 'all'
+
     wires.push(
-      wire(
-        f.id,
-        'wm.fact',
-        str('summary', f.summary || [owner, ...aliases, field, f.value, f.unit].filter(Boolean).join(' ')),
-        str('owner', owner),
-        ...aliases.map(a => str('aliases', a)),
-        str('field', field),
-        str('subject', f.subject || owner),
-        str('relation', f.relation || field),
-        str('value', f.value || ''),
-        ...(f.unit ? [str('unit', f.unit)] : []),
-        atom('origin', f.origin || 'told')
+      attachPayload(
+        wire(
+          f.id,
+          'wm.fact',
+          ref('subjRef', subjMatch.refId),
+          ref('objRef', objMatch.refId),
+          ref('predRef', predMatch.refId),
+          ref('slotRef', slotRef),
+          atom('qRole', qRole),
+          atom('semCat', semCat),
+          atom('unitDim', unitDim),
+          atom('polarity', pol),
+          atom('quantifier', quant),
+          atom('ownerKind', ownerKind),
+          atom('isCandidate', f.candidate || f.isPremiseCandidate ? 'true' : 'false'),
+          atom('rank', rank),
+          atom('origin', f.origin || 'told')
+        ),
+        f
       )
     )
   }
+
   return wires
 }
 
-export function summarizeWorkingMemory(wm) {
+export function summarizeWorkingMemory(wm, partReading = []) {
   if (!wm) return []
   const out = []
+  const sentenceAct = detectSentenceAct(partReading)
+  const hasDesig = partHasEntityDesignator(partReading)
+  const clauseCount = Math.min(extractReadingClauses(partReading).length, 6)
+  out.push(
+    wire(
+      'part.meta',
+      'inferred.summary',
+      atom('kind', 'frame'),
+      atom('sentenceAct', sentenceAct),
+      atom('hasDesignator', hasDesig ? 'true' : 'false'),
+      atom('clauseCount', String(clauseCount))
+    )
+  )
   const firstConc = (wm.conclusions ?? [])[0]
   if (firstConc) {
     out.push(
@@ -2140,7 +2703,7 @@ export async function buildWorkingMemory({
   const orderedDoubts = deterministicSortAndAssignIds(wm.doubts ?? [], 'wm.d', doubtSemanticKey, partSalt)
   const orderedOffers = deterministicSortAndAssignIds(wm.offers ?? [], 'wm.offer', offerSemanticKey, partSalt)
   const orderedFacts = deterministicSortAndAssignIds(cappedFacts, 'wm.f', factSemanticKey, partSalt)
-  const orderedPreparedFacts = orderedFacts.filter(f => Boolean(f.candidate))
+  const orderedPreparedFacts = orderedFacts.filter(f => Boolean(f.candidate && !f.isPremiseCandidate))
 
   // Explicit bidirectional mapping between temporary per-part `@wm.offer*` refs and stable `sessionState` `offerId`s (Astra §2)
   const offerIdByWmRef = {}
@@ -2163,8 +2726,9 @@ export async function buildWorkingMemory({
     preparedFacts: Object.freeze(orderedPreparedFacts)
   }
 
-  const selectableWires = buildSelectableWorkingMemoryWires(wm)
-  const summaryWires = summarizeWorkingMemory(wm)
+  const partInput = buildPartInputWires(partReading)
+  const selectableWires = buildSelectableWorkingMemoryWires(wm, {partReading, partInput, kb})
+  const summaryWires = summarizeWorkingMemory(wm, partReading)
 
   function knowledgeFacts() {
     return (wm.facts ?? [])

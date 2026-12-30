@@ -2,8 +2,8 @@
 // Supports unit conversion (e.g. weeks <-> days, hours <-> minutes, km <-> m) while preserving
 // exact surface units when quantities share the same unit (e.g. "two nights" vs "five nights" -> "by three nights").
 
-import {NUMBER_WORDS} from './grammar.mjs'
-import {CURRENCY_LEXICON} from './lexicon.mjs'
+import {CLOSED_CLASS_WORDS, LEADING_ART, NUMBER_WORDS} from './grammar.mjs'
+import {CURRENCY_LEXICON, MONTH_TERMS, WEEKDAY_TERMS} from './lexicon.mjs'
 
 export const UNIT_TABLE = Object.freeze({
   second: {unit: 'second', plural: 'seconds', scale: 'duration', baseUnit: 'day', factor: 1 / 86400},
@@ -322,9 +322,68 @@ export function formatClockMinutes(totalMinutes, {use12h = false, zeroPaddedHour
   return `${hh}:${mm}`
 }
 
+export function parseEntityDesignator(raw) {
+  const clean = String(raw ?? '')
+    .trim()
+    .replace(/^[.,;:!?()[\]{}"'“”‘’]+|[.,;:!?()[\]{}"'“”‘’]+$/g, '')
+    .trim()
+  if (!clean) return null
+  const rawToks = clean.split(/\s+/).filter(Boolean)
+  const toks = [...rawToks]
+  while (toks.length > 2 && LEADING_ART.has(toks[0].toLowerCase())) {
+    toks.shift()
+  }
+  if (toks.length < 2 || toks.length > 3) return null
+  const idxTok = toks.at(-1)
+  const idxLow = idxTok.toLowerCase()
+  if (idxLow === 'am' || idxLow === 'pm') return null
+  const isDigitIndex = /^\d{1,4}$/.test(idxTok)
+  const isCodeIndex = /^[A-Z]\d{0,3}$/.test(idxTok)
+  if (!isDigitIndex && !isCodeIndex) return null
+
+  const headToks = toks.slice(0, -1)
+  for (const ht of headToks) {
+    const low = ht.toLowerCase()
+    if (!/^[a-z][\p{L}-]{1,}$/iu.test(ht)) return null
+    if (CLOSED_CLASS_WORDS.has(low)) return null
+    if (MONTH_TERMS.has(low) || WEEKDAY_TERMS.has(low)) return null
+    if (lookupUnit(low) || Object.hasOwn(CURRENCY_LEXICON, low)) return null
+    if (low === 'aged' || parseNumberToken(low) !== null) return null
+  }
+  const head = headToks.join(' ')
+  return {
+    head,
+    index: idxTok,
+    label: `${head} ${idxTok}`,
+    unitDim: 'designator'
+  }
+}
+
+export function isEntityDesignator(raw) {
+  return parseEntityDesignator(raw) !== null
+}
+
+const PHYSICAL_UNIT_DIMS = new Set(['duration', 'length', 'mass', 'volume', 'speed', 'temperature', 'age'])
+
+export function unitDimensionOf({scale = '', unit = '', raw = '', countNoun = '', isDesignator = false} = {}) {
+  if (isDesignator || (raw && isEntityDesignator(raw))) return 'designator'
+  const sc = String(scale ?? '').trim().toLowerCase()
+  const un = String(unit ?? '').trim().toLowerCase()
+  if (sc === 'clock' || un === 'clock') return 'clock'
+  if (sc === 'money' || (un && (lookupUnit(un)?.scale === 'money' || Object.hasOwn(CURRENCY_LEXICON, un)))) {
+    return 'currency'
+  }
+  if (PHYSICAL_UNIT_DIMS.has(sc)) return sc
+  const uInfo = un ? lookupUnit(un) : null
+  if (uInfo && PHYSICAL_UNIT_DIMS.has(uInfo.scale)) return uInfo.scale
+  if (sc === 'amount' || sc.startsWith('count:') || countNoun || (un && !uInfo)) return 'count'
+  return 'none'
+}
+
 export function parseQuantityPhrase(raw) {
   const s = String(raw ?? '').trim()
   if (!s) return null
+  if (isEntityDesignator(s)) return null
 
   // Prefix currency symbol ("$20", "€12.50", "£45")
   const symMatch = s.replace(/[.,;!?]+$/g, '').match(/^([€$£])\s*(\d+(?:\.\d+)?)$/)

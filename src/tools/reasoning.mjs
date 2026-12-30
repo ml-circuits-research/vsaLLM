@@ -20,10 +20,21 @@ import {
   inferKinshipClosure,
   lookupSpatialRelation,
   parseSpatialComplement,
-  inferSpatialClosure
+  inferSpatialClosure,
+  GENERIC_RULE_HEAD_NOUNS,
+  SELF_OP_ARITHMETIC_CUES,
+  isFramingOrShellNoun
 } from '../kb/lexicon.mjs'
 import {ANAPHOR_WORDS, WH_WORDS} from '../kb/grammar.mjs'
-import {projectFactsAsPremises} from './session-facts.mjs'
+import {
+  detectSentenceAct,
+  extractConjunctiveRulesFromReading,
+  extractEmbeddedKinshipRelations,
+  extractFramingAndRelationalTarget
+} from '../cognitive/reading.mjs'
+import {spans} from '../vsa/words.mjs'
+import {get} from '../vsa/wires.mjs'
+import {projectFactsAsPremises, activeSessionFacts} from './session-facts.mjs'
 
 export const WEIGHT_VALUES = Object.freeze({
   all: 1.0,
@@ -145,7 +156,9 @@ function premiseKeyOf(p) {
     p.weight ?? 1,
     normalizeTerm(p.subject ?? ''),
     normalizeTerm(p.object ?? ''),
-    normalizeTerm(p.prop ?? '')
+    normalizeTerm(p.prop ?? ''),
+    Array.isArray(p.antecedents) ? p.antecedents.map(normalizeTerm).sort().join('&') : '',
+    normalizeTerm(p.targetEntity ?? '')
   ].join('|')
 }
 
@@ -178,6 +191,47 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
   const polarity = weightInfo.label === 'never' ? -1 : mod.polarity
   const scope = {...(args.scope ?? rs.scope ?? {mode: 'world', agent: null, anchor: null})}
   const isDefault = scope.mode === 'default_rule' || weightInfo.label === 'most' || weightInfo.label === 'likely'
+
+  // Detect explicit or inline conjunctive antecedents ("All green, cold things are red", `subject="green", prop="cold"`)
+  let antecedents = null
+  if (Array.isArray(args.antecedents) && args.antecedents.length >= 1) {
+    antecedents = [
+      ...new Set(
+        args.antecedents
+          .map(a => canonicalTerm(String(a ?? '').trim(), cs?.terms))
+          .filter(Boolean)
+      )
+    ]
+  } else if (
+    (rel === 'has_prop' || rel === 'implies' || rel === 'is_a') &&
+    /,|\s+and\s+/i.test(cleanSubjDisplay)
+  ) {
+    let coreSubj = cleanSubjDisplay.replace(/^(?:all|every|each|any|no)\s+/i, '').trim()
+    const toks = coreSubj.split(/\s+/)
+    if (toks.length >= 2 && GENERIC_RULE_HEAD_NOUNS.has(toks.at(-1).toLowerCase())) {
+      coreSubj = toks.slice(0, -1).join(' ')
+    }
+    const splitAnts = coreSubj
+      .split(/\s*(?:,|\band\b)\s*/i)
+      .map(a => canonicalTerm(a.trim(), cs?.terms))
+      .filter(Boolean)
+    if (splitAnts.length >= 2) antecedents = [...new Set(splitAnts)]
+  } else if (
+    (rel === 'implies' || rel === 'has_prop') &&
+    rawProp &&
+    !comp &&
+    !lookupKinshipTerm(rawProp) &&
+    !lookupSpatialRelation(rawProp) &&
+    !['age', 'before', 'after', 'directed', 'one_way', 'kinship', 'spatial'].includes(rawProp.toLowerCase()) &&
+    !/^[A-Z]/.test(cleanSubjDisplay)
+  ) {
+    const a1 = canonicalTerm(stripGenericRuleSubject(cleanSubjDisplay), cs?.terms)
+    const a2 = canonicalTerm(rawProp, cs?.terms)
+    if (a1 && a2 && a1 !== a2) antecedents = [a1, a2]
+  }
+
+  const targetEntity = args.targetEntity ? canonicalTerm(String(args.targetEntity).trim(), cs?.terms) : null
+
   const premise = {
     id: 'p' + rs.nextId,
     rel,
@@ -191,6 +245,8 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
     rawSubject: cleanSubjDisplay,
     object,
     rawObject: cleanObjDisplay,
+    ...(antecedents?.length ? {antecedents} : {}),
+    ...(targetEntity ? {targetEntity, rawTargetEntity: String(args.targetEntity).trim()} : {}),
     ...(comp
       ? {
           prop: comp.label || rawProp,
@@ -199,7 +255,7 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
           compDir: comp.sign,
           compSignByAxis: comp.signByAxis
         }
-      : rawProp
+      : rawProp && !antecedents
         ? {prop: canonicalTerm(rawProp, cs?.terms) || rawProp}
         : {}),
     scope,
@@ -326,12 +382,26 @@ function resolveDisplayTerm(canon, rawFallback = '', facts = null, cs = null) {
   return rawClean || canon || ''
 }
 
+function stripGenericRuleSubject(raw) {
+  const s = String(raw ?? '').replace(/^(?:all|every|each|any|no|the|a|an)\s+/i, '').trim()
+  const toks = s.split(/\s+/).filter(Boolean)
+  if (toks.length >= 2 && GENERIC_RULE_HEAD_NOUNS.has(toks.at(-1).toLowerCase())) {
+    return toks.slice(0, -1).join(' ')
+  }
+  return s
+}
+
 function edgeText(f) {
   const neg = f.polarity < 0
   const rel = f.rel
   const s = f.rawSubject || f.subject
   const o = f.rawObject || f.object
   const tag = `[${f.origin === 'commonsense' ? f.source || 'commonsense' : f.origin}]`
+  if (Array.isArray(f.antecedents) && f.antecedents.length >= 2) {
+    const antLabel = f.antecedents.join(' and ')
+    const targetPrefix = f.rawTargetEntity || f.targetEntity ? `${f.rawTargetEntity || f.targetEntity}: ` : 'all '
+    return `${targetPrefix}${antLabel} -> ${neg ? 'not ' : ''}${o} ${tag}`
+  }
   if (f.deontic === 'must') return `${s} must ${o} ${tag}`
   if (f.deontic === 'may') return `${s} may ${o} ${tag}`
   if (f.deontic === 'must_not') return `${s} must not ${o} ${tag}`
@@ -1090,10 +1160,148 @@ function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = 
   return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, prop: qComp.label, steps: [], sources: []}
 }
 
+// Forward-chaining Horn-clause property & conjunctive-rule closure for entity `s` (`All green, cold things are red`, `If X is big and furry then X is nice`).
+function deriveForwardRuleFacts(s, ancestors, facts, cs, maxRounds = 6) {
+  const knownPos = new Map() // canonProp -> { polarity: 1, dist, tier, universal, isDefault, path }
+  const derivedEdges = [] // { rel, object, polarity, weight, tier, dist, isDefault, universal, path }
+
+  for (const anc of ancestors) {
+    knownPos.set(anc.term, {
+      polarity: 1,
+      dist: anc.dist,
+      tier: anc.tier,
+      universal: anc.universal,
+      isDefault: false,
+      path: anc.path
+    })
+    for (const e of facts.sessionFacts) {
+      if (e.scope?.mode === 'believe' || (Array.isArray(e.antecedents) && e.antecedents.length >= 2)) continue
+      if (e.targetEntity && !sameTerm(e.targetEntity, s, cs)) continue
+      if (!sameTerm(e.subject, anc.term, cs)) continue
+      if (e.rel === 'has_prop' || e.rel === 'is_a') {
+        const objCanon = canonicalTerm(e.object, cs?.terms)
+        if (!objCanon) continue
+        const universal = anc.universal && isUniversalEdge(e)
+        const nextDist = anc.dist + 1
+        const nextTier = Math.min(anc.tier, TIER_RANK[e.origin] ?? 1)
+        const nextPath = [...anc.path, e]
+        if (e.polarity > 0 && universal && !knownPos.has(objCanon)) {
+          knownPos.set(objCanon, {
+            polarity: 1,
+            dist: nextDist,
+            tier: nextTier,
+            universal,
+            isDefault: Boolean(e.isDefault),
+            path: nextPath
+          })
+        }
+      }
+    }
+  }
+
+  const ruleEdges = facts.sessionFacts.filter(e => {
+    if (e.scope?.mode === 'believe') return false
+    if (Array.isArray(e.antecedents) && e.antecedents.length >= 1) return true
+    if (!['has_prop', 'implies', 'is_a', 'capable_of'].includes(e.rel)) return false
+    // A single-antecedent rule has a non-entity property/category subject ("green", "green things", "cold things")
+    return !sameTerm(e.subject, s, cs)
+  })
+
+  if (!ruleEdges.length) return derivedEdges
+
+  const firedRuleIds = new Set()
+  for (let round = 0; round < maxRounds; round++) {
+    let changed = false
+    for (const rule of ruleEdges) {
+      const ruleKey = rule.id || rule.key || `${rule.rel}|${rule.subject}|${rule.object}|${rule.polarity}`
+      if (firedRuleIds.has(ruleKey)) continue
+      if (rule.targetEntity && !sameTerm(rule.targetEntity, s, cs)) continue
+
+      let reqAntecedents = []
+      if (Array.isArray(rule.antecedents) && rule.antecedents.length >= 1) {
+        reqAntecedents = rule.antecedents.map(a => canonicalTerm(a, cs?.terms)).filter(Boolean)
+      } else {
+        const strippedSubj = stripGenericRuleSubject(rule.rawSubject || rule.subject)
+        const antCanon = canonicalTerm(strippedSubj, cs?.terms)
+        if (antCanon) reqAntecedents = [antCanon]
+      }
+      if (!reqAntecedents.length) continue
+
+      const matchedEntries = []
+      let allSatisfied = true
+      for (const ant of reqAntecedents) {
+        let hit = knownPos.get(ant)
+        if (!hit) {
+          for (const [kp, val] of knownPos.entries()) {
+            if (sameTerm(kp, ant, cs)) {
+              hit = val
+              break
+            }
+          }
+        }
+        if (!hit) {
+          allSatisfied = false
+          break
+        }
+        matchedEntries.push(hit)
+      }
+      if (!allSatisfied) continue
+
+      firedRuleIds.add(ruleKey)
+      const objCanon = canonicalTerm(rule.object, cs?.terms)
+      if (!objCanon) continue
+      const universal = matchedEntries.every(m => m.universal) && isUniversalEdge(rule)
+      const maxDist = Math.max(...matchedEntries.map(m => m.dist)) + 1
+      const minTier = Math.min(...matchedEntries.map(m => m.tier), TIER_RANK[rule.origin] ?? 3)
+      const isDefault = matchedEntries.some(m => m.isDefault) || Boolean(rule.isDefault)
+      const mergedPath = []
+      const seenStep = new Set()
+      for (const m of matchedEntries) {
+        for (const st of m.path) {
+          const sk = st.id || st.key || JSON.stringify(st)
+          if (!seenStep.has(sk)) {
+            seenStep.add(sk)
+            mergedPath.push(st)
+          }
+        }
+      }
+      mergedPath.push(rule)
+
+      const outRel = rule.rel === 'implies' ? 'has_prop' : rule.rel
+      derivedEdges.push({
+        rel: outRel,
+        object: objCanon,
+        polarity: rule.polarity,
+        weight: rule.weight ?? 1,
+        tier: minTier,
+        dist: maxDist,
+        isDefault,
+        universal,
+        path: mergedPath
+      })
+      if (rule.polarity > 0 && universal && (outRel === 'has_prop' || outRel === 'is_a') && !knownPos.has(objCanon)) {
+        knownPos.set(objCanon, {
+          polarity: 1,
+          dist: maxDist,
+          tier: minTier,
+          universal,
+          isDefault,
+          path: mergedPath
+        })
+        changed = true
+      }
+    }
+    if (!changed) break
+  }
+
+  return derivedEdges
+}
+
 function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false) {
   const s = canonicalTerm(subject, cs?.terms)
   const o = canonicalTerm(object, cs?.terms)
   const ancestors = getAncestors(s, facts, cs, 6)
+  const forwardDerived = deriveForwardRuleFacts(s, ancestors, facts, cs)
   const sessionNamedOnly = facts.sessionFacts.some(f => sameTerm(f.subject, s, cs)) && !cs.hasTerm(s)
   const isGeoPlace = ancestors.some(a => GEO_KINDS.has(a.term))
 
@@ -1180,21 +1388,42 @@ function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false) {
     return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, steps: [], sources: []}
   }
 
+  const hasExplicitPositiveRuleDerivation = forwardDerived.some(
+    d => (d.rel === rel || (rel === 'has_prop' && d.rel === 'is_a')) && d.polarity > 0 && d.universal && sameTerm(d.object, o, cs)
+  )
+
   const candidates = []
   const partialCandidates = []
   for (const anc of ancestors) {
     for (const e of getAllEdgesFor(anc.term, rel, facts, cs)) {
+      // Skip multi-antecedent conjunctive rules during single-ancestor lookup (evaluated strictly via `forwardDerived`!)
+      if (Array.isArray(e.antecedents) && e.antecedents.length >= 2) continue
+      if (e.targetEntity && !sameTerm(e.targetEntity, s, cs)) continue
       const eObj = canonicalTerm(e.object, cs?.terms)
       const isPartial = !anc.universal || NON_UNIVERSAL_WEIGHTS.has(e.weightLabel)
       if (sameTerm(eObj, o, cs)) {
         const cand = {polarity: e.polarity, weight: e.weight ?? 1, tier: TIER_RANK[e.origin] ?? 1, dist: anc.dist, isDefault: Boolean(e.isDefault), path: [...anc.path, e]}
         if (isPartial) partialCandidates.push(cand)
         else candidates.push(cand)
-      } else if (e.polarity > 0 && mutuallyExclusive(eObj, o, cs)) {
-        const cand = {polarity: -1, weight: e.weight ?? 1, tier: TIER_RANK[e.origin] ?? 1, dist: anc.dist, isDefault: Boolean(e.isDefault), excludedBy: eObj, path: [...anc.path, e]}
+      } else if (e.polarity > 0 && !hasExplicitPositiveRuleDerivation && mutuallyExclusive(eObj, o, cs)) {
+        // Mutual exclusion (e.g. green != red) is a default world heuristic; never overrides an explicit universal session rule (`All green, cold things are red`)!
+        const cand = {polarity: -1, weight: e.weight ?? 1, tier: TIER_RANK[e.origin] ?? 1, dist: anc.dist + 2, isDefault: true, excludedBy: eObj, path: [...anc.path, e]}
         if (isPartial) partialCandidates.push(cand)
         else candidates.push(cand)
       }
+    }
+  }
+
+  for (const d of forwardDerived) {
+    if (d.rel !== rel && !(rel === 'has_prop' && d.rel === 'is_a')) continue
+    if (sameTerm(d.object, o, cs)) {
+      const cand = {polarity: d.polarity, weight: d.weight, tier: d.tier, dist: d.dist, isDefault: d.isDefault, path: d.path}
+      if (!d.universal) partialCandidates.push(cand)
+      else candidates.push(cand)
+    } else if (d.polarity > 0 && !hasExplicitPositiveRuleDerivation && mutuallyExclusive(d.object, o, cs)) {
+      const cand = {polarity: -1, weight: d.weight, tier: d.tier, dist: d.dist + 2, isDefault: true, excludedBy: d.object, path: d.path}
+      if (!d.universal) partialCandidates.push(cand)
+      else candidates.push(cand)
     }
   }
 
@@ -1515,10 +1744,342 @@ function solveAntonym(subject, object, facts, cs, isWhQuestion = false) {
   return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'antonym_of', subject: s, object: o, steps: [], sources: [...sources]}
 }
 
+function collectLiveEntityTerms(reasonState, sessionState, cs) {
+  const rs = ensureReasonState(reasonState)
+  const terms = new Set()
+  const add = raw => {
+    const clean = String(raw ?? '').replace(/^(?:the|a|an)\s+/i, '').trim()
+    if (!clean) return
+    terms.add(clean.toLowerCase())
+    const canon = canonicalTerm(clean, cs?.terms)
+    if (canon) terms.add(canon)
+  }
+  for (const p of rs.premises) {
+    if (!p || p.retracted) continue
+    add(p.rawSubject || p.subject)
+    add(p.rawObject || p.object)
+    if (p.rawTargetEntity || p.targetEntity) add(p.rawTargetEntity || p.targetEntity)
+  }
+  for (const f of activeSessionFacts(sessionState).values()) {
+    if (f.role) add(f.role)
+    for (const a of f.aliases ?? []) add(a)
+    if (f.value) add(f.value)
+  }
+  return terms
+}
+
+// Review 79 & 81 clause-grounded parameter resolution inside `tool.reason-assert`
+// (conjunctive antecedents, embedded NP kinship, and relational shell nouns).
+export function resolveReasonAssertFromClause({
+  rel,
+  polarity,
+  weight,
+  subject,
+  object,
+  prop,
+  reading = [],
+  reasonState = null,
+  sessionState = null,
+  cs = emptyCommonsense()
+}) {
+  const resolutions = []
+  let resolvedRel = rel
+  let resolvedPolarity = polarity
+  let resolvedWeight = weight
+  let resolvedSubject = String(subject ?? '').trim()
+  let resolvedObject = String(object ?? '').trim()
+  let resolvedProp = String(prop ?? '').trim()
+  let antecedents = null
+  let targetEntity = null
+
+  if (!Array.isArray(reading) || !reading.length) {
+    return {
+      rel: resolvedRel,
+      polarity: resolvedPolarity,
+      weight: resolvedWeight,
+      subject: resolvedSubject,
+      object: resolvedObject,
+      prop: resolvedProp,
+      antecedents,
+      targetEntity,
+      resolutions
+    }
+  }
+
+  // 1. Conjunctive / conditional rule antecedent recovery ("All green, cold things are red.", "If X is big and furry then X is nice.")
+  const conjRules = extractConjunctiveRulesFromReading(reading)
+  if (conjRules.length) {
+    const subjLooksSpecificProper =
+      Boolean(resolvedSubject) &&
+      /^[A-Z][\p{L}'-]+$/u.test(resolvedSubject) &&
+      !isFramingOrShellNoun(resolvedSubject)
+    const matchedRule = conjRules.find(
+      r =>
+        resolvedObject &&
+        sameTerm(r.consequent, resolvedObject, cs) &&
+        (!subjLooksSpecificProper || (r.targetEntity && sameTerm(r.targetEntity, resolvedSubject, cs)))
+    ) || null
+    if (matchedRule && matchedRule.antecedents?.length >= 2) {
+      antecedents = [...matchedRule.antecedents]
+      targetEntity = matchedRule.targetEntity || null
+      const joinedAnt = matchedRule.antecedents.join(', ')
+      const cleanSubj = stripGenericRuleSubject(resolvedSubject).toLowerCase()
+      if (!cleanSubj || cleanSubj !== joinedAnt.toLowerCase()) {
+        resolutions.push({
+          slot: 'subject',
+          from: resolvedSubject,
+          to: joinedAnt,
+          evidence: 'strong:conjunctive-rule-antecedents'
+        })
+        resolvedSubject = joinedAnt
+      }
+      if (!resolvedObject || isFramingOrShellNoun(resolvedObject)) {
+        resolutions.push({
+          slot: 'object',
+          from: resolvedObject,
+          to: matchedRule.consequent,
+          evidence: 'strong:conjunctive-rule-consequent'
+        })
+        resolvedObject = matchedRule.consequent
+      }
+      if (matchedRule.polarity === 'neg' && stripPrefix(resolvedPolarity, 'mod.') === 'pos') {
+        resolvedPolarity = 'mod.neg'
+      }
+    }
+  }
+
+  // 2. Embedded NP kinship triple normalization ("Ashley's daughter, Lillian, asked...")
+  if (!antecedents) {
+    const embKin = extractEmbeddedKinshipRelations(reading)
+    if (embKin.length) {
+      const hitKin =
+        embKin.find(
+          k =>
+            (sameTerm(k.subject, resolvedSubject, cs) && sameTerm(k.object, resolvedObject, cs)) ||
+            (sameTerm(k.subject, resolvedObject, cs) && sameTerm(k.object, resolvedSubject, cs)) ||
+            (resolvedSubject.toLowerCase().includes(k.object.toLowerCase()) && sameTerm(k.subject, resolvedObject, cs)) ||
+            ((sameTerm(k.subject, resolvedSubject, cs) || sameTerm(k.object, resolvedSubject, cs)) &&
+              lookupKinshipTerm(resolvedObject)?.word === k.kinTerm)
+        ) || (embKin.length === 1 && (lookupKinshipTerm(resolvedProp) || lookupKinshipTerm(resolvedObject) || lookupKinshipTerm(resolvedSubject)) ? embKin[0] : null)
+
+      if (hitKin) {
+        if (!sameTerm(resolvedSubject, hitKin.subject, cs) || !sameTerm(resolvedObject, hitKin.object, cs) || resolvedProp.toLowerCase() !== hitKin.kinTerm) {
+          resolutions.push({
+            slot: 'kinship',
+            from: `${resolvedSubject}|${resolvedObject}|${resolvedProp}`,
+            to: `${hitKin.subject}|${hitKin.object}|${hitKin.kinTerm}`,
+            evidence: 'strong:embedded-np-kinship'
+          })
+          resolvedRel = 'rel.has_prop'
+          resolvedSubject = hitKin.subject
+          resolvedObject = hitKin.object
+          resolvedProp = hitKin.kinTerm
+        }
+      }
+    }
+  }
+
+  // 3. Framing / relational shell noun fallback on binary assertion ("There is a path between Granite and Harbor.")
+  if (!antecedents) {
+    const liveTerms = collectLiveEntityTerms(reasonState, sessionState, cs)
+    const isShell = val => {
+      const clean = String(val ?? '').replace(/^(?:the|a|an)\s+/i, '').trim().toLowerCase()
+      return !clean || ANAPHOR_WORDS.has(clean) || (isFramingOrShellNoun(clean) && !liveTerms.has(clean))
+    }
+    if (isShell(resolvedSubject) || isShell(resolvedObject)) {
+      const {relationalPair} = extractFramingAndRelationalTarget(reading)
+      if (relationalPair?.endpointA && relationalPair?.endpointB) {
+        if (isShell(resolvedSubject)) {
+          resolutions.push({
+            slot: 'subject',
+            from: resolvedSubject,
+            to: relationalPair.endpointA,
+            evidence: `strong:relational-noun-${relationalPair.pattern}`
+          })
+          resolvedSubject = relationalPair.endpointA
+        }
+        if (isShell(resolvedObject) || sameTerm(resolvedObject, resolvedSubject, cs)) {
+          const nextObj = sameTerm(resolvedSubject, relationalPair.endpointA, cs)
+            ? relationalPair.endpointB
+            : relationalPair.endpointA
+          resolutions.push({
+            slot: 'object',
+            from: resolvedObject,
+            to: nextObj,
+            evidence: `strong:relational-noun-${relationalPair.pattern}`
+          })
+          resolvedObject = nextObj
+        }
+      }
+    }
+  }
+
+  return {
+    rel: resolvedRel,
+    polarity: resolvedPolarity,
+    weight: resolvedWeight,
+    subject: resolvedSubject,
+    object: resolvedObject,
+    prop: resolvedProp,
+    antecedents,
+    targetEntity,
+    resolutions
+  }
+}
+
+// Review 79 & 81 framing & relational-noun parameter resolution inside `tool.reason-query`.
+export function resolveReasonQueryFromClause({
+  op,
+  rel,
+  subject,
+  object,
+  prop,
+  reading = [],
+  reasonState = null,
+  sessionState = null,
+  cs = emptyCommonsense()
+}) {
+  const resolutions = []
+  let resolvedRel = rel
+  let resolvedSubject = String(subject ?? '').trim()
+  let resolvedObject = String(object ?? '').trim()
+  let resolvedProp = String(prop ?? '').trim()
+  let queryNegated = false
+
+  if (!Array.isArray(reading) || !reading.length) {
+    return {op, rel: resolvedRel, subject: resolvedSubject, object: resolvedObject, prop: resolvedProp, queryNegated, resolutions}
+  }
+
+  const liveTerms = collectLiveEntityTerms(reasonState, sessionState, cs)
+  const matchesLive = val => {
+    const clean = String(val ?? '').replace(/^(?:the|a|an)\s+/i, '').trim().toLowerCase()
+    if (!clean) return false
+    const canon = canonicalTerm(clean, cs?.terms)
+    return liveTerms.has(clean) || (canon ? liveTerms.has(canon) : false)
+  }
+  const isFramingOrInvalid = val => {
+    const clean = String(val ?? '').replace(/^(?:the|a|an|those|these|this|that)\s+/i, '').trim().toLowerCase()
+    if (!clean) return true
+    if (ANAPHOR_WORDS.has(clean) || WH_WORDS.has(clean)) return true
+    if (isFramingOrShellNoun(clean) && !matchesLive(clean)) return true
+    return false
+  }
+
+  const {relationalPair, embeddedClaim} = extractFramingAndRelationalTarget(reading)
+
+  // 1. Meta-framing embedded target claim ("Based only on those facts and rules, is it true, false, or unknown that: Gary is red.")
+  if (embeddedClaim?.subject) {
+    queryNegated = Boolean(embeddedClaim.isTruthFrame && embeddedClaim.negated)
+    const subjBad =
+      isFramingOrInvalid(resolvedSubject) ||
+      (isFramingOrShellNoun(resolvedSubject) && !sameTerm(resolvedSubject, embeddedClaim.subject, cs))
+    if (subjBad) {
+      resolutions.push({
+        slot: 'subject',
+        from: resolvedSubject,
+        to: embeddedClaim.subject,
+        evidence: 'strong:framing-embedded-clause-subject'
+      })
+      resolvedSubject = embeddedClaim.subject
+    }
+    if (
+      embeddedClaim.object &&
+      (isFramingOrInvalid(resolvedObject) ||
+        sameTerm(resolvedObject, resolvedSubject, cs) ||
+        (isFramingOrShellNoun(resolvedObject) && !sameTerm(resolvedObject, embeddedClaim.object, cs)))
+    ) {
+      resolutions.push({
+        slot: 'object',
+        from: resolvedObject,
+        to: embeddedClaim.object,
+        evidence: 'strong:framing-embedded-clause-object'
+      })
+      resolvedObject = embeddedClaim.object
+    }
+    if (isFramingOrShellNoun(resolvedProp) && !matchesLive(resolvedProp)) {
+      resolutions.push({
+        slot: 'prop',
+        from: resolvedProp,
+        to: '',
+        evidence: 'strong:clear-framing-prop'
+      })
+      resolvedProp = ''
+    }
+    if (embeddedClaim.hasAuxCan && stripPrefixes(resolvedRel) !== 'capable_of') {
+      resolutions.push({
+        slot: 'rel',
+        from: resolvedRel,
+        to: 'rel.capable_of',
+        evidence: 'strong:embedded-clause-modal-can'
+      })
+      resolvedRel = 'rel.capable_of'
+    }
+  }
+
+  // 2. Relational noun + `between X and Y` / `from X to Y` / `of X to Y` ("Is there a path between Granite and Estuary?")
+  if (relationalPair?.endpointA && relationalPair?.endpointB) {
+    const cleanRel = stripPrefixes(resolvedRel)
+    const needsBinaryEndpoints = [
+      'connected_to', 'more_than', 'less_than', 'before', 'after', 'same_as', 'antonym_of'
+    ].includes(cleanRel) || relationalPair.pattern === 'of-to'
+
+    if (isFramingOrInvalid(resolvedSubject)) {
+      const nextSubj =
+        resolvedObject && sameTerm(resolvedObject, relationalPair.endpointA, cs)
+          ? relationalPair.endpointB
+          : relationalPair.endpointA
+      resolutions.push({
+        slot: 'subject',
+        from: resolvedSubject,
+        to: nextSubj,
+        evidence: `strong:relational-noun-${relationalPair.pattern}`
+      })
+      resolvedSubject = nextSubj
+    }
+    if (
+      (needsBinaryEndpoints || isFramingOrInvalid(resolvedObject)) &&
+      (isFramingOrInvalid(resolvedObject) || sameTerm(resolvedObject, resolvedSubject, cs))
+    ) {
+      const nextObj = sameTerm(resolvedSubject, relationalPair.endpointA, cs)
+        ? relationalPair.endpointB
+        : relationalPair.endpointA
+      if (!sameTerm(nextObj, resolvedSubject, cs)) {
+        resolutions.push({
+          slot: 'object',
+          from: resolvedObject,
+          to: nextObj,
+          evidence: `strong:relational-noun-${relationalPair.pattern}`
+        })
+        resolvedObject = nextObj
+      }
+    }
+    if (relationalPair.pattern === 'of-to' && !resolvedProp && isFramingOrShellNoun(subject)) {
+      resolvedProp = 'kinship'
+    }
+  }
+
+  return {
+    op,
+    rel: resolvedRel,
+    subject: resolvedSubject,
+    object: resolvedObject,
+    prop: resolvedProp,
+    queryNegated,
+    resolutions
+  }
+}
+
 export function solveReasonQuery(
   reasonState,
   args,
-  {cs = emptyCommonsense(), knowledgeFacts = [], isWhQuestion = false, sessionState = null, readingWords = []} = {}
+  {
+    cs = emptyCommonsense(),
+    knowledgeFacts = [],
+    isWhQuestion = false,
+    sessionState = null,
+    readingWords = [],
+    queryNegated = false
+  } = {}
 ) {
   const op = stripPrefixes(args.op ?? 'rop.check')
   const rel = stripPrefixes(args.rel ?? 'rel.is_a')
@@ -1527,32 +2088,40 @@ export function solveReasonQuery(
   const prop = args.prop ?? ''
   const facts = collectFacts(reasonState, knowledgeFacts, cs, sessionState)
 
-  const attachCasing = res => {
+  const finalizeVerdict = res => {
     if (!res) return res
     const dispS = res.displaySubject || resolveDisplayTerm(res.subject, subject, facts, cs)
     const dispO = res.displayObject || resolveDisplayTerm(res.object, object, facts, cs)
     const casedValues = Array.isArray(res.values)
       ? res.values.map(v => resolveDisplayTerm(canonicalTerm(v, cs?.terms), v, facts, cs))
       : undefined
-    return {
+    let out = {
       ...res,
       displaySubject: dispS,
       displayObject: dispO,
       ...(casedValues ? {values: casedValues} : {})
     }
+    if (queryNegated && !out.openQuery) {
+      if (out.verdict === 'yes') {
+        out = {...out, verdict: 'no', polarity: -1, negatedClaimEvaluated: true}
+      } else if (out.verdict === 'no') {
+        out = {...out, verdict: 'yes', polarity: 1, negatedClaimEvaluated: true}
+      }
+    }
+    return out
   }
 
-  if (rel === 'connected_to') return attachCasing(solveConnected(subject, rel, object, facts, cs))
-  if (rel === 'antonym_of') return attachCasing(solveAntonym(subject, object, facts, cs, isWhQuestion))
+  if (rel === 'connected_to') return finalizeVerdict(solveConnected(subject, rel, object, facts, cs))
+  if (rel === 'antonym_of') return finalizeVerdict(solveAntonym(subject, object, facts, cs, isWhQuestion))
 
   // Check kinship & 2D spatial composition when premises + query carry kinship or spatial structure
   const kinSolved = solveKinship(subject, rel, object, prop, facts, isWhQuestion)
-  if (kinSolved) return attachCasing(kinSolved)
+  if (kinSolved) return finalizeVerdict(kinSolved)
   const spatSolved = solveSpatial(subject, rel, object, prop, facts, isWhQuestion)
-  if (spatSolved) return attachCasing(spatSolved)
+  if (spatSolved) return finalizeVerdict(spatSolved)
 
   if (rel === 'more_than' || rel === 'less_than') {
-    return attachCasing(solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion))
+    return finalizeVerdict(solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion))
   }
   // Opus §3.5: If an open WH comparative question ("Who is younger?") was routed to `has_prop` with `object: "young"/"younger"`
   // while comparative premises exist on that axis and zero named entities appear in the question, redirect cleanly to `solveComparative`!
@@ -1571,23 +2140,23 @@ export function solveReasonQuery(
           readingWords.some(w => sameTerm(w, f.subject, cs) || sameTerm(w, f.object, cs))
         ))
     ) {
-      return attachCasing(solveComparative('', 'more_than', '', object || prop, facts, cs, true))
+      return finalizeVerdict(solveComparative('', 'more_than', '', object || prop, facts, cs, true))
     }
   }
 
-  if (op === 'temporal') return attachCasing(solveTemporal(subject, rel, object, facts, cs, prop))
-  if (op === 'belief') return attachCasing(solveBelief(subject, rel, object, reasonState, facts, cs))
+  if (op === 'temporal') return finalizeVerdict(solveTemporal(subject, rel, object, facts, cs, prop))
+  if (op === 'belief') return finalizeVerdict(solveBelief(subject, rel, object, reasonState, facts, cs))
   if (op === 'deontic') {
     const s = canonicalTerm(subject, cs?.terms)
     const o = canonicalTerm(object, cs?.terms)
     const hits = facts.sessionFacts.filter(f => f.deontic && sameTerm(f.subject, s, cs) && (!o || sameTerm(f.object, o, cs)))
-    if (!hits.length) return attachCasing({verdict: 'unknown', polarity: 0, op: 'deontic', rel, subject: s, object: o, steps: [], sources: []})
+    if (!hits.length) return finalizeVerdict({verdict: 'unknown', polarity: 0, op: 'deontic', rel, subject: s, object: o, steps: [], sources: []})
     const pos = hits.some(h => h.deontic !== 'must_not')
     const neg = hits.some(h => h.deontic === 'must_not')
-    if (pos && neg) return attachCasing({verdict: 'contradiction', polarity: 0, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']})
-    return attachCasing({verdict: pos ? 'yes' : 'no', polarity: pos ? 1 : -1, deontic: hits[0].deontic, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']})
+    if (pos && neg) return finalizeVerdict({verdict: 'contradiction', polarity: 0, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']})
+    return finalizeVerdict({verdict: pos ? 'yes' : 'no', polarity: pos ? 1 : -1, deontic: hits[0].deontic, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']})
   }
-  return attachCasing({...solveDeductive(subject, rel, object, facts, cs, isWhQuestion), op})
+  return finalizeVerdict({...solveDeductive(subject, rel, object, facts, cs, isWhQuestion), op})
 }
 
 function parseClockOrDurationOperand(opnd) {
@@ -1717,6 +2286,90 @@ function formatQuantityWithEntityUnit(val, unit, fallbackCountNoun = '') {
     return `${humanizeNumber(val)} ${Math.abs(val) === 1 ? singular : fallbackCountNoun}`
   }
   return humanizeNumber(val)
+}
+
+// Refuse binding both `a` and `b` of `tool.reason-calc` to the exact same single numeric mention from a declarative
+// statement ("$12" + "12" on "Weng earns $12 an hour for babysitting.") unless explicitly triggered by a self-op request.
+export function validateReasonCalcBinding({
+  opRaw,
+  rawIdA = '',
+  rawIdB = '',
+  opA,
+  opB,
+  wireById = null,
+  reading = []
+} = {}) {
+  const op = stripPrefixes(opRaw)
+  const idA = String(rawIdA ?? '').replace(/^@/, '')
+  const idB = String(rawIdB ?? '').replace(/^@/, '')
+
+  const aIsStruct = Boolean(opA && typeof opA === 'object' && opA.isStructuredQuantity)
+  const bIsStruct = Boolean(opB && typeof opB === 'object' && opB.isStructuredQuantity)
+
+  // Two distinct structured `@v*` wires (`v1` vs `v2`) are always valid distinct tool results
+  if (aIsStruct && bIsStruct && idA !== idB) return {ok: true}
+
+  const partWords = (Array.isArray(reading) ? reading : []).flatMap(r =>
+    (r?.sourceOrder ?? []).map(o => String(o?.value ?? '')).filter(Boolean)
+  )
+  const lowWords = partWords.map(w => w.toLowerCase())
+  const sentenceAct = Array.isArray(reading) && reading.length ? detectSentenceAct(reading) : 'interrogative'
+  const hasSelfOpCue = lowWords.some(w => SELF_OP_ARITHMETIC_CUES.has(w))
+
+  // Same structured `@v1` bound to both `a` and `b` on a declarative statement without a self-op cue
+  if (aIsStruct && bIsStruct && idA === idB) {
+    if (sentenceAct === 'declarative' && !hasSelfOpCue) {
+      return {ok: false, error: 'declarative-self-operand-calc-rejected'}
+    }
+    return {ok: true}
+  }
+
+  // When both `a` and `b` come from utterance `vm.value` (`literal.*`) spans (not structured `@v*` wires):
+  if (!aIsStruct && !bIsStruct && partWords.length > 0) {
+    const wA = wireById?.get?.(idA)
+    const wB = wireById?.get?.(idB)
+    const isRegA = Boolean(wA?.slots?.some(([k]) => k === 'register'))
+    const isRegB = Boolean(wB?.slots?.some(([k]) => k === 'register'))
+    if (!isRegA && !isRegB) {
+      const txtA = wA?.type === 'vm.value' ? String(get(wA, 'text') ?? '') : String(opA ?? '')
+      const txtB = wB?.type === 'vm.value' ? String(get(wB, 'text') ?? '') : String(opB ?? '')
+      const spA = spans(partWords, txtA)
+      const spB = spans(partWords, txtB)
+
+      if (spA.length > 0 && spB.length > 0) {
+        const numericIndicesInSpan = ([from, to]) => {
+          const idxs = []
+          for (let k = from; k <= to; k++) {
+            const clean = String(partWords[k] ?? '').replace(/^[€$£.,;:!?]+|[.,;:!?]+$/g, '')
+            if (parseNumberToken(clean) !== null || parseClockTime(clean) !== null) idxs.push(k)
+          }
+          return idxs.length ? idxs : Array.from({length: to - from + 1}, (_, d) => from + d)
+        }
+
+        let hasDisjointPair = false
+        for (const sa of spA) {
+          const na = new Set(numericIndicesInSpan(sa))
+          for (const sb of spB) {
+            const nb = numericIndicesInSpan(sb)
+            if (nb.every(idx => !na.has(idx))) {
+              hasDisjointPair = true
+              break
+            }
+          }
+          if (hasDisjointPair) break
+        }
+
+        if (!hasDisjointPair) {
+          const allowSelfOp = hasSelfOpCue && (sentenceAct !== 'declarative' || op === 'mul')
+          if (!allowSelfOp) {
+            return {ok: false, error: 'single-mention-self-calc-rejected'}
+          }
+        }
+      }
+    }
+  }
+
+  return {ok: true}
 }
 
 export function computeReasonCalc(opRaw, aRaw, bRaw) {

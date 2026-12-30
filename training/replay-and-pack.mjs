@@ -107,8 +107,21 @@ function resolveSemanticWmSelector(selector, visibleWires) {
     .filter(Boolean)
   const candidates = visibleWires.filter(w => typeof w.id === 'string' && w.id.startsWith(prefix))
   for (const w of candidates) {
+    const p = w.payload ?? null
     const textBlob = lower(
       [
+        p?.summary,
+        p?.owner,
+        ...(Array.isArray(p?.aliases) ? p.aliases : []),
+        p?.field,
+        p?.subject,
+        p?.object,
+        p?.answer,
+        p?.spanLabel,
+        p?.value,
+        p?.relation,
+        p?.rel,
+        p?.question,
         get(w, 'summary'),
         get(w, 'owner'),
         get(w, 'field'),
@@ -845,11 +858,9 @@ export function createEpisodeFeatureExtractor(config) {
             }
           }
           placesMap.set(cell, pl)
-        } else if (w.type?.startsWith('wm.') || w.type === 'value.quantity') {
-          const label =
-            w.slots.find(([k]) => k === 'summary' || k === 'answer' || k === 'spanLabel' || k === 'subject')?.[2] ?? ''
-          if (label) texts.set(cell, String(label))
         }
+        // Note (V3): `@wm.*` and `@v*` (`value.quantity`) carry strictly de-lexicalized template & `ref` features
+        // (zero open-class WordPiece text), matching `src/vsa/words.mjs` 100%!
       }
 
       const say = carried.begin()(enc)

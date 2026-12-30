@@ -23,9 +23,27 @@ export function encodePartForDecision(config, sessionState, history, partReading
   const registerWires = stateWires.filter(w => w.type === 'vm.value')
   const partInput = buildPartInputWires(partReading)
   const summaryWires = workingMemory?.summaryWires ?? []
-  const selectableWmWires = workingMemory?.selectableWires ?? []
+  const rawSelectableWmWires = workingMemory?.selectableWires ?? []
 
-  const encodedInputs = [...summaryWires, ...selectableWmWires, ...partInput.wires]
+  // Ensure every inter-wire `ref` on `@wm.*` resolves within `public ∪ stateWires ∪ partInput ∪ summaryWires ∪ selectableWmWires`
+  const knownIds = new Set([
+    ...(config?.public ?? []).map(w => w.id),
+    ...stateWires.map(w => w.id),
+    ...partInput.wires.map(w => w.id),
+    ...summaryWires.map(w => w.id),
+    ...rawSelectableWmWires.map(w => w.id)
+  ])
+  const selectableWmWires = rawSelectableWmWires.map(w => {
+    if (!w?.slots?.some(([, kind, val]) => kind === 'ref' && !knownIds.has(val))) return w
+    const nextSlots = w.slots.map(s => (s[1] === 'ref' && !knownIds.has(s[2]) ? [s[0], 'ref', 'arg.none'] : s))
+    const cloned = {id: w.id, type: w.type, slots: nextSlots}
+    if (w.payload !== undefined) {
+      Object.defineProperty(cloned, 'payload', {value: w.payload, enumerable: false, configurable: true})
+    }
+    return cloned
+  })
+
+  const encodedInputs = [...partInput.wires, ...summaryWires, ...selectableWmWires]
   const enc = encodeCircuit(config, stateWires, encodedInputs)
   enc.message = {
     wires: [...registerWires, ...encodedInputs],
@@ -40,7 +58,7 @@ export function encodePartForDecision(config, sessionState, history, partReading
     partInput,
     summaryWires,
     selectableWmWires,
-    allVisibleWires: [...registerWires, ...selectableWmWires, ...partInput.wires]
+    allVisibleWires: [...registerWires, ...partInput.wires, ...selectableWmWires]
   }
 }
 
@@ -607,6 +625,8 @@ export async function runCognitiveTurn({
       origin: o.origin,
       ...(o.selectedRef ? {selectedRef: o.selectedRef} : {}),
       ...(o.resolvedOfferId ? {resolvedOfferId: o.resolvedOfferId} : {}),
+      ...(o.originalHints ? {originalHints: o.originalHints} : {}),
+      ...(o.resolutions ? {resolutions: o.resolutions} : {}),
       ...(o.reason ? {reason: o.reason} : {})
     })),
     citations: [...allCitations],
