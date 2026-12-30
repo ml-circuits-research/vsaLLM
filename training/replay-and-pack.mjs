@@ -32,9 +32,9 @@ import {mapLegacyBatchCall} from './batch-contract.mjs'
 import {openSyntaxReader, readVisitorMessage} from '../src/cognitive/reading.mjs'
 import {createEmptySessionState, createEmptyHistory} from '../src/cognitive/state.mjs'
 import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
-import {encodePartForDecision, applyPartUpdatesToSessionState} from '../src/cognitive/loop.mjs'
+import {encodePartForDecision, applyPartUpdatesToSessionState, appendStepResultWires} from '../src/cognitive/loop.mjs'
 import {executeSelectedTool} from '../src/tools/executor.mjs'
-import {vsaTarget} from '../src/vsa/contract.mjs'
+import {vsaTarget, allowedPointer} from '../src/vsa/contract.mjs'
 import {get} from '../src/vsa/wires.mjs'
 import {seed, constantFeatures, space, wireKeys, holes} from '../src/vsa/encoder.mjs'
 import {spans, takenOut, weightedWordPieces, MAX_WORD_PIECES} from '../src/vsa/words.mjs'
@@ -95,10 +95,11 @@ function findValueWireId(wires, rawText) {
 }
 
 function resolveSemanticWmSelector(selector, visibleWires) {
-  // Format: `wm.c@token1|token2` or `wm.n@token1` or `wm.offer@token1`
+  // Format: `wm.c@token1|token2` or `wm.n@token1` or `wm.offer@token1` or `wm.f@token1` / `wm.fact@token1`
   const atIdx = selector.indexOf('@')
   if (atIdx < 0) return null
-  const prefix = selector.slice(0, atIdx) // e.g. 'wm.c', 'wm.n', 'wm.offer', 'wm.f', 'wm.d'
+  const rawPrefix = selector.slice(0, atIdx)
+  const prefix = rawPrefix === 'wm.fact' ? 'wm.f' : rawPrefix
   const mustTokens = selector
     .slice(atIdx + 1)
     .split('|')
@@ -109,6 +110,8 @@ function resolveSemanticWmSelector(selector, visibleWires) {
     const textBlob = lower(
       [
         get(w, 'summary'),
+        get(w, 'owner'),
+        get(w, 'field'),
         get(w, 'subject'),
         get(w, 'answer'),
         get(w, 'spanLabel'),
@@ -194,74 +197,169 @@ export function extractTurnCalls(turn) {
   return {ok: true, calls}
 }
 
-// Resolve literal string hints in `call.args` against the live circuit's visible `vm.value` & execution wires.
-function bindCallArgumentsToHandles(call, visibleWires, lastVerdictId, lastBatchId, config) {
+// Normalize shorthand handle aliases (`@b1` / `b1` / `batch.1` -> `batch.t1`, `@wm.fact1` -> `wm.f1`, `@v1` -> `v1`).
+function resolveExplicitWireHandle(rawHandle, visibleWires) {
+  const clean = String(rawHandle ?? '').trim().replace(/^@/, '')
+  if (!clean) return null
+  const direct = visibleWires.find(w => w.id === clean)
+  if (direct) return direct
+  const bMatch = clean.match(/^(?:b|batch\.)(\d+)$/)
+  if (bMatch) {
+    return visibleWires.find(w => w.id === `batch.t${bMatch[1]}`) ?? null
+  }
+  const wmFactMatch = clean.match(/^wm\.fact(\d+)$/)
+  if (wmFactMatch) {
+    return visibleWires.find(w => w.id === `wm.f${wmFactMatch[1]}`) ?? null
+  }
+  return null
+}
+
+function isExplicitHandleSyntax(strVal) {
+  if (!strVal) return false
+  if (strVal.startsWith('@') && !strVal.includes('@', 1)) return true
+  return /^(?:batch\.(?:t)?\d+|verdict\.\d+|v\d+|wm\.(?:c|n|d|f|fact|r|offer)\d+)$/.test(strVal)
+}
+
+// Resolve literal string hints & typed execution handles (`@b*`, `@v*`, `@verdict.*`, `@wm.*`) against `visibleWires`.
+// Strictly honors explicit earlier handle references (`@b1` vs `@b2`, `@v1` vs `@v2`) — NEVER overwriting with `lastBatchId`
+// or `lastVerdictId`! Omitted references fall back ONLY when there is strictly ONE type-compatible candidate (Astra §3).
+export function bindCallArgumentsToHandles(call, visibleWires, _lastVerdictId, _lastBatchId, config) {
   const op = config.ops.indexOf(call.type)
   if (op <= 0) return {ok: false, reason: 'unknown-op:' + call.type}
   const boundArgs = {}
   const optSlots = new Set(config.optional?.[call.type] ?? [])
   const publicIds = new Set(config.public.map(w => w.id))
+  const classIndexOf = type => Math.max(0, config.classes.indexOf(type))
+  const isWireAllowedForSlot = (w, slotIdx) =>
+    Boolean(w && allowedPointer(config, op, slotIdx, [classIndexOf(w.type)], 0))
 
-  for (const slot of config.slots[op]) {
+  for (const [slotIdx, slot] of config.slots[op].entries()) {
     const raw = call.args?.[slot]
-    const strVal = raw === undefined || raw === null ? '' : String(raw)
+    const strVal = raw === undefined || raw === null ? '' : String(raw).trim()
+    const isOmitted = !strVal || strVal === 'arg.none'
 
-    // Check implicit execution handles (`batch`, `verdict`) BEFORE missing-required check so omitted `batch`
-    // after `tool.knowledge-find` binds cleanly to `lastBatchId` (restoring the 768 dropped `knowledge-get` calls!).
+    // 1. `batch` slot on `tool.knowledge-get`
     if (slot === 'batch') {
-      if (strVal && visibleWires.some(w => w.id === strVal)) {
-        boundArgs[slot] = strVal
+      if (!isOmitted) {
+        const hit = resolveExplicitWireHandle(strVal, visibleWires)
+        if (hit && isWireAllowedForSlot(hit, slotIdx)) {
+          boundArgs[slot] = hit.id
+          continue
+        }
+        return {ok: false, reason: `missing-explicit-batch-handle:${strVal}`}
+      }
+      const batches = visibleWires.filter(w => w.type === 'knowledge.batch')
+      if (batches.length === 1) {
+        boundArgs[slot] = batches[0].id
         continue
       }
-      if (lastBatchId) {
-        boundArgs[slot] = lastBatchId
-        continue
+      if (batches.length > 1) {
+        return {ok: false, reason: `ambiguous-omitted-batch-handle:${batches.map(b => b.id).join(',')}`}
       }
       return {ok: false, reason: 'missing-batch-handle'}
     }
+
+    // 2. `verdict` slot on `tool.reason-render`
     if (slot === 'verdict') {
-      if (strVal.includes('@') && strVal.startsWith('wm.')) {
-        const resolvedWm = resolveSemanticWmSelector(strVal, visibleWires)
-        if (resolvedWm) {
-          boundArgs[slot] = resolvedWm
+      if (!isOmitted) {
+        const cleanSel = strVal.startsWith('@') ? strVal.slice(1) : strVal
+        if (cleanSel.includes('@') && cleanSel.startsWith('wm.')) {
+          const resolvedWm = resolveSemanticWmSelector(cleanSel, visibleWires)
+          if (resolvedWm) {
+            boundArgs[slot] = resolvedWm
+            continue
+          }
+          return {ok: false, reason: 'unmatched-wm-selector:' + strVal}
+        }
+        const hit = resolveExplicitWireHandle(strVal, visibleWires)
+        if (hit && isWireAllowedForSlot(hit, slotIdx)) {
+          boundArgs[slot] = hit.id
           continue
         }
-        return {ok: false, reason: 'unmatched-wm-selector:' + strVal}
+        return {ok: false, reason: `missing-explicit-verdict-handle:${strVal}`}
       }
-      if (strVal.startsWith('wm.') && visibleWires.some(w => w.id === strVal)) {
-        boundArgs[slot] = strVal
+      const stepVerdicts = visibleWires.filter(w => w.type === 'reason.verdict')
+      if (stepVerdicts.length === 1) {
+        boundArgs[slot] = stepVerdicts[0].id
         continue
       }
-      if (lastVerdictId && (!strVal || strVal === 'arg.none' || strVal.startsWith('verdict.'))) {
-        boundArgs[slot] = lastVerdictId
+      if (stepVerdicts.length > 1) {
+        return {ok: false, reason: `ambiguous-omitted-verdict-handle:${stepVerdicts.map(v => v.id).join(',')}`}
+      }
+      const stepQuantities = visibleWires.filter(w => w.type === 'value.quantity')
+      if (stepQuantities.length === 1) {
+        boundArgs[slot] = stepQuantities[0].id
         continue
+      }
+      if (stepQuantities.length > 1) {
+        return {ok: false, reason: `ambiguous-omitted-verdict-handle:${stepQuantities.map(v => v.id).join(',')}`}
       }
       return {ok: false, reason: 'missing-verdict-handle'}
     }
 
-    if (raw === undefined || raw === null || strVal === '' || strVal === 'arg.none') {
+    // 3. Omitted general slots
+    if (isOmitted) {
       if (optSlots.has(slot)) {
         boundArgs[slot] = 'arg.none'
         continue
       }
+      // Single-candidate fallback for required typed execution/offer handles (e.g. single open `wm.offer`)
+      const compatibleDynamic = visibleWires.filter(
+        w => w.type !== 'vm.value' && w.type !== 'channel.turn' && isWireAllowedForSlot(w, slotIdx)
+      )
+      if (compatibleDynamic.length === 1) {
+        boundArgs[slot] = compatibleDynamic[0].id
+        continue
+      }
+      if (compatibleDynamic.length > 1) {
+        return {ok: false, reason: `ambiguous-omitted-${call.type}.${slot}:${compatibleDynamic.map(w => w.id).join(',')}`}
+      }
       return {ok: false, reason: `missing-required:${call.type}.${slot}`}
     }
+
+    // 4. Public menu constant (`field.*`, `rel.*`, `calcop.*`, `party.*`, etc.)
     if (publicIds.has(strVal)) {
       boundArgs[slot] = strVal
       continue
     }
-    if (strVal.includes('@') && strVal.startsWith('wm.')) {
-      const resolvedWm = resolveSemanticWmSelector(strVal, visibleWires)
+
+    // 5. Semantic `@wm.*` content selector (`wm.c@token1|token2`, `wm.fact@owner|value`, etc.)
+    const cleanSel = strVal.startsWith('@') ? strVal.slice(1) : strVal
+    if (cleanSel.includes('@') && cleanSel.startsWith('wm.')) {
+      const resolvedWm = resolveSemanticWmSelector(cleanSel, visibleWires)
       if (resolvedWm) {
         boundArgs[slot] = resolvedWm
         continue
       }
       return {ok: false, reason: 'unmatched-wm-selector:' + strVal}
     }
-    if (visibleWires.some(w => w.id === strVal)) {
-      boundArgs[slot] = strVal
+
+    // 6. Explicit wire handle (`@v1`, `v1`, `@v2`, `@wm.f1`, `@wm.fact1`, `@wm.offer1`, `literal.*`, `register.*`)
+    const explicitHit = resolveExplicitWireHandle(strVal, visibleWires)
+    if (explicitHit) {
+      if (!isWireAllowedForSlot(explicitHit, slotIdx)) {
+        return {ok: false, reason: `incompatible-handle-type:${call.type}.${slot}=${strVal}(${explicitHit.type})`}
+      }
+      boundArgs[slot] = explicitHit.id
       continue
     }
+    if (isExplicitHandleSyntax(strVal)) {
+      // Do NOT fall back to another handle when an explicit `@v*` / `@b*` / `verdict.*` / `wm.*` handle is missing!
+      // (Check spoken literal ONLY if not prefixed with `@`, e.g. parking level "v1" if literally spoken)
+      if (!strVal.startsWith('@')) {
+        const spokenOnly = findValueWireId(
+          visibleWires.filter(w => w.type === 'vm.value' && !w.slots?.some(([k]) => k === 'register')),
+          strVal
+        )
+        if (spokenOnly) {
+          boundArgs[slot] = spokenOnly
+          continue
+        }
+      }
+      return {ok: false, reason: `missing-explicit-handle:${call.type}.${slot}=${strVal}`}
+    }
+
+    // 7. Utterance or state `vm.value` literal text lookup
     const litId = findValueWireId(visibleWires, strVal)
     if (litId) {
       boundArgs[slot] = litId
@@ -346,7 +444,7 @@ function chooseCallsForPart(remainingCalls, pIdx, allParts, encoded, config) {
   }
 
   const taken = []
-  let sawQueryOrFind = false
+  const probeVisible = [...encoded.allVisibleWires]
   for (let i = 0; i < remainingCalls.length; i++) {
     const c = remainingCalls[i]
     if (c.type === 'tool.session-apply-correction') {
@@ -358,12 +456,14 @@ function chooseCallsForPart(remainingCalls, pIdx, allParts, encoded, config) {
     }
 
     if (c.type === 'tool.session-remember') {
-      const probe = bindCallArgumentsToHandles(c, encoded.allVisibleWires, null, null, config)
+      const probe = bindCallArgumentsToHandles(c, probeVisible, null, null, config)
       if (!probe.ok) break
-      // Ensure the remembered value actually comes from this part's spoken literals (not a later part)
+      // Ensure the remembered value actually comes from this part's spoken literals or prepared wm.fact wires (not a later part)
       const vWireId = probe.call.args.value
-      const isSpokenHere = encoded.partInput.wires.some(w => w.id === vWireId)
-      if (!isSpokenHere) break
+      const isSpokenOrPreparedHere =
+        encoded.partInput.wires.some(w => w.id === vWireId) ||
+        encoded.selectableWmWires.some(w => w.id === vWireId && w.type === 'wm.fact')
+      if (!isSpokenOrPreparedHere) break
       taken.push(c)
       continue
     }
@@ -394,12 +494,17 @@ function chooseCallsForPart(remainingCalls, pIdx, allParts, encoded, config) {
       if (laterHasQuestion && !curIsQuestion) break
     }
 
-    const dummyVerdict = sawQueryOrFind ? 'verdict.1' : null
-    const dummyBatch = sawQueryOrFind ? 'batch.t1' : null
-    const probe = bindCallArgumentsToHandles(c, encoded.allVisibleWires, dummyVerdict, dummyBatch, config)
+    const probe = bindCallArgumentsToHandles(c, probeVisible, null, null, config)
     if (!probe.ok) break
-    if (c.type === 'tool.reason-query' || c.type === 'tool.reason-calc' || c.type === 'tool.knowledge-find') {
-      sawQueryOrFind = true
+    const stepNo = taken.length + 1
+    if (c.type === 'tool.knowledge-find') {
+      probeVisible.push({id: `batch.t${stepNo}`, type: 'knowledge.batch', slots: []})
+    }
+    if (c.type === 'tool.reason-query' || c.type === 'tool.reason-calc') {
+      probeVisible.push({id: `verdict.${stepNo}`, type: 'reason.verdict', slots: []})
+    }
+    if (c.type === 'tool.session-recall' || c.type === 'tool.knowledge-get' || c.type === 'tool.reason-calc') {
+      probeVisible.push({id: `v${stepNo}`, type: 'value.quantity', slots: []})
     }
     taken.push(c)
   }
@@ -544,7 +649,20 @@ export async function replayConversation(
         )
         if (!bound.ok) {
           droppedReasons[bound.reason] = (droppedReasons[bound.reason] ?? 0) + 1
-          return {ok: false, steps: [], droppedReasons}
+          return {
+            ok: false,
+            steps: [],
+            droppedReasons,
+            bindingDetail: {
+              convId: conv.id ?? 'conv',
+              turnIndex,
+              partIndex: pIdx,
+              stepNumber: sIdx + 1,
+              say: turn.say,
+              call: rawCall,
+              reason: bound.reason
+            }
+          }
         }
 
         const targetVec = vsaTarget(config, encoded.enc, bound.call)
@@ -590,7 +708,7 @@ export async function replayConversation(
         if (execRes.outcome.verdictId) lastVerdictId = execRes.outcome.verdictId
         if (execRes.outcome.batchId) lastBatchId = execRes.outcome.batchId
 
-        encoded.enc.add(execRes.wires)
+        appendStepResultWires(encoded, execRes.wires)
 
         // Commit state updates after every executed tool step (exact parity with `runCognitiveTurn`!)
         const stepUpdate = applyPartUpdatesToSessionState(currentState, {
@@ -727,7 +845,7 @@ export function createEpisodeFeatureExtractor(config) {
             }
           }
           placesMap.set(cell, pl)
-        } else if (w.type?.startsWith('wm.')) {
+        } else if (w.type?.startsWith('wm.') || w.type === 'value.quantity') {
           const label =
             w.slots.find(([k]) => k === 'summary' || k === 'answer' || k === 'spanLabel' || k === 'subject')?.[2] ?? ''
           if (label) texts.set(cell, String(label))

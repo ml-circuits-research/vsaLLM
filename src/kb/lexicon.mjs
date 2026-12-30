@@ -38,13 +38,103 @@ export const STORY_LOSS_VERBS = freezeSet([
 
 export const DEPARTURE_OR_SCHEDULE_VERBS = freezeSet([
   'leave', 'depart', 'start', 'begin', 'open', 'close', 'arrive', 'land', 'board',
-  'end', 'finish', 'meet', 'happen', 'occur', 'run', 'air', 'sail', 'fly'
+  'end', 'finish', 'meet', 'happen', 'occur', 'run', 'air', 'sail', 'fly', 'gather', 'schedule'
 ])
 
-export const DURATION_CLAUSE_VERBS = freezeSet(['take', 'last'])
+export const DURATION_CLAUSE_VERBS = freezeSet(['take', 'last', 'run'])
 
 export const RESIDENCE_OR_LOC_VERBS = freezeSet([
-  'live', 'reside', 'park', 'meet', 'happen', 'sit', 'stand', 'locate', 'hold', 'host'
+  'live', 'reside', 'park', 'meet', 'happen', 'sit', 'stand', 'locate', 'hold', 'host',
+  'study', 'gather', 'base', 'take'
+])
+
+export const PREFERENCE_CLAUSE_VERBS = freezeSet([
+  'prefer', 'like', 'love', 'adore', 'fancy', 'favor', 'favour'
+])
+
+export const HOBBY_CLAUSE_VERBS = freezeSet([
+  'enjoy', 'play', 'practice', 'practise', 'collect', 'knit', 'paint', 'garden'
+])
+
+export const LIVELIHOOD_AS_VERBS = freezeSet([
+  'work', 'earn', 'serve', 'train', 'practice', 'practise', 'act', 'teach'
+])
+
+export const PET_OWNERSHIP_VERBS = freezeSet([
+  'have', 'own', 'keep', 'adopt', 'get', 'raise'
+])
+
+export const TIME_OF_DAY_TERMS = freezeSet([
+  'morning', 'mornings', 'afternoon', 'afternoons', 'evening', 'evenings', 'night', 'nights'
+])
+
+// Closed-class personal attribute slot head nouns ("My hobby is cycling" -> field: 'hobby', owner: self;
+// "My sister's job is nursing" -> field: 'work', owner: 'sister').
+export const PERSONAL_ATTRIBUTE_NOUNS = Object.freeze({
+  name: 'name',
+  hobby: 'hobby',
+  hobbies: 'hobby',
+  pastime: 'hobby',
+  job: 'work',
+  work: 'work',
+  occupation: 'work',
+  profession: 'work',
+  trade: 'work',
+  career: 'work',
+  age: 'age',
+  pet: 'pet',
+  goal: 'goal',
+  aim: 'goal',
+  ambition: 'goal',
+  preference: 'preference',
+  favorite: 'preference',
+  favourite: 'preference',
+  hometown: 'city',
+  city: 'city',
+  address: 'location',
+  schedule: 'schedule',
+  mood: 'feeling',
+  feeling: 'feeling'
+})
+
+export const CORE_PET_TERMS = freezeSet([
+  'beagle', 'poodle', 'terrier', 'retriever', 'golden retriever', 'labrador', 'bulldog',
+  'collie', 'dachshund', 'spaniel', 'greyhound', 'husky', 'corgi', 'chihuahua', 'pug',
+  'shepherd', 'german shepherd', 'border collie', 'puppy', 'dog', 'hound',
+  'tabby', 'siamese', 'persian', 'maine coon', 'calico', 'tortoiseshell', 'kitten', 'cat',
+  'parakeet', 'canary', 'cockatiel', 'parrot', 'budgie', 'macaw',
+  'hamster', 'guinea pig', 'gerbil', 'ferret', 'rabbit', 'bunny', 'tortoise', 'turtle', 'goldfish'
+])
+
+export const VEHICLE_CLAUSE_VERBS = freezeSet(['drive'])
+
+export const CORE_VEHICLE_TERMS = freezeSet([
+  'car', 'truck', 'pickup', 'suv', 'sedan', 'hatchback', 'convertible', 'coupe', 'minivan', 'van',
+  'jeep', 'motorcycle', 'motorbike', 'scooter', 'moped', 'bicycle', 'mercedes', 'toyota', 'honda',
+  'ford', 'bmw', 'audi', 'volvo', 'subaru', 'tesla', 'chevy', 'chevrolet', 'nissan', 'mazda',
+  'volkswagen', 'porsche', 'lexus', 'hyundai', 'kia', 'fiat', 'renault', 'peugeot', 'jaguar'
+])
+
+export const BOOKING_ACTION_VERBS = freezeSet(['book', 'reserve', 'dine'])
+
+export const BOOKING_VENUE_TERMS = freezeSet([
+  'reservation', 'booking', 'table', 'hotel', 'guesthouse', 'restaurant', 'restaurants',
+  'bistro', 'brasserie', 'trattoria', 'pizzeria', 'steakhouse', 'diner', 'cafe', 'motel', 'inn'
+])
+
+export const TOWN_AREA_TERMS = freezeSet(['north', 'south', 'east', 'west', 'centre', 'center'])
+
+export const CUISINE_STYLE_TERMS = freezeSet([
+  'african', 'american', 'asian', 'australian', 'austrian', 'barbecue', 'basque', 'belgian',
+  'bistro', 'brazilian', 'british', 'cambodian', 'cantonese', 'caribbean', 'catalan', 'chinese',
+  'corsican', 'creole', 'crossover', 'cuban', 'danish', 'dutch', 'english', 'eritrean',
+  'ethiopian', 'european', 'french', 'fusion', 'gastropub', 'german', 'greek', 'halal',
+  'hungarian', 'indian', 'indonesian', 'international', 'irish', 'italian', 'jamaican',
+  'japanese', 'korean', 'kosher', 'latin', 'lebanese', 'malaysian', 'mediterranean', 'mexican',
+  'modern', 'moroccan', 'nepalese', 'oriental', 'pakistani', 'persian', 'peruvian', 'polish',
+  'polynesian', 'portuguese', 'punjabi', 'romanian', 'russian', 'scandinavian', 'scottish',
+  'seafood', 'singaporean', 'spanish', 'sri lankan', 'steakhouse', 'swedish', 'swiss', 'thai',
+  'traditional', 'turkish', 'tuscan', 'vegan', 'vegetarian', 'venetian', 'vietnamese', 'welsh'
 ])
 
 export const WEEKDAY_TERMS = freezeSet([
@@ -307,6 +397,12 @@ const MASS_OR_SUBSTANCE_SUPERKINDS = freezeSet([
   'substance', 'liquid', 'fluid', 'metal', 'element', 'material', 'chemical', 'gas', 'wood', 'cloth', 'fabric'
 ])
 
+const UNCOUNTABLE_HEAD_NOUNS = freezeSet([
+  'furniture', 'equipment', 'information', 'advice', 'water', 'milk', 'wood', 'music',
+  'luggage', 'baggage', 'traffic', 'weather', 'money', 'rice', 'bread', 'sand', 'air',
+  'gold', 'silver', 'steel', 'iron', 'plastic', 'glass', 'cloth', 'wool', 'cotton', 'produce', 'matter'
+])
+
 export function indefiniteArticleFor(rawPhrase) {
   const first = String(rawPhrase ?? '')
     .trim()
@@ -324,6 +420,23 @@ export function withIndefiniteArticle(rawPhrase) {
   const clean = String(rawPhrase ?? '').trim()
   if (!clean) return ''
   if (/^(?:a|an|the|some|any|my|your|his|her|our|their)\b/i.test(clean)) return clean
+  const head = clean.toLowerCase().split(/\s+/).at(-1)
+  if (UNCOUNTABLE_HEAD_NOUNS.has(head)) return clean
+  return `${indefiniteArticleFor(clean)} ${clean}`
+}
+
+export function formatCategoryNounPhrase(rawPhrase, {cs = null, looksPluralFn = null} = {}) {
+  const clean = String(rawPhrase ?? '').trim()
+  if (!clean) return ''
+  if (/^(?:a|an|the)\s+/i.test(clean)) return clean
+  const low = clean.toLowerCase()
+  const head = low.split(/\s+/).at(-1)
+  const isPlural = looksPluralFn ? looksPluralFn(head) : /[^s]s$/u.test(head) && !/(?:us|is|ss)$/u.test(head)
+  if (isPlural || UNCOUNTABLE_HEAD_NOUNS.has(head)) return clean
+  if (cs) {
+    const triples = cs.lookup?.(low, 'is_a') ?? []
+    if (triples.some(t => t.polarity > 0 && MASS_OR_SUBSTANCE_SUPERKINDS.has(t.object))) return clean
+  }
   return `${indefiniteArticleFor(clean)} ${clean}`
 }
 
@@ -334,12 +447,13 @@ export function formatSubjectWithArticle(rawTerm, {cs = null, isProper = false, 
     return clean[0].toUpperCase() + clean.slice(1)
   }
   const low = clean.toLowerCase()
+  const head = low.split(/\s+/).at(-1)
   const properByCase = isProper || (clean.length > 1 && /^[A-Z]/.test(clean) && Boolean(cs?.capitalCityOf?.(low) || cs?.capitalCountryOf?.(low)))
   if (properByCase || cs?.capitalCityOf?.(low) || cs?.capitalCountryOf?.(low)) {
     return clean[0].toUpperCase() + clean.slice(1)
   }
-  const isPlural = looksPluralFn ? looksPluralFn(low) : /[^s]s$/u.test(low) && !/(?:us|is|ss)$/u.test(low)
-  if (isPlural) {
+  const isPlural = looksPluralFn ? looksPluralFn(head) : /[^s]s$/u.test(head) && !/(?:us|is|ss)$/u.test(head)
+  if (isPlural || UNCOUNTABLE_HEAD_NOUNS.has(head)) {
     return clean[0].toUpperCase() + clean.slice(1)
   }
   if (cs) {
@@ -350,4 +464,571 @@ export function formatSubjectWithArticle(rawTerm, {cs = null, isProper = false, 
   }
   const art = indefiniteArticleFor(low)
   return `${art[0].toUpperCase() + art.slice(1)} ${low}`
+}
+
+// ============================================================================
+// Kinship Relational Schema & Multi-Hop Algebra (`knowledgeBase` Lexicon)
+// Convention: edge `(A, baseRel, B)` means `A` is the `baseRel` of `B`
+// (e.g. "Alice is Bob's mother" -> A="Alice", base="parent", B="Bob", gender(Alice)="F").
+// ============================================================================
+
+export const KINSHIP_ROLE_LABELS = Object.freeze({
+  parent: {F: 'mother', M: 'father', neutral: 'parent', inverse: 'child'},
+  child: {F: 'daughter', M: 'son', neutral: 'child', inverse: 'parent'},
+  sibling: {F: 'sister', M: 'brother', neutral: 'sibling', inverse: 'sibling'},
+  grandparent: {F: 'grandmother', M: 'grandfather', neutral: 'grandparent', inverse: 'grandchild'},
+  grandchild: {F: 'granddaughter', M: 'grandson', neutral: 'grandchild', inverse: 'grandparent'},
+  'great-grandparent': {F: 'great-grandmother', M: 'great-grandfather', neutral: 'great-grandparent', inverse: 'great-grandchild'},
+  'great-grandchild': {F: 'great-granddaughter', M: 'great-grandson', neutral: 'great-grandchild', inverse: 'great-grandparent'},
+  pibling: {F: 'aunt', M: 'uncle', neutral: 'aunt or uncle', inverse: 'nibling'},
+  nibling: {F: 'niece', M: 'nephew', neutral: 'niece or nephew', inverse: 'pibling'},
+  'great-pibling': {F: 'great-aunt', M: 'great-uncle', neutral: 'great-aunt or great-uncle', inverse: 'great-nibling'},
+  'great-nibling': {F: 'great-niece', M: 'great-nephew', neutral: 'great-niece or great-nephew', inverse: 'great-pibling'},
+  cousin: {F: 'cousin', M: 'cousin', neutral: 'cousin', inverse: 'cousin'},
+  spouse: {F: 'wife', M: 'husband', neutral: 'spouse', inverse: 'spouse'},
+  'parent-in-law': {F: 'mother-in-law', M: 'father-in-law', neutral: 'parent-in-law', inverse: 'child-in-law'},
+  'child-in-law': {F: 'daughter-in-law', M: 'son-in-law', neutral: 'child-in-law', inverse: 'parent-in-law'},
+  'sibling-in-law': {F: 'sister-in-law', M: 'brother-in-law', neutral: 'sibling-in-law', inverse: 'sibling-in-law'}
+})
+
+const KINSHIP_WORD_ENTRIES = [
+  ['parent', 'parent', null],
+  ['parents', 'parent', null],
+  ['mother', 'parent', 'F'],
+  ['mom', 'parent', 'F'],
+  ['mum', 'parent', 'F'],
+  ['father', 'parent', 'M'],
+  ['dad', 'parent', 'M'],
+  ['child', 'child', null],
+  ['children', 'child', null],
+  ['daughter', 'child', 'F'],
+  ['son', 'child', 'M'],
+  ['sibling', 'sibling', null],
+  ['siblings', 'sibling', null],
+  ['sister', 'sibling', 'F'],
+  ['brother', 'sibling', 'M'],
+  ['grandparent', 'grandparent', null],
+  ['grandparents', 'grandparent', null],
+  ['grandmother', 'grandparent', 'F'],
+  ['grandma', 'grandparent', 'F'],
+  ['grandfather', 'grandparent', 'M'],
+  ['grandpa', 'grandparent', 'M'],
+  ['grandchild', 'grandchild', null],
+  ['grandchildren', 'grandchild', null],
+  ['granddaughter', 'grandchild', 'F'],
+  ['grandson', 'grandchild', 'M'],
+  ['great-grandparent', 'great-grandparent', null],
+  ['great grandparent', 'great-grandparent', null],
+  ['great-grandmother', 'great-grandparent', 'F'],
+  ['great grandmother', 'great-grandparent', 'F'],
+  ['great-grandfather', 'great-grandparent', 'M'],
+  ['great grandfather', 'great-grandparent', 'M'],
+  ['great-grandchild', 'great-grandchild', null],
+  ['great grandchild', 'great-grandchild', null],
+  ['great-granddaughter', 'great-grandchild', 'F'],
+  ['great granddaughter', 'great-grandchild', 'F'],
+  ['great-grandson', 'great-grandchild', 'M'],
+  ['great grandson', 'great-grandchild', 'M'],
+  ['aunt', 'pibling', 'F'],
+  ['uncle', 'pibling', 'M'],
+  ['niece', 'nibling', 'F'],
+  ['nephew', 'nibling', 'M'],
+  ['great-aunt', 'great-pibling', 'F'],
+  ['great aunt', 'great-pibling', 'F'],
+  ['grandaunt', 'great-pibling', 'F'],
+  ['great-uncle', 'great-pibling', 'M'],
+  ['great uncle', 'great-pibling', 'M'],
+  ['granduncle', 'great-pibling', 'M'],
+  ['great-niece', 'great-nibling', 'F'],
+  ['great niece', 'great-nibling', 'F'],
+  ['grandniece', 'great-nibling', 'F'],
+  ['great-nephew', 'great-nibling', 'M'],
+  ['great nephew', 'great-nibling', 'M'],
+  ['grandnephew', 'great-nibling', 'M'],
+  ['cousin', 'cousin', null],
+  ['cousins', 'cousin', null],
+  ['spouse', 'spouse', null],
+  ['partner', 'spouse', null],
+  ['married', 'spouse', null],
+  ['wife', 'spouse', 'F'],
+  ['husband', 'spouse', 'M'],
+  ['parent-in-law', 'parent-in-law', null],
+  ['mother-in-law', 'parent-in-law', 'F'],
+  ['mother in law', 'parent-in-law', 'F'],
+  ['father-in-law', 'parent-in-law', 'M'],
+  ['father in law', 'parent-in-law', 'M'],
+  ['child-in-law', 'child-in-law', null],
+  ['daughter-in-law', 'child-in-law', 'F'],
+  ['daughter in law', 'child-in-law', 'F'],
+  ['son-in-law', 'child-in-law', 'M'],
+  ['son in law', 'child-in-law', 'M'],
+  ['sibling-in-law', 'sibling-in-law', null],
+  ['sister-in-law', 'sibling-in-law', 'F'],
+  ['sister in law', 'sibling-in-law', 'F'],
+  ['brother-in-law', 'sibling-in-law', 'M'],
+  ['brother in law', 'sibling-in-law', 'M']
+]
+
+const KINSHIP_BY_TERM = new Map(
+  KINSHIP_WORD_ENTRIES.map(([word, base, gender]) => [
+    word,
+    Object.freeze({
+      word,
+      base,
+      gender,
+      inverseBase: KINSHIP_ROLE_LABELS[base].inverse
+    })
+  ])
+)
+
+const KINSHIP_COMPOSITION_MAP = Object.freeze({
+  'parent|parent': 'grandparent',
+  'parent|grandparent': 'great-grandparent',
+  'grandparent|parent': 'great-grandparent',
+  'child|child': 'grandchild',
+  'child|grandchild': 'great-grandchild',
+  'grandchild|child': 'great-grandchild',
+  'sibling|sibling': 'sibling',
+  'child|parent': 'sibling',
+  'parent|sibling': 'parent',
+  'sibling|child': 'child',
+  'sibling|parent': 'pibling',
+  'sibling|grandparent': 'great-pibling',
+  'pibling|parent': 'great-pibling',
+  'child|sibling': 'nibling',
+  'grandchild|sibling': 'great-nibling',
+  'nibling|child': 'great-nibling',
+  'child|pibling': 'cousin',
+  'nibling|parent': 'cousin',
+  'spouse|parent': 'parent',
+  'spouse|pibling': 'pibling',
+  'parent|spouse': 'parent-in-law',
+  'spouse|child': 'child-in-law',
+  'sibling|spouse': 'sibling-in-law',
+  'spouse|sibling': 'sibling-in-law'
+})
+
+export function lookupKinshipTerm(raw) {
+  let clean = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:the|a|an|my|your|his|her|our|their)\s+/i, '')
+    .replace(/\s+(?:of|to)$/i, '')
+    .replace(/\s+/g, ' ')
+  clean = clean.replace(/^(?:older|elder|younger|little|big|twin|eldest|oldest|youngest)\s+/, '')
+  return KINSHIP_BY_TERM.get(clean) ?? null
+}
+
+export function formatKinshipLabel(base, gender = null) {
+  const spec = KINSHIP_ROLE_LABELS[base]
+  if (!spec) return base
+  if (gender === 'F') return spec.F
+  if (gender === 'M') return spec.M
+  return spec.neutral
+}
+
+export function composeKinshipPair(r1, r2) {
+  return KINSHIP_COMPOSITION_MAP[`${r1}|${r2}`] ?? null
+}
+
+export function inferKinshipClosure(seedEdges, maxHops = 3) {
+  const norm = s => String(s ?? '').trim().toLowerCase()
+  const displayByKey = new Map()
+  const genderByKey = new Map()
+  const bestRel = new Map()
+
+  const recordPerson = (key, raw, gender = null) => {
+    if (raw && (!displayByKey.has(key) || /^[A-Z]/.test(raw))) displayByKey.set(key, raw)
+    if (gender && !genderByKey.has(key)) genderByKey.set(key, gender)
+  }
+
+  const addRel = (a, b, base, hops, steps) => {
+    if (!a || !b || a === b || !KINSHIP_ROLE_LABELS[base]) return false
+    const k = `${a}|${b}`
+    const prev = bestRel.get(k)
+    if (prev && prev.hops <= hops) return false
+    bestRel.set(k, {from: a, to: b, base, hops, steps})
+    return true
+  }
+
+  for (const e of seedEdges ?? []) {
+    const a = norm(e.from)
+    const b = norm(e.to)
+    if (!a || !b || a === b) continue
+    recordPerson(a, e.rawFrom || e.from, e.fromGender || null)
+    recordPerson(b, e.rawTo || e.to, e.toGender || null)
+    const stepText = e.step || `${e.rawFrom || e.from} is ${formatKinshipLabel(e.base, e.fromGender)} of ${e.rawTo || e.to}`
+    addRel(a, b, e.base, 1, [stepText])
+    const inv = KINSHIP_ROLE_LABELS[e.base]?.inverse
+    if (inv) addRel(b, a, inv, 1, [stepText])
+  }
+
+  for (let hop = 2; hop <= maxHops; hop++) {
+    const snapshot = [...bestRel.values()]
+    let changed = false
+    for (const r1 of snapshot) {
+      for (const r2 of snapshot) {
+        if (r1.to !== r2.from || r1.from === r2.to) continue
+        const totalHops = r1.hops + r2.hops
+        if (totalHops > maxHops) continue
+        const composed = composeKinshipPair(r1.base, r2.base)
+        if (!composed) continue
+        const mergedSteps = [...new Set([...r1.steps, ...r2.steps])]
+        if (addRel(r1.from, r2.to, composed, totalHops, mergedSteps)) changed = true
+        const inv = KINSHIP_ROLE_LABELS[composed]?.inverse
+        if (inv && addRel(r2.to, r1.from, inv, totalHops, mergedSteps)) changed = true
+      }
+    }
+    if (!changed) break
+  }
+
+  return {
+    relations: bestRel,
+    displayByKey,
+    genderByKey,
+    queryPair(aRaw, bRaw) {
+      const a = norm(aRaw)
+      const b = norm(bRaw)
+      const hit = bestRel.get(`${a}|${b}`)
+      if (!hit) return null
+      const gender = genderByKey.get(a) ?? null
+      return {
+        ...hit,
+        gender,
+        label: formatKinshipLabel(hit.base, gender),
+        displayFrom: displayByKey.get(a) || aRaw,
+        displayTo: displayByKey.get(b) || bRaw
+      }
+    },
+    matchesRole(aRaw, bRaw, askedKinWord) {
+      const spec = lookupKinshipTerm(askedKinWord)
+      if (!spec) return {matched: false, reason: 'not-kinship'}
+      const rel = this.queryPair(aRaw, bRaw)
+      if (!rel) return {matched: false, verdict: 'unknown'}
+      if (rel.base !== spec.base) {
+        return {matched: true, verdict: 'no', actual: rel}
+      }
+      if (spec.gender && rel.gender && spec.gender !== rel.gender) {
+        return {matched: true, verdict: 'no', actual: rel}
+      }
+      return {matched: true, verdict: 'yes', actual: rel}
+    },
+    findRelativesOf(targetRaw, askedKinWord) {
+      const spec = lookupKinshipTerm(askedKinWord)
+      if (!spec) return []
+      const b = norm(targetRaw)
+      const out = []
+      for (const rel of bestRel.values()) {
+        if (rel.to !== b || rel.base !== spec.base) continue
+        const g = genderByKey.get(rel.from) ?? null
+        if (spec.gender && g && spec.gender !== g) continue
+        out.push({
+          ...rel,
+          gender: g,
+          label: formatKinshipLabel(rel.base, g),
+          displayFrom: displayByKey.get(rel.from) || rel.from,
+          displayTo: displayByKey.get(b) || targetRaw
+        })
+      }
+      return out.sort((x, y) => x.hops - y.hops)
+    }
+  }
+}
+
+// ============================================================================
+// 2D / 3D Spatial & Containment Relational Algebra (`knowledgeBase` Lexicon)
+// ============================================================================
+
+export const SPATIAL_RELATION_DEFS = Object.freeze([
+  {canonical: 'left', phrases: ['to the left of', 'on the left of', 'left of', 'left'], kind: 'vector', vec: {dx: -1, dy: 0, dz: 0, dew: 0, dns: 0}, inverse: 'right', display: 'to the left of'},
+  {canonical: 'right', phrases: ['to the right of', 'on the right of', 'right of', 'right'], kind: 'vector', vec: {dx: 1, dy: 0, dz: 0, dew: 0, dns: 0}, inverse: 'left', display: 'to the right of'},
+  {canonical: 'above', phrases: ['directly above', 'above', 'over', 'on top of', 'higher than'], kind: 'vector', vec: {dx: 0, dy: 1, dz: 0, dew: 0, dns: 0}, inverse: 'below', display: 'above'},
+  {canonical: 'below', phrases: ['directly below', 'below', 'under', 'beneath', 'underneath'], kind: 'vector', vec: {dx: 0, dy: -1, dz: 0, dew: 0, dns: 0}, inverse: 'above', display: 'below'},
+  {canonical: 'front', phrases: ['in front of', 'ahead of', 'front of', 'front'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 1, dew: 0, dns: 0}, inverse: 'behind', display: 'in front of'},
+  {canonical: 'behind', phrases: ['in back of', 'behind', 'back of'], kind: 'vector', vec: {dx: 0, dy: 0, dz: -1, dew: 0, dns: 0}, inverse: 'front', display: 'behind'},
+  {canonical: 'north', phrases: ['to the north of', 'north of', 'north'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: 0, dns: 1}, inverse: 'south', display: 'north of'},
+  {canonical: 'south', phrases: ['to the south of', 'south of', 'south'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: 0, dns: -1}, inverse: 'north', display: 'south of'},
+  {canonical: 'east', phrases: ['to the east of', 'east of', 'east'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: 1, dns: 0}, inverse: 'west', display: 'east of'},
+  {canonical: 'west', phrases: ['to the west of', 'west of', 'west'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: -1, dns: 0}, inverse: 'east', display: 'west of'},
+  {canonical: 'northeast', phrases: ['to the northeast of', 'to the north-east of', 'northeast of', 'north-east of', 'northeast', 'north-east'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: 1, dns: 1}, inverse: 'southwest', display: 'northeast of'},
+  {canonical: 'northwest', phrases: ['to the northwest of', 'to the north-west of', 'northwest of', 'north-west of', 'northwest', 'north-west'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: -1, dns: 1}, inverse: 'southeast', display: 'northwest of'},
+  {canonical: 'southeast', phrases: ['to the southeast of', 'to the south-east of', 'southeast of', 'south-east of', 'southeast', 'south-east'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: 1, dns: -1}, inverse: 'northwest', display: 'southeast of'},
+  {canonical: 'southwest', phrases: ['to the southwest of', 'to the south-west of', 'southwest of', 'south-west of', 'southwest', 'south-west'], kind: 'vector', vec: {dx: 0, dy: 0, dz: 0, dew: -1, dns: -1}, inverse: 'northeast', display: 'southwest of'},
+  {canonical: 'inside', phrases: ['inside of', 'inside', 'within'], kind: 'containment', sign: 1, inverse: 'contains', display: 'inside'},
+  {canonical: 'outside', phrases: ['outside of', 'outside'], kind: 'containment', sign: -1, inverse: 'outside', display: 'outside'}
+])
+
+const SPATIAL_BY_PHRASE = (() => {
+  const map = new Map()
+  for (const def of SPATIAL_RELATION_DEFS) {
+    map.set(def.canonical, def)
+    for (const p of def.phrases) map.set(p, def)
+  }
+  return map
+})()
+
+const SPATIAL_PREFIXES_SORTED = SPATIAL_RELATION_DEFS
+  .flatMap(def => def.phrases.filter(p => p.includes(' ') || ['above', 'below', 'behind', 'inside', 'outside', 'under', 'over', 'beneath', 'underneath', 'within'].includes(p)).map(p => ({phrase: p, def})))
+  .sort((a, b) => b.phrase.length - a.phrase.length)
+
+export function lookupSpatialRelation(raw) {
+  const clean = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+  if (!clean) return null
+  return SPATIAL_BY_PHRASE.get(clean) ?? null
+}
+
+export function parseSpatialComplement(rawText) {
+  const clean = String(rawText ?? '').trim().replace(/[.,;!?]+$/g, '').trim()
+  const low = clean.toLowerCase().replace(/\s+/g, ' ')
+  for (const {phrase, def} of SPATIAL_PREFIXES_SORTED) {
+    if (low.startsWith(phrase + ' ')) {
+      const rest = clean.slice(phrase.length).trim().replace(/^(?:of\s+)/i, '').trim()
+      if (rest) return {spatial: def, object: rest}
+    }
+  }
+  return null
+}
+
+function combineMonotoneAxis(steps, key) {
+  let sawPos = false
+  let sawNeg = false
+  for (const v of steps) {
+    const d = v[key] ?? 0
+    if (d > 0) sawPos = true
+    if (d < 0) sawNeg = true
+  }
+  if (sawPos && sawNeg) return null
+  if (sawPos) return 1
+  if (sawNeg) return -1
+  return 0
+}
+
+export function describeSpatialVector(vec) {
+  const {dx = 0, dy = 0, dz = 0, dew = 0, dns = 0} = vec ?? {}
+  if (dns !== 0 || dew !== 0) {
+    if (dns > 0 && dew === 0) return lookupSpatialRelation('north')
+    if (dns < 0 && dew === 0) return lookupSpatialRelation('south')
+    if (dns === 0 && dew > 0) return lookupSpatialRelation('east')
+    if (dns === 0 && dew < 0) return lookupSpatialRelation('west')
+    if (dns > 0 && dew > 0) return lookupSpatialRelation('northeast')
+    if (dns > 0 && dew < 0) return lookupSpatialRelation('northwest')
+    if (dns < 0 && dew > 0) return lookupSpatialRelation('southeast')
+    if (dns < 0 && dew < 0) return lookupSpatialRelation('southwest')
+  }
+  const parts = []
+  if (dy > 0) parts.push('above')
+  else if (dy < 0) parts.push('below')
+  if (dx < 0) parts.push('to the left of')
+  else if (dx > 0) parts.push('to the right of')
+  if (dz > 0) parts.push('in front of')
+  else if (dz < 0) parts.push('behind')
+  if (!parts.length) return null
+  if (parts.length === 1) return lookupSpatialRelation(parts[0])
+  return {
+    canonical: parts.join(' and '),
+    kind: 'vector',
+    vec: {dx, dy, dz, dew, dns},
+    display: parts.join(' and ')
+  }
+}
+
+export function inferSpatialClosure(seedEdges, maxHops = 5) {
+  const norm = s =>
+    String(s ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/^(?:the|a|an)\s+/i, '')
+      .replace(/\s+/g, ' ')
+  const displayByKey = new Map()
+  const vecAdj = new Map()
+  const insideAdj = new Map()
+  const outsidePairs = new Map()
+
+  const recordNode = (k, raw) => {
+    const clean = String(raw ?? '').trim().replace(/^(?:the|a|an)\s+/i, '').trim()
+    if (clean && (!displayByKey.has(k) || /^[A-Z]/.test(clean))) displayByKey.set(k, clean)
+  }
+  const pushAdj = (map, u, entry) => {
+    if (!map.has(u)) map.set(u, [])
+    map.get(u).push(entry)
+  }
+
+  for (const e of seedEdges ?? []) {
+    const def = typeof e.spatial === 'string' ? lookupSpatialRelation(e.spatial) : e.spatial
+    if (!def) continue
+    const a = norm(e.from)
+    const b = norm(e.to)
+    if (!a || !b || a === b) continue
+    recordNode(a, e.rawFrom || e.from)
+    recordNode(b, e.rawTo || e.to)
+    const step = e.step || `${displayByKey.get(a)} is ${def.display} ${displayByKey.get(b)}`
+    if (def.kind === 'vector') {
+      pushAdj(vecAdj, a, {to: b, vec: def.vec, step})
+      const invVec = {
+        dx: -(def.vec.dx || 0),
+        dy: -(def.vec.dy || 0),
+        dz: -(def.vec.dz || 0),
+        dew: -(def.vec.dew || 0),
+        dns: -(def.vec.dns || 0)
+      }
+      pushAdj(vecAdj, b, {to: a, vec: invVec, step})
+    } else if (def.canonical === 'inside') {
+      pushAdj(insideAdj, a, {to: b, step})
+    } else if (def.canonical === 'outside') {
+      outsidePairs.set(`${a}|${b}`, step)
+    }
+  }
+
+  const isInside = (a, b) => {
+    const q = [{node: a, steps: []}]
+    const seen = new Set([a])
+    while (q.length) {
+      const cur = q.shift()
+      if (cur.node === b && cur.steps.length) return cur.steps
+      if (cur.steps.length >= maxHops) continue
+      for (const {to, step} of insideAdj.get(cur.node) ?? []) {
+        if (!seen.has(to)) {
+          seen.add(to)
+          q.push({node: to, steps: [...cur.steps, step]})
+        }
+      }
+    }
+    return null
+  }
+
+  const isOutside = (a, b) => {
+    if (outsidePairs.has(`${a}|${b}`)) return [outsidePairs.get(`${a}|${b}`)]
+    for (const [pairKey, outStep] of outsidePairs.entries()) {
+      const [u, v] = pairKey.split('|')
+      if (v === b && u !== a) {
+        const inSteps = isInside(a, u)
+        if (inSteps && !isInside(b, u)) return [...inSteps, outStep]
+      }
+      if (u === a && v !== b) {
+        const bInV = isInside(b, v)
+        if (bInV) return [outStep, ...bInV]
+      }
+    }
+    return null
+  }
+
+  const findVectorRelation = (a, b) => {
+    const q = [{node: a, vecs: [], steps: []}]
+    const seen = new Set([a])
+    while (q.length) {
+      const cur = q.shift()
+      if (cur.node === b && cur.vecs.length) {
+        const dx = combineMonotoneAxis(cur.vecs, 'dx')
+        const dy = combineMonotoneAxis(cur.vecs, 'dy')
+        const dz = combineMonotoneAxis(cur.vecs, 'dz')
+        const dew = combineMonotoneAxis(cur.vecs, 'dew')
+        const dns = combineMonotoneAxis(cur.vecs, 'dns')
+        const vec = {
+          dx: dx ?? 0,
+          dy: dy ?? 0,
+          dz: dz ?? 0,
+          dew: dew ?? 0,
+          dns: dns ?? 0,
+          undeterminedAxes: {
+            dx: dx === null,
+            dy: dy === null,
+            dz: dz === null,
+            dew: dew === null,
+            dns: dns === null
+          }
+        }
+        return {vec, desc: describeSpatialVector(vec), steps: [...new Set(cur.steps)]}
+      }
+      if (cur.vecs.length >= maxHops) continue
+      for (const {to, vec, step} of vecAdj.get(cur.node) ?? []) {
+        if (!seen.has(to)) {
+          seen.add(to)
+          q.push({node: to, vecs: [...cur.vecs, vec], steps: [...cur.steps, step]})
+        }
+      }
+    }
+    return null
+  }
+
+  return {
+    displayByKey,
+    checkRelation(aRaw, bRaw, askedSpatialRaw) {
+      const def = typeof askedSpatialRaw === 'string' ? lookupSpatialRelation(askedSpatialRaw) : askedSpatialRaw
+      if (!def) return {verdict: 'unknown', steps: []}
+      const a = norm(aRaw)
+      const b = norm(bRaw)
+      if (!a || !b) return {verdict: 'unknown', steps: []}
+
+      if (def.canonical === 'inside') {
+        const inSteps = isInside(a, b)
+        if (inSteps) return {verdict: 'yes', rel: 'inside', display: 'inside', steps: inSteps}
+        const outSteps = isOutside(a, b) || isInside(b, a)
+        if (outSteps) return {verdict: 'no', rel: 'inside', display: 'inside', steps: outSteps}
+        return {verdict: 'unknown', steps: []}
+      }
+      if (def.canonical === 'outside') {
+        const outSteps = isOutside(a, b)
+        if (outSteps) return {verdict: 'yes', rel: 'outside', display: 'outside', steps: outSteps}
+        const inSteps = isInside(a, b)
+        if (inSteps) return {verdict: 'no', rel: 'outside', display: 'outside', steps: inSteps}
+        return {verdict: 'unknown', steps: []}
+      }
+
+      const found = findVectorRelation(a, b)
+      if (!found) return {verdict: 'unknown', steps: []}
+      const axes = ['dx', 'dy', 'dz', 'dew', 'dns'].filter(k => (def.vec[k] ?? 0) !== 0)
+      if (!axes.length) return {verdict: 'unknown', steps: []}
+      if (axes.some(k => found.vec.undeterminedAxes?.[k])) {
+        return {verdict: 'unknown', steps: found.steps}
+      }
+      const allMatch = axes.every(k => found.vec[k] === def.vec[k])
+      if (allMatch) {
+        return {verdict: 'yes', rel: def.canonical, display: def.display, steps: found.steps}
+      }
+      const anyOpposite = axes.some(k => found.vec[k] === -def.vec[k] || (found.vec[k] === 0 && axes.length > 1))
+      if (anyOpposite && axes.every(k => found.vec[k] !== 0 || axes.length > 1)) {
+        return {verdict: 'no', rel: def.canonical, display: def.display, actual: found.desc?.display, steps: found.steps}
+      }
+      return {verdict: 'unknown', steps: found.steps}
+    },
+    describePair(aRaw, bRaw) {
+      const a = norm(aRaw)
+      const b = norm(bRaw)
+      const inSteps = isInside(a, b)
+      if (inSteps) return {rel: 'inside', display: 'inside', steps: inSteps, displayFrom: displayByKey.get(a) || aRaw, displayTo: displayByKey.get(b) || bRaw}
+      const outSteps = isOutside(a, b)
+      if (outSteps) return {rel: 'outside', display: 'outside', steps: outSteps, displayFrom: displayByKey.get(a) || aRaw, displayTo: displayByKey.get(b) || bRaw}
+      const found = findVectorRelation(a, b)
+      if (found?.desc) {
+        return {
+          rel: found.desc.canonical,
+          display: found.desc.display,
+          steps: found.steps,
+          displayFrom: displayByKey.get(a) || aRaw,
+          displayTo: displayByKey.get(b) || bRaw
+        }
+      }
+      return null
+    },
+    findEntitiesAtRelationTo(anchorRaw, askedSpatialRaw) {
+      const def = typeof askedSpatialRaw === 'string' ? lookupSpatialRelation(askedSpatialRaw) : askedSpatialRaw
+      if (!def) return []
+      const b = norm(anchorRaw)
+      const hits = []
+      for (const cand of displayByKey.keys()) {
+        if (cand === b) continue
+        const res = this.checkRelation(cand, b, def)
+        if (res.verdict === 'yes') {
+          hits.push({
+            entity: displayByKey.get(cand) || cand,
+            steps: res.steps
+          })
+        }
+      }
+      return hits.sort((x, y) => x.steps.length - y.steps.length)
+    }
+  }
 }

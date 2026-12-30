@@ -11,9 +11,17 @@ import {
   formatClockMinutes,
   convertQuantity,
   humanizeQuantity,
-  humanizeNumber
+  humanizeNumber,
+  lookupUnit
 } from '../kb/units.mjs'
-import {lookupComparativeAxis} from '../kb/lexicon.mjs'
+import {
+  lookupComparativeAxis,
+  lookupKinshipTerm,
+  inferKinshipClosure,
+  lookupSpatialRelation,
+  parseSpatialComplement,
+  inferSpatialClosure
+} from '../kb/lexicon.mjs'
 import {ANAPHOR_WORDS, WH_WORDS} from '../kb/grammar.mjs'
 import {projectFactsAsPremises} from './session-facts.mjs'
 
@@ -66,7 +74,8 @@ export function emptyReasonState() {
     kb: [],
     nextId: 1,
     lastSubject: null,
-    verdicts: {}
+    verdicts: {},
+    values: {}
   }
 }
 
@@ -80,7 +89,8 @@ export function ensureReasonState(state) {
     kb: Array.isArray(r.kb) ? r.kb : [],
     nextId: Number(r.nextId ?? r.premises.length + 1) || 1,
     lastSubject: r.lastSubject ?? null,
-    verdicts: {...(r.verdicts ?? {})}
+    verdicts: {...(r.verdicts ?? {})},
+    values: {...(r.values ?? {})}
   }
 }
 
@@ -204,9 +214,13 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
     return {reason: rs, added: false, premise, duplicate: true}
   }
   let basePremises = rs.premises
+  // Mark earlier positive world-scope `made_of`/`at_loc`/`holds_at` premises `superseded: true` rather than deleting them
+  // so deductive state sees the latest fluent while temporal/belief solvers retain the full chronological history!
   if (polarity > 0 && scope.mode === 'world' && (rel === 'made_of' || rel === 'at_loc' || rel === 'holds_at')) {
-    basePremises = basePremises.filter(
-      p => !(p.turn < premise.turn && p.polarity > 0 && p.scope?.mode === 'world' && p.rel === rel && p.subject === subject)
+    basePremises = basePremises.map(p =>
+      p.turn < premise.turn && p.polarity > 0 && p.scope?.mode === 'world' && p.rel === rel && p.subject === subject
+        ? {...p, superseded: true}
+        : p
     )
   }
   const nextSubj = !ANAPHOR_WORDS.has(cleanSubjDisplay.toLowerCase()) ? cleanSubjDisplay : rs.lastSubject
@@ -359,15 +373,22 @@ const isUniversalEdge = e =>
 
 function collectFacts(reasonState, knowledgeFacts, cs, sessionState = null) {
   const rs = ensureReasonState(reasonState)
-  const activePremises = rs.premises.filter(p => p && !p.retracted)
+  const nonRetractedPremises = rs.premises.filter(p => p && !p.retracted)
+  const activePremises = nonRetractedPremises.filter(p => !p.superseded)
   const projectedSession = sessionState ? projectFactsAsPremises(sessionState) : []
   const seenKeys = new Set(activePremises.map(p => `${p.rel}|${p.subject}|${p.object}|${p.polarity}`))
   const mergedSessionFacts = [...activePremises]
+  const allChronologicalFacts = [...nonRetractedPremises]
+  const seenChronKeys = new Set(nonRetractedPremises.map(p => `${p.rel}|${p.subject}|${p.object}|${p.polarity}`))
   for (const pf of projectedSession) {
     const k = `${pf.rel}|${pf.subject}|${pf.object}|${pf.polarity}`
     if (!seenKeys.has(k)) {
       seenKeys.add(k)
       mergedSessionFacts.push(pf)
+    }
+    if (!seenChronKeys.has(k)) {
+      seenChronKeys.add(k)
+      allChronologicalFacts.push(pf)
     }
   }
   const kbFacts = [
@@ -391,7 +412,7 @@ function collectFacts(reasonState, knowledgeFacts, cs, sessionState = null) {
     }
     return out
   }
-  return {sessionFacts: mergedSessionFacts, kbFacts, csFacts}
+  return {sessionFacts: mergedSessionFacts, allChronologicalFacts, kbFacts, csFacts}
 }
 
 function getAncestors(subject, facts, cs, maxDepth = 6) {
@@ -468,11 +489,12 @@ function parseAnchorStep(anchor) {
   return m ? Number(m[1]) : null
 }
 
-function solveTemporal(subject, rel, object, facts, cs) {
+function solveTemporal(subject, rel, object, facts, cs, prop = '') {
   const s = canonicalTerm(subject, cs?.terms)
   const o = canonicalTerm(object, cs?.terms)
   const temporalEdges = facts.sessionFacts.filter(f => ['before', 'after', 'during', 'until'].includes(f.rel) && f.polarity > 0)
-  const fluentEdges = facts.sessionFacts.filter(f => ['moves_to', 'holds_at', 'at_loc'].includes(f.rel) && f.scope?.mode !== 'believe')
+  const chronPool = facts.allChronologicalFacts ?? facts.sessionFacts
+  const fluentEdges = chronPool.filter(f => ['moves_to', 'holds_at', 'at_loc'].includes(f.rel) && f.scope?.mode !== 'believe')
 
   if (rel === 'at_loc' || rel === 'holds_at' || rel === 'moves_to' || (!temporalEdges.length && fluentEdges.length)) {
     const sorted = [...fluentEdges].sort((a, b) => {
@@ -481,30 +503,91 @@ function solveTemporal(subject, rel, object, facts, cs) {
       if (ta != null && tb != null && ta !== tb) return ta - tb
       return (a.order ?? 0) - (b.order ?? 0)
     })
+    const moverAgents = new Set(sorted.filter(e => e.rel === 'moves_to' && e.polarity > 0).map(e => e.subject))
     const state = new Map()
+    const locHistory = new Map()
     const trace = []
-    for (const e of sorted) {
-      if (e.polarity > 0) {
-        state.set(e.subject, {loc: e.object, edge: e})
-        trace.push(edgeText(e))
-      } else if (state.get(e.subject) && sameTerm(state.get(e.subject).loc, e.object, cs)) {
-        state.delete(e.subject)
-        trace.push(edgeText(e))
-      }
-    }
-    // Follow transitive container movement (e.g. coin in box, box moves_to attic => coin in attic)
-    let found = state.get(s)
-    if (found) {
+
+    const resolveTransitiveLoc = ent => {
+      const entry = state.get(ent)
+      if (!entry) return null
       let hops = 0
-      let loc = found.loc
-      const visited = new Set([s])
-      while (hops < 3 && state.has(loc) && !visited.has(loc)) {
+      let loc = entry.loc
+      const visited = new Set([ent])
+      while (hops < 4 && state.has(loc) && !visited.has(loc)) {
         visited.add(loc)
         loc = state.get(loc).loc
         hops++
       }
-      found = {...found, loc}
+      return loc
     }
+    const snapshotAllHistories = () => {
+      for (const ent of state.keys()) {
+        const effLoc = resolveTransitiveLoc(ent)
+        if (!effLoc || moverAgents.has(effLoc)) continue
+        const hist = locHistory.get(ent) ?? []
+        if (hist.at(-1) !== effLoc) {
+          hist.push(effLoc)
+          locHistory.set(ent, hist)
+        }
+      }
+    }
+
+    for (const e of sorted) {
+      // Support both `holds_at(object, carrier)` and `holds_at(carrierAgent, object)` (e.g. "Mary picked up the football")
+      const isAgentHoldingObject =
+        e.rel === 'holds_at' && moverAgents.has(e.subject) && !moverAgents.has(e.object)
+      const itemKey = isAgentHoldingObject ? e.object : e.subject
+      const targetLoc = isAgentHoldingObject ? e.subject : e.object
+
+      if (e.polarity > 0) {
+        state.set(itemKey, {loc: targetLoc, edge: e})
+        trace.push(edgeText(e))
+        snapshotAllHistories()
+      } else if (state.get(itemKey) && sameTerm(state.get(itemKey).loc, targetLoc, cs)) {
+        // bAbI Task 2: When a carrier drops an object (`holds_at(football, Mary, neg)`), leave it at the carrier's current location!
+        const carrierPlace = resolveTransitiveLoc(targetLoc)
+        if (carrierPlace && !sameTerm(carrierPlace, itemKey, cs)) {
+          state.set(itemKey, {loc: carrierPlace, edge: e})
+        } else {
+          state.delete(itemKey)
+        }
+        trace.push(edgeText(e))
+        snapshotAllHistories()
+      }
+    }
+
+    // bAbI Task 3: "Where was <subject> before <object>?" (`prop === 'before'` and `o` is a location)
+    if (normalizeTerm(prop) === 'before' && s && o) {
+      const hist = locHistory.get(s) ?? []
+      let idx = -1
+      for (let i = hist.length - 1; i >= 0; i--) {
+        if (sameTerm(hist[i], o, cs)) {
+          idx = i
+          break
+        }
+      }
+      if (idx > 0) {
+        const prevLoc = hist[idx - 1]
+        return {
+          verdict: 'yes',
+          openQuery: true,
+          values: [prevLoc],
+          polarity: 1,
+          op: 'temporal',
+          rel,
+          subject: s,
+          object: prevLoc,
+          location: prevLoc,
+          steps: trace,
+          sources: ['session']
+        }
+      }
+      return {verdict: 'unknown', polarity: 0, op: 'temporal', rel, subject: s, object: o, steps: trace, sources: ['session']}
+    }
+
+    const resolvedLoc = resolveTransitiveLoc(s)
+    const found = state.get(s) && resolvedLoc ? {...state.get(s), loc: resolvedLoc} : null
     if (!found) {
       return {verdict: 'unknown', polarity: 0, op: 'temporal', rel, subject: s, object: o, steps: trace, sources: ['session']}
     }
@@ -580,20 +663,54 @@ function solveBelief(subject, rel, object, reasonState, facts, cs) {
   const o = canonicalTerm(object, cs?.terms)
   const agent = activeAgent ?? s
   const entity = activeAgent ? s : o
-  const sorted = [...facts.sessionFacts].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+  const chronPool = facts.allChronologicalFacts ?? facts.sessionFacts
+  const sorted = [...chronPool].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+
+  // Identify known agents in the scene (anyone who `sees`, is `told`, has `believe` scope, or equals `agent`)
+  const knownAgents = new Set([agent].filter(Boolean))
+  for (const e of sorted) {
+    if (e.rel === 'sees' || e.rel === 'told') knownAgents.add(e.subject)
+    if (e.scope?.agent) knownAgents.add(canonicalTerm(e.scope.agent, cs?.terms))
+  }
 
   const worldState = new Map()
   const agentBelief = new Map()
   const agentSeeing = new Map()
+  const objectSceneRoom = new Map()
+  let agentInitialRoom = null
+  let agentCurrentRoom = null
   const steps = []
+
+  const resolveWorldRoom = ent => {
+    let cur = ent
+    const seen = new Set()
+    for (let h = 0; h < 4 && worldState.has(cur) && !seen.has(cur); h++) {
+      seen.add(cur)
+      cur = worldState.get(cur).loc
+    }
+    return cur
+  }
 
   for (const e of sorted) {
     const sc = e.scope ?? {mode: 'world'}
-    if (e.rel === 'sees' || e.rel === 'told') {
+    if (e.rel === 'sees') {
       if (sameTerm(e.subject, agent, cs)) {
         agentSeeing.set(e.object, e.polarity > 0)
-        if (e.rel === 'told' && e.polarity > 0 && worldState.has(e.object)) {
+        if (e.polarity > 0 && worldState.has(e.object)) {
           agentBelief.set(e.object, worldState.get(e.object))
+        }
+        steps.push(edgeText(e))
+      }
+      continue
+    }
+    if (e.rel === 'told') {
+      // Support both `told(agent, object)` ("Sally is told about the coin") and `told(teller, agent)` ("Anne tells Sally")
+      if (e.polarity > 0 && sameTerm(e.subject, agent, cs) && worldState.has(e.object)) {
+        agentBelief.set(e.object, worldState.get(e.object))
+        steps.push(edgeText(e))
+      } else if (e.polarity > 0 && sameTerm(e.object, agent, cs)) {
+        for (const [k, v] of worldState.entries()) {
+          if (!knownAgents.has(k)) agentBelief.set(k, v)
         }
         steps.push(edgeText(e))
       }
@@ -607,17 +724,49 @@ function solveBelief(subject, rel, object, reasonState, facts, cs) {
         }
         continue
       }
+      // Track `agent`'s own room presence (ToMi / Sally-Anne room departure & return)
+      if (sameTerm(e.subject, agent, cs)) {
+        if (e.polarity > 0) {
+          agentCurrentRoom = e.object
+          if (!agentInitialRoom) agentInitialRoom = e.object
+        } else if (agentCurrentRoom && sameTerm(agentCurrentRoom, e.object, cs)) {
+          agentCurrentRoom = '__away__'
+        }
+        worldState.set(e.subject, {loc: e.object, edge: e})
+        steps.push(edgeText(e))
+        continue
+      }
+
+      if (e.polarity < 0) continue
       worldState.set(e.subject, {loc: e.object, edge: e})
       steps.push(edgeText(e))
-      const saw = agentSeeing.get(e.subject) === true || agentSeeing.get('all') === true
-      if (!agentBelief.has(e.subject) && agentSeeing.get(e.subject) !== false) {
+
+      // Record scene room of container/object when first placed while agent is present
+      const containerRoom = worldState.has(e.object) ? resolveWorldRoom(e.object) : agentInitialRoom
+      if (containerRoom && !objectSceneRoom.has(e.subject)) {
+        objectSceneRoom.set(e.subject, containerRoom)
+      }
+      const sceneRoom = objectSceneRoom.get(e.subject) || containerRoom
+      const agentAbsentFromRoom =
+        Boolean(agentCurrentRoom) &&
+        (agentCurrentRoom === '__away__' || (sceneRoom && !sameTerm(agentCurrentRoom, sceneRoom, cs)))
+
+      const explicitSee = agentSeeing.get(e.subject)
+      const saw =
+        explicitSee === true ||
+        agentSeeing.get('all') === true ||
+        (explicitSee !== false && Boolean(agentCurrentRoom) && Boolean(sceneRoom) && sameTerm(agentCurrentRoom, sceneRoom, cs))
+
+      if (!agentBelief.has(e.subject) && explicitSee !== false && !agentAbsentFromRoom) {
         agentBelief.set(e.subject, {loc: e.object, edge: e})
       } else if (saw) {
         agentBelief.set(e.subject, {loc: e.object, edge: e})
       }
     }
   }
-  const target = entity || (worldState.size === 1 ? [...worldState.keys()][0] : '')
+
+  const nonAgentKeys = [...worldState.keys()].filter(k => !knownAgents.has(k))
+  const target = entity || (nonAgentKeys.length === 1 ? nonAgentKeys[0] : worldState.size === 1 ? [...worldState.keys()][0] : '')
   const believed = agentBelief.get(target)
   const actual = worldState.get(target)
   if (!believed) return {verdict: 'unknown', polarity: 0, op: 'belief', rel, subject: agent, object: target, steps, sources: ['session']}
@@ -735,6 +884,8 @@ function solveConnected(subject, rel, object, facts, cs) {
       displaySubject: dispS,
       displayObject: dispO,
       pathNodes,
+      hopCount: certainPath.edges.length,
+      shortestPath: pathNodes.join(' → '),
       steps: certainPath.edges.map(edgeText),
       sources: ['session']
     }
@@ -1062,6 +1213,308 @@ function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false) {
   return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, steps: [], sources: []}
 }
 
+// Parse a kinship edge from a `reasonState` premise (supports `prop="mother"`, `"Bob's mother"`, or `"mother of Bob"`).
+function extractKinshipSeedEdges(sessionFacts) {
+  const edges = []
+  for (const f of sessionFacts ?? []) {
+    if (f.polarity <= 0 || f.scope?.mode === 'believe') continue
+    const rawS = String(f.rawSubject || f.subject || '').trim()
+    const rawO = String(f.rawObject || f.object || '').trim()
+    const rawP = String(f.prop || '').trim()
+    if (!rawS || !rawO) continue
+
+    if (rawP) {
+      const k = lookupKinshipTerm(rawP)
+      if (k) {
+        edges.push({from: rawS, to: rawO, rawFrom: rawS, rawTo: rawO, base: k.base, fromGender: k.gender, step: `${rawS} is ${k.word} of ${rawO}`})
+        continue
+      }
+    }
+    // Check `"Bob's mother"` or `"the mother of Bob"` in `rawO` ("Alice is Bob's mother")
+    const genMatch = rawO.match(/^(.+?)(?:'s|’s)\s+([a-z\s-]+)$/i)
+    if (genMatch) {
+      const k = lookupKinshipTerm(genMatch[2])
+      if (k) {
+        const target = genMatch[1].trim()
+        edges.push({from: rawS, to: target, rawFrom: rawS, rawTo: target, base: k.base, fromGender: k.gender, step: `${rawS} is ${target}'s ${k.word}`})
+        continue
+      }
+    }
+    const ofMatch = rawO.match(/^(?:the\s+|a\s+|an\s+)?([a-z\s-]+?)\s+of\s+(.+)$/i)
+    if (ofMatch) {
+      const k = lookupKinshipTerm(ofMatch[1])
+      if (k) {
+        const target = ofMatch[2].trim()
+        edges.push({from: rawS, to: target, rawFrom: rawS, rawTo: target, base: k.base, fromGender: k.gender, step: `${rawS} is ${k.word} of ${target}`})
+        continue
+      }
+    }
+    // Check `"Bob's mother"` in `rawS` ("Bob's mother is Alice")
+    const subjGen = rawS.match(/^(.+?)(?:'s|’s)\s+([a-z\s-]+)$/i)
+    if (subjGen) {
+      const k = lookupKinshipTerm(subjGen[2])
+      if (k) {
+        const target = subjGen[1].trim()
+        edges.push({from: rawO, to: target, rawFrom: rawO, rawTo: target, base: k.base, fromGender: k.gender, step: `${rawO} is ${target}'s ${k.word}`})
+      }
+    }
+  }
+  return edges
+}
+
+function solveKinship(subject, rel, object, prop, facts, isWhQuestion = false) {
+  const seedEdges = extractKinshipSeedEdges(facts.sessionFacts)
+  if (!seedEdges.length) return null
+  const closure = inferKinshipClosure(seedEdges, 3)
+
+  // Unpack `object` if given as `"Clara's grandmother"` or `"grandmother of Clara"`
+  let effObj = String(object ?? '').trim()
+  let effRole = String(prop ?? '').trim()
+  const objGen = effObj.match(/^(.+?)(?:'s|’s)\s+([a-z\s-]+)$/i)
+  if (objGen && lookupKinshipTerm(objGen[2])) {
+    effObj = objGen[1].trim()
+    effRole = objGen[2].trim()
+  } else {
+    const objOf = effObj.match(/^(?:the\s+|a\s+|an\s+)?([a-z\s-]+?)\s+of\s+(.+)$/i)
+    if (objOf && lookupKinshipTerm(objOf[1])) {
+      effRole = objOf[1].trim()
+      effObj = objOf[2].trim()
+    }
+  }
+  const subjGen = String(subject ?? '').trim().match(/^(.+?)(?:'s|’s)\s+([a-z\s-]+)$/i)
+  let effSubj = String(subject ?? '').trim()
+  if (subjGen && lookupKinshipTerm(subjGen[2]) && (!effObj || WH_WORDS.has(effObj.toLowerCase()))) {
+    effObj = subjGen[1].trim()
+    effRole = subjGen[2].trim()
+    effSubj = ''
+  }
+
+  const subjIsEmptyOrWh = !effSubj || WH_WORDS.has(effSubj.toLowerCase())
+  const roleSpec = lookupKinshipTerm(effRole)
+
+  // 1. Entity WH-query: "Who is Clara's grandmother?" (`subj='', effObj='Clara', effRole='grandmother'`)
+  if ((isWhQuestion || subjIsEmptyOrWh) && subjIsEmptyOrWh && effObj && roleSpec) {
+    const hits = closure.findRelativesOf(effObj, effRole)
+    if (hits.length) {
+      return {
+        verdict: 'yes',
+        openQuery: true,
+        values: hits.map(h => h.displayFrom),
+        polarity: 1,
+        op: 'check',
+        rel: 'kinship',
+        subject: hits[0].displayFrom,
+        object: hits[0].displayTo,
+        prop: hits[0].label,
+        steps: hits[0].steps,
+        sources: ['session']
+      }
+    }
+    return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'kinship', subject: '', object: effObj, prop: effRole, steps: [], sources: ['session']}
+  }
+
+  // 2. Relation WH-query: "How is Alice related to Clara?" (`effSubj='Alice', effObj='Clara', !roleSpec`)
+  if (effSubj && effObj && !roleSpec && (isWhQuestion || ['kinship', 'related', 'relation'].includes(effRole.toLowerCase()))) {
+    const hit = closure.queryPair(effSubj, effObj)
+    if (hit) {
+      return {
+        verdict: 'yes',
+        openQuery: true,
+        values: [hit.label],
+        polarity: 1,
+        op: 'check',
+        rel: 'kinship',
+        subject: hit.displayFrom,
+        object: hit.displayTo,
+        prop: hit.label,
+        steps: hit.steps,
+        sources: ['session']
+      }
+    }
+    return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'kinship', subject: effSubj, object: effObj, steps: [], sources: ['session']}
+  }
+
+  // 3. Polar kinship check: "Is Alice Clara's grandmother?" (`effSubj='Alice', effObj='Clara', roleSpec`)
+  if (effSubj && effObj && roleSpec) {
+    const m = closure.matchesRole(effSubj, effObj, effRole)
+    if (!m.matched) {
+      return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'kinship', subject: effSubj, object: effObj, prop: effRole, steps: [], sources: ['session']}
+    }
+    return {
+      verdict: m.verdict,
+      polarity: m.verdict === 'yes' ? 1 : -1,
+      op: 'check',
+      rel: 'kinship',
+      subject: m.actual.displayFrom,
+      object: m.actual.displayTo,
+      prop: effRole,
+      actualRelation: m.actual.label,
+      steps: m.actual.steps,
+      sources: ['session']
+    }
+  }
+  return null
+}
+
+function extractSpatialSeedEdges(sessionFacts) {
+  const edges = []
+  for (const f of sessionFacts ?? []) {
+    if (f.polarity <= 0 || f.scope?.mode === 'believe') continue
+    const rawS = String(f.rawSubject || f.subject || '').trim()
+    const rawO = String(f.rawObject || f.object || '').trim()
+    const rawP = String(f.prop || '').trim()
+    if (!rawS || !rawO) continue
+
+    if (rawP) {
+      const sp = lookupSpatialRelation(rawP)
+      if (sp) {
+        edges.push({from: rawS, to: rawO, rawFrom: rawS, rawTo: rawO, spatial: sp})
+        continue
+      }
+    }
+    const parsedComp = parseSpatialComplement(rawO)
+    if (parsedComp) {
+      edges.push({from: rawS, to: parsedComp.object, rawFrom: rawS, rawTo: parsedComp.object, spatial: parsedComp.spatial})
+    }
+  }
+  return edges
+}
+
+function solveSpatial(subject, rel, object, prop, facts, isWhQuestion = false) {
+  const seedEdges = extractSpatialSeedEdges(facts.sessionFacts)
+  if (!seedEdges.length) return null
+  const closure = inferSpatialClosure(seedEdges, 5)
+
+  let effSubj = String(subject ?? '').trim()
+  let effObj = String(object ?? '').trim()
+  let effSpat = lookupSpatialRelation(prop)
+  if (!effSpat && effObj) {
+    const parsed = parseSpatialComplement(effObj)
+    if (parsed) {
+      effSpat = parsed.spatial
+      effObj = parsed.object
+    }
+  }
+  const subjIsEmptyOrWh = !effSubj || WH_WORDS.has(effSubj.toLowerCase())
+
+  // 1. Entity WH-query: "What is to the right of the cup?" (`subj='', effObj='cup', effSpat='right'`)
+  if ((isWhQuestion || subjIsEmptyOrWh) && subjIsEmptyOrWh && effObj && effSpat) {
+    const hits = closure.findEntitiesAtRelationTo(effObj, effSpat)
+    if (hits.length) {
+      return {
+        verdict: 'yes',
+        openQuery: true,
+        values: hits.map(h => h.entity),
+        polarity: 1,
+        op: 'check',
+        rel: 'spatial',
+        subject: hits[0].entity,
+        object: effObj,
+        prop: effSpat.display,
+        steps: hits[0].steps,
+        sources: ['session']
+      }
+    }
+    return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'spatial', subject: '', object: effObj, prop: effSpat.display, steps: [], sources: ['session']}
+  }
+
+  // 2. Direction WH-query: "Where is A relative to C?" (`effSubj='A', effObj='C', !effSpat`)
+  if (effSubj && effObj && !effSpat && (isWhQuestion || ['spatial', 'direction', 'relative'].includes(String(prop ?? '').toLowerCase()))) {
+    const desc = closure.describePair(effSubj, effObj)
+    if (desc) {
+      return {
+        verdict: 'yes',
+        openQuery: true,
+        values: [desc.display],
+        polarity: 1,
+        op: 'check',
+        rel: 'spatial',
+        subject: desc.displayFrom,
+        object: desc.displayTo,
+        prop: desc.display,
+        steps: desc.steps,
+        sources: ['session']
+      }
+    }
+    return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'spatial', subject: effSubj, object: effObj, steps: [], sources: ['session']}
+  }
+
+  // 3. Polar spatial check: "Is A northwest of C?", "Is C to the right of A?", "Is coin inside box?"
+  if (effSubj && effObj && effSpat) {
+    const chk = closure.checkRelation(effSubj, effObj, effSpat)
+    return {
+      verdict: chk.verdict,
+      polarity: chk.verdict === 'yes' ? 1 : chk.verdict === 'no' ? -1 : 0,
+      op: 'check',
+      rel: 'spatial',
+      subject: effSubj,
+      object: effObj,
+      prop: effSpat.display,
+      ...(chk.actual ? {actualSpatial: chk.actual} : {}),
+      steps: chk.steps,
+      sources: ['session']
+    }
+  }
+  return null
+}
+
+function solveAntonym(subject, object, facts, cs, isWhQuestion = false) {
+  const s = canonicalTerm(subject, cs?.terms)
+  const o = canonicalTerm(object, cs?.terms)
+  if (!s) return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'antonym_of', subject: s, object: o, steps: [], sources: []}
+  const ants = new Set(cs?.antonymsOf?.(s) ?? [])
+  const sources = new Set(ants.size ? ['commonsense'] : [])
+  for (const kf of [...facts.sessionFacts, ...facts.kbFacts]) {
+    if (kf.rel === 'antonym_of' && kf.polarity > 0) {
+      if (sameTerm(kf.subject, s, cs)) {
+        ants.add(kf.object)
+        sources.add(kf.source || kf.origin || 'knowledge')
+      } else if (sameTerm(kf.object, s, cs)) {
+        ants.add(kf.subject)
+        sources.add(kf.source || kf.origin || 'knowledge')
+      }
+    }
+  }
+  const invComp = lookupComparativeAxis(s)?.inverse
+  if (invComp) {
+    ants.add(invComp)
+    sources.add('lexicon.comparatives')
+  }
+  const antList = [...ants]
+  if ((isWhQuestion && (!o || sameTerm(s, o, cs))) || !o) {
+    if (!antList.length) return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'antonym_of', subject: s, object: '', steps: [], sources: []}
+    return {
+      verdict: 'yes',
+      openQuery: true,
+      values: antList.slice(0, 3),
+      polarity: 1,
+      op: 'check',
+      rel: 'antonym_of',
+      subject: s,
+      object: antList[0],
+      steps: [`${s} is opposite to ${antList[0]}`],
+      sources: [...sources]
+    }
+  }
+  const isAnt = antList.some(a => sameTerm(a, o, cs))
+  if (isAnt) {
+    return {
+      verdict: 'yes',
+      polarity: 1,
+      op: 'check',
+      rel: 'antonym_of',
+      subject: s,
+      object: o,
+      steps: [`${s} and ${o} are antonyms`],
+      sources: [...sources]
+    }
+  }
+  if (sameTerm(s, o, cs)) {
+    return {verdict: 'no', polarity: -1, op: 'check', rel: 'antonym_of', subject: s, object: o, steps: [`${s} is identical to ${o}`], sources: ['solver']}
+  }
+  return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'antonym_of', subject: s, object: o, steps: [], sources: [...sources]}
+}
+
 export function solveReasonQuery(
   reasonState,
   args,
@@ -1090,6 +1543,14 @@ export function solveReasonQuery(
   }
 
   if (rel === 'connected_to') return attachCasing(solveConnected(subject, rel, object, facts, cs))
+  if (rel === 'antonym_of') return attachCasing(solveAntonym(subject, object, facts, cs, isWhQuestion))
+
+  // Check kinship & 2D spatial composition when premises + query carry kinship or spatial structure
+  const kinSolved = solveKinship(subject, rel, object, prop, facts, isWhQuestion)
+  if (kinSolved) return attachCasing(kinSolved)
+  const spatSolved = solveSpatial(subject, rel, object, prop, facts, isWhQuestion)
+  if (spatSolved) return attachCasing(spatSolved)
+
   if (rel === 'more_than' || rel === 'less_than') {
     return attachCasing(solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion))
   }
@@ -1114,7 +1575,7 @@ export function solveReasonQuery(
     }
   }
 
-  if (op === 'temporal') return attachCasing(solveTemporal(subject, rel, object, facts, cs))
+  if (op === 'temporal') return attachCasing(solveTemporal(subject, rel, object, facts, cs, prop))
   if (op === 'belief') return attachCasing(solveBelief(subject, rel, object, reasonState, facts, cs))
   if (op === 'deontic') {
     const s = canonicalTerm(subject, cs?.terms)
@@ -1129,8 +1590,24 @@ export function solveReasonQuery(
   return attachCasing({...solveDeductive(subject, rel, object, facts, cs, isWhQuestion), op})
 }
 
-function parseClockOrDuration(raw) {
-  const s = String(raw ?? '').trim().toLowerCase().replace(/^(?:at|from|until|by|for|about|in|after)\s+/, '')
+function parseClockOrDurationOperand(opnd) {
+  if (opnd && typeof opnd === 'object' && opnd.isStructuredQuantity) {
+    if (opnd.unit === 'clock' || opnd.scale === 'clock') {
+      return {
+        kind: 'clock',
+        minutes: Number(opnd.value),
+        use12h: Boolean(opnd.clockMeta?.use12h),
+        zeroPaddedHour: Boolean(opnd.clockMeta?.zeroPaddedHour)
+      }
+    }
+    const uInfo = opnd.unit ? lookupUnit(opnd.unit) : null
+    if (uInfo?.scale === 'duration' || opnd.scale === 'duration') {
+      const mins = convertQuantity(opnd.value, opnd.unit || 'minute', 'minute')
+      if (mins !== null) return {kind: 'duration', minutes: mins}
+    }
+    return null
+  }
+  const s = String(opnd ?? '').trim().toLowerCase().replace(/^(?:at|from|until|by|for|about|in|after)\s+/, '')
   if (!s) return null
   const clock = parseClockTime(s)
   if (clock) {
@@ -1163,70 +1640,326 @@ function fmtMinutes(mins) {
   return `${sign}${m} ${m === 1 ? 'minute' : 'minutes'}`
 }
 
+function normalizeCalcOperand(raw) {
+  if (raw && typeof raw === 'object' && raw.isStructuredQuantity) {
+    const val = Number(raw.value ?? raw.amount)
+    if (!Number.isFinite(val)) return null
+    const rawUnit = String(raw.unit ?? '').trim()
+    if (rawUnit === 'clock') return null // handled by clock path
+    const uInfo = rawUnit ? lookupUnit(rawUnit) : null
+    const unit = uInfo ? uInfo.unit : rawUnit
+    const scale = uInfo ? uInfo.scale : unit ? `count:${unit.toLowerCase()}` : 'scalar'
+    const canonicalValue = uInfo ? val * uInfo.factor : val
+    return {
+      isStructured: true,
+      wireId: raw.wireId || '',
+      value: val,
+      unit,
+      countNoun: '',
+      scale,
+      isScalar: !unit,
+      canonicalValue,
+      subject: String(raw.subject ?? '').trim(),
+      source: String(raw.source ?? 'calculator').trim(),
+      citations: Array.isArray(raw.citations) ? [...raw.citations] : raw.source ? [String(raw.source)] : []
+    }
+  }
+  const pq = parseQuantityPhrase(raw)
+  if (!pq || !Number.isFinite(pq.value)) return null
+  const singularCount =
+    pq.countNoun
+      ? pq.countNoun === 'people'
+        ? 'person'
+        : pq.countNoun.endsWith('s') && pq.countNoun.length > 3
+          ? pq.countNoun.slice(0, -1)
+          : pq.countNoun
+      : ''
+  const unit = pq.unit || ''
+  const effUnit = unit || singularCount
+  const scale = unit ? pq.scale : singularCount ? `count:${singularCount.toLowerCase()}` : 'scalar'
+  return {
+    isStructured: false,
+    wireId: '',
+    value: pq.value,
+    unit: effUnit,
+    countNoun: pq.countNoun || '',
+    scale,
+    isScalar: !effUnit,
+    canonicalValue: pq.canonicalValue ?? pq.value,
+    subject: '',
+    source: 'utterance',
+    citations: []
+  }
+}
+
+function formatQuantityWithEntityUnit(val, unit, fallbackCountNoun = '') {
+  if (unit) {
+    if (lookupUnit(unit)) return humanizeQuantity(val, unit)
+    const rounded = Math.round(Number(val) * 1e6) / 1e6
+    const numStr = humanizeNumber(rounded)
+    const plural =
+      unit === 'person'
+        ? 'people'
+        : unit === 'child'
+          ? 'children'
+          : unit === 'foot'
+            ? 'feet'
+            : unit.endsWith('s')
+              ? unit
+              : `${unit}s`
+    return `${numStr} ${Math.abs(rounded) === 1 ? unit : plural}`
+  }
+  if (fallbackCountNoun) {
+    const singular =
+      fallbackCountNoun.endsWith('s') && fallbackCountNoun.length > 3
+        ? fallbackCountNoun.slice(0, -1)
+        : fallbackCountNoun
+    return `${humanizeNumber(val)} ${Math.abs(val) === 1 ? singular : fallbackCountNoun}`
+  }
+  return humanizeNumber(val)
+}
+
 export function computeReasonCalc(opRaw, aRaw, bRaw) {
   const op = stripPrefixes(opRaw)
-  if (op === 'time_diff') {
-    const oa = parseClockOrDuration(aRaw)
-    const ob = parseClockOrDuration(bRaw)
-    if (!oa || !ob || oa.kind !== ob.kind) return {ok: false, error: 'incompatible-time-operands'}
-    let diff = ob.minutes - oa.minutes
-    if (diff < 0 && oa.kind === 'clock') diff += 1440
-    return {ok: true, op, value: diff, unit: 'minute', text: fmtMinutes(diff)}
+  const mergeCitations = (oa, ob) => [...new Set([...(oa?.citations ?? []), ...(ob?.citations ?? [])].filter(Boolean))]
+  const mergeSources = (oa, ob) => {
+    const list = [oa?.source, ob?.source].filter(x => x && x !== 'utterance')
+    return [...new Set([...list, 'calculator'])]
   }
-  if (op === 'time_add' || (op === 'add' && (parseClockTime(aRaw) || parseClockTime(bRaw)))) {
-    let oa = parseClockOrDuration(aRaw)
-    let ob = parseClockOrDuration(bRaw)
-    // When adding a duration to a clock time and the second operand was bound as a bare number
-    // (e.g. "begins at 10:20 and lasts 25 minutes" -> a="10:20", b="25"), interpret bare integer as minutes.
+
+  const oaTime = parseClockOrDurationOperand(aRaw)
+  const obTime = parseClockOrDurationOperand(bRaw)
+
+  if (op === 'time_diff') {
+    if (!oaTime || !obTime || oaTime.kind !== obTime.kind) return {ok: false, error: 'incompatible-time-operands'}
+    let diff = obTime.minutes - oaTime.minutes
+    if (diff < 0 && oaTime.kind === 'clock') diff += 1440
+    return {
+      ok: true,
+      op,
+      value: diff,
+      unit: 'minute',
+      scale: 'duration',
+      text: fmtMinutes(diff),
+      quantity: {subject: '', amount: diff, unit: 'minute', scale: 'duration', source: 'calculator'}
+    }
+  }
+  if (op === 'time_add' || (op === 'add' && (oaTime?.kind === 'clock' || obTime?.kind === 'clock'))) {
+    let oa = oaTime
+    let ob = obTime
     if (oa?.kind === 'clock' && !ob) {
-      const bareB = parseNumberToken(bRaw)
+      const bareB = typeof bRaw === 'object' ? Number(bRaw.value) : parseNumberToken(bRaw)
       if (bareB !== null && Number.isFinite(bareB)) ob = {kind: 'duration', minutes: bareB}
     } else if (ob?.kind === 'clock' && !oa) {
-      const bareA = parseNumberToken(aRaw)
+      const bareA = typeof aRaw === 'object' ? Number(aRaw.value) : parseNumberToken(aRaw)
       if (bareA !== null && Number.isFinite(bareA)) oa = {kind: 'duration', minutes: bareA}
     }
     if (oa?.kind === 'clock' && ob?.kind === 'duration') {
       const total = oa.minutes + ob.minutes
-      return {ok: true, op: 'time_add', value: total, unit: 'clock', text: fmtClock(total, oa.use12h, oa.zeroPaddedHour)}
+      const formatted = fmtClock(total, oa.use12h, oa.zeroPaddedHour)
+      return {
+        ok: true,
+        op: 'time_add',
+        value: total,
+        unit: 'clock',
+        scale: 'clock',
+        text: formatted,
+        quantity: {
+          subject: '',
+          amount: total,
+          unit: 'clock',
+          scale: 'clock',
+          clockMeta: {use12h: oa.use12h, zeroPaddedHour: oa.zeroPaddedHour, formatted},
+          source: 'calculator'
+        }
+      }
     }
     if (ob?.kind === 'clock' && oa?.kind === 'duration') {
       const total = ob.minutes + oa.minutes
-      return {ok: true, op: 'time_add', value: total, unit: 'clock', text: fmtClock(total, ob.use12h, ob.zeroPaddedHour)}
+      const formatted = fmtClock(total, ob.use12h, ob.zeroPaddedHour)
+      return {
+        ok: true,
+        op: 'time_add',
+        value: total,
+        unit: 'clock',
+        scale: 'clock',
+        text: formatted,
+        quantity: {
+          subject: '',
+          amount: total,
+          unit: 'clock',
+          scale: 'clock',
+          clockMeta: {use12h: ob.use12h, zeroPaddedHour: ob.zeroPaddedHour, formatted},
+          source: 'calculator'
+        }
+      }
     }
     if (oa?.kind === 'duration' && ob?.kind === 'duration') {
       const sum = oa.minutes + ob.minutes
-      return {ok: true, op: 'time_add', value: sum, unit: 'minute', text: fmtMinutes(sum)}
+      return {
+        ok: true,
+        op: 'time_add',
+        value: sum,
+        unit: 'minute',
+        scale: 'duration',
+        text: fmtMinutes(sum),
+        quantity: {subject: '', amount: sum, unit: 'minute', scale: 'duration', source: 'calculator'}
+      }
     }
     return {ok: false, error: 'invalid-time-add-operands'}
   }
-  if (op === 'sub' && (parseClockTime(aRaw) || parseClockTime(bRaw))) {
-    const oa = parseClockOrDuration(aRaw)
-    const ob = parseClockOrDuration(bRaw)
-    if (oa?.kind === 'clock' && ob?.kind === 'clock') {
-      let diff = oa.minutes - ob.minutes
+  if (op === 'sub' && (oaTime?.kind === 'clock' || obTime?.kind === 'clock')) {
+    if (oaTime?.kind === 'clock' && obTime?.kind === 'clock') {
+      let diff = oaTime.minutes - obTime.minutes
       if (diff < 0) diff += 1440
-      return {ok: true, op: 'time_diff', value: diff, unit: 'minute', text: fmtMinutes(diff)}
+      return {
+        ok: true,
+        op: 'time_diff',
+        value: diff,
+        unit: 'minute',
+        scale: 'duration',
+        text: fmtMinutes(diff),
+        quantity: {subject: '', amount: diff, unit: 'minute', scale: 'duration', source: 'calculator'}
+      }
     }
-    if (oa?.kind === 'clock' && ob?.kind === 'duration') {
-      const total = oa.minutes - ob.minutes
-      return {ok: true, op: 'time_sub', value: total, unit: 'clock', text: fmtClock(total, oa.use12h, oa.zeroPaddedHour)}
+    if (oaTime?.kind === 'clock' && obTime?.kind === 'duration') {
+      const total = oaTime.minutes - obTime.minutes
+      const formatted = fmtClock(total, oaTime.use12h, oaTime.zeroPaddedHour)
+      return {
+        ok: true,
+        op: 'time_sub',
+        value: total,
+        unit: 'clock',
+        scale: 'clock',
+        text: formatted,
+        quantity: {
+          subject: '',
+          amount: total,
+          unit: 'clock',
+          scale: 'clock',
+          clockMeta: {use12h: oaTime.use12h, zeroPaddedHour: oaTime.zeroPaddedHour, formatted},
+          source: 'calculator'
+        }
+      }
+    }
+    return {ok: false, error: 'incompatible-time-operands'}
+  }
+
+  const qa = normalizeCalcOperand(aRaw)
+  const qb = normalizeCalcOperand(bRaw)
+  if (!qa || !qb) return {ok: false, error: 'invalid-numeric-operands'}
+
+  const citations = mergeCitations(qa, qb)
+  const sources = mergeSources(qa, qb)
+
+  // `mul` and `div`: handle scalar counts × per-entity quantities (e.g. `2 * 8 legs = 16 legs`, `2 spiders * 8 legs = 16 legs`)
+  if (op === 'mul') {
+    if (!qa.isScalar && !qb.isScalar && !qa.scale.startsWith('count:') && !qb.scale.startsWith('count:')) {
+      return {ok: false, error: `incompatible-multiply-dimensions:${qa.unit}-by-${qb.unit}`}
+    }
+    const val = Math.round(qa.value * qb.value * 1e6) / 1e6
+    let outUnit = ''
+    let outScale = 'scalar'
+    if (qa.isScalar && !qb.isScalar) {
+      outUnit = qb.unit
+      outScale = qb.scale
+    } else if (qb.isScalar && !qa.isScalar) {
+      outUnit = qa.unit
+      outScale = qa.scale
+    } else if (qa.scale.startsWith('count:') && !qb.isScalar) {
+      // e.g. `2 spiders * 8 legs` -> `16 legs`
+      outUnit = qb.unit
+      outScale = qb.scale
+    } else if (qb.scale.startsWith('count:') && !qa.isScalar) {
+      outUnit = qa.unit
+      outScale = qa.scale
+    }
+    const carriedSubj = qa.subject && !qb.subject ? qa.subject : qb.subject && !qa.subject ? qb.subject : ''
+    const text = formatQuantityWithEntityUnit(val, outUnit, qa.countNoun || qb.countNoun)
+    return {
+      ok: true,
+      op,
+      value: val,
+      unit: outUnit,
+      scale: outScale,
+      subject: carriedSubj,
+      citations,
+      sources,
+      text,
+      quantity: {
+        subject: carriedSubj,
+        amount: val,
+        unit: outUnit,
+        scale: outScale,
+        source: citations[0] || sources[0] || 'calculator',
+        citations,
+        op
+      }
     }
   }
 
-  const qa = parseQuantityPhrase(aRaw)
-  const qb = parseQuantityPhrase(bRaw)
-  if (!qa || !qb) return {ok: false, error: 'invalid-numeric-operands'}
+  if (op === 'div') {
+    if (qb.value === 0) return {ok: false, error: 'division-by-zero'}
+    let va = qa.value
+    let vb = qb.value
+    let outUnit = ''
+    let outScale = 'scalar'
+    if (!qa.isScalar && qb.isScalar) {
+      outUnit = qa.unit
+      outScale = qa.scale
+    } else if (!qa.isScalar && !qb.isScalar) {
+      if (qa.scale !== qb.scale) return {ok: false, error: `incompatible-units:${qa.unit}-vs-${qb.unit}`}
+      if (qa.unit !== qb.unit && lookupUnit(qa.unit) && lookupUnit(qb.unit)) {
+        const convB = convertQuantity(qb.value, qb.unit, qa.unit)
+        if (convB === null) return {ok: false, error: 'unit-conversion-failed'}
+        vb = convB
+      }
+      outUnit = ''
+      outScale = 'scalar'
+    }
+    const val = Math.round((va / vb) * 1e6) / 1e6
+    const carriedSubj = qa.subject && !qb.subject ? qa.subject : ''
+    const text = formatQuantityWithEntityUnit(val, outUnit)
+    return {
+      ok: true,
+      op,
+      value: val,
+      unit: outUnit,
+      scale: outScale,
+      subject: carriedSubj,
+      citations,
+      sources,
+      text,
+      quantity: {
+        subject: carriedSubj,
+        amount: val,
+        unit: outUnit,
+        scale: outScale,
+        source: citations[0] || sources[0] || 'calculator',
+        citations,
+        op
+      }
+    }
+  }
 
-  // Unit-aware conversion when operands carry units
+  // `add`, `sub`, `compare`, `min`, `max` require compatible physical/count dimensions whenever both carry units!
+  if (!qa.isScalar && !qb.isScalar && qa.scale !== qb.scale) {
+    return {ok: false, error: `incompatible-units:${qa.unit}-vs-${qb.unit}`}
+  }
+  // Also reject mixing a typed `@v*` measured quantity with a typed `@v*` dimensionless scalar from a different property
+  if (qa.isStructured && qb.isStructured && qa.isScalar !== qb.isScalar) {
+    return {ok: false, error: `incompatible-units:${qa.unit || 'scalar'}-vs-${qb.unit || 'scalar'}`}
+  }
+
   let va = qa.value
   let vb = qb.value
   let outUnit = qa.unit || qb.unit || ''
+  let outScale = !qa.isScalar ? qa.scale : !qb.isScalar ? qb.scale : 'scalar'
   const outCountNoun = !outUnit ? qa.countNoun || qb.countNoun || '' : ''
-  if (qa.unit && qb.unit && qa.unit !== qb.unit) {
-    if (qa.scale !== qb.scale) return {ok: false, error: `incompatible-units:${qa.unit}-vs-${qb.unit}`}
+
+  if (!qa.isScalar && !qb.isScalar && qa.unit !== qb.unit) {
     const convB = convertQuantity(qb.value, qb.unit, qa.unit)
-    if (convB === null) return {ok: false, error: 'unit-conversion-failed'}
-    // Convert into the smaller granularity unit for clean integer arithmetic (e.g. week + days -> days)
+    if (convB === null) return {ok: false, error: `incompatible-units:${qa.unit}-vs-${qb.unit}`}
     if (qa.canonicalValue / Math.max(1e-9, qa.value) > qb.canonicalValue / Math.max(1e-9, qb.value)) {
       va = convertQuantity(qa.value, qa.unit, qb.unit)
       vb = qb.value
@@ -1237,46 +1970,115 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
     }
   }
 
-  const fmtCountOrUnit = val => {
-    if (outUnit) return humanizeQuantity(val, outUnit)
-    if (outCountNoun) {
-      const singular = outCountNoun.endsWith('s') && outCountNoun.length > 3 ? outCountNoun.slice(0, -1) : outCountNoun
-      const noun = Math.abs(val) === 1 ? singular : outCountNoun
-      return `${humanizeNumber(val)} ${noun}`
+  if (op === 'add' || op === 'sub') {
+    const val = Math.round((op === 'add' ? va + vb : va - vb) * 1e6) / 1e6
+    const sameEntity = qa.subject && qb.subject && qa.subject === qb.subject ? qa.subject : ''
+    const singleEntity = !qa.subject && qb.subject ? qb.subject : qa.subject && !qb.subject ? qa.subject : sameEntity
+    const text = formatQuantityWithEntityUnit(val, outUnit, outCountNoun)
+    return {
+      ok: true,
+      op,
+      value: val,
+      unit: outUnit,
+      scale: outScale,
+      subject: singleEntity,
+      citations,
+      sources,
+      text,
+      quantity: {
+        subject: singleEntity,
+        amount: val,
+        unit: outUnit,
+        scale: outScale,
+        source: citations[0] || sources[0] || 'calculator',
+        citations,
+        op
+      }
     }
-    return humanizeNumber(val)
   }
 
-  if (op === 'add') {
-    const val = va + vb
-    return {ok: true, op, value: val, unit: outUnit || outCountNoun, text: fmtCountOrUnit(val)}
+  if (op === 'min' || op === 'max') {
+    const tie = Math.abs(va - vb) < 1e-9
+    const aWins = op === 'min' ? va <= vb : va >= vb
+    const val = Math.round((aWins ? va : vb) * 1e6) / 1e6
+    const winOp = aWins ? qa : qb
+    const loseOp = aWins ? qb : qa
+    const winnerSubject = tie
+      ? [qa.subject, qb.subject].filter(Boolean).join('=')
+      : winOp.subject || ''
+    const tiedSubjects = tie ? [qa.subject, qb.subject].filter(Boolean) : []
+    const valText = formatQuantityWithEntityUnit(val, outUnit, outCountNoun)
+    const text =
+      tie && tiedSubjects.length === 2
+        ? `${valText} (tie between ${tiedSubjects[0]} and ${tiedSubjects[1]})`
+        : winnerSubject
+          ? `${valText} (${winnerSubject})`
+          : valText
+    return {
+      ok: true,
+      op,
+      value: val,
+      unit: outUnit,
+      scale: outScale,
+      tie,
+      subject: winnerSubject,
+      winnerSubject: tie ? '' : winOp.subject || '',
+      runnerUpSubject: tie ? '' : loseOp.subject || '',
+      ...(tiedSubjects.length ? {tiedSubjects} : {}),
+      citations,
+      sources,
+      text,
+      quantity: {
+        subject: winnerSubject,
+        amount: val,
+        unit: outUnit,
+        scale: outScale,
+        source: (!tie && winOp.source && winOp.source !== 'utterance' ? winOp.source : citations[0] || sources[0]) || 'calculator',
+        citations,
+        op,
+        tie
+      }
+    }
   }
-  if (op === 'sub') {
-    const val = va - vb
-    return {ok: true, op, value: val, unit: outUnit || outCountNoun, text: fmtCountOrUnit(val)}
-  }
-  if (op === 'mul') {
-    const val = va * vb
-    return {ok: true, op, value: val, unit: outUnit, text: humanizeNumber(val)}
-  }
-  if (op === 'div') {
-    if (vb === 0) return {ok: false, error: 'division-by-zero'}
-    const val = va / vb
-    return {ok: true, op, value: val, unit: '', text: humanizeNumber(val)}
-  }
+
   if (op === 'compare') {
-    const diff = Math.abs(va - vb)
-    const diffText = outUnit ? humanizeQuantity(diff, outUnit, {prose: true}) : humanizeNumber(diff)
-    const aText = outUnit ? humanizeQuantity(qa.value, qa.unit || outUnit) : humanizeNumber(va)
-    const bText = outUnit ? humanizeQuantity(qb.value, qb.unit || outUnit) : humanizeNumber(vb)
-    const relation = va < vb ? 'less' : va > vb ? 'greater' : 'equal'
+    const tie = Math.abs(va - vb) < 1e-9
+    const diff = Math.round(Math.abs(va - vb) * 1e6) / 1e6
+    const diffText = formatQuantityWithEntityUnit(diff, outUnit, outCountNoun)
+    const aText = formatQuantityWithEntityUnit(qa.value, qa.unit || outUnit, outCountNoun)
+    const bText = formatQuantityWithEntityUnit(qb.value, qb.unit || outUnit, outCountNoun)
+    const relation = tie ? 'equal' : va < vb ? 'less' : 'greater'
+    const winnerSubject = tie ? '' : va > vb ? qa.subject : qb.subject
     const text =
       relation === 'equal'
         ? `${aText} equals ${bText}.`
         : relation === 'greater'
           ? `${aText} is more than ${bText} (by ${diffText}).`
           : `${bText} is more than ${aText} (by ${diffText}).`
-    return {ok: true, op, value: va - vb, diff, unit: outUnit, relation, text}
+    return {
+      ok: true,
+      op,
+      value: Math.round((va - vb) * 1e6) / 1e6,
+      diff,
+      tie,
+      unit: outUnit,
+      scale: outScale,
+      relation,
+      subject: winnerSubject,
+      citations,
+      sources,
+      text,
+      quantity: {
+        subject: winnerSubject,
+        amount: diff,
+        unit: outUnit,
+        scale: outScale,
+        source: citations[0] || sources[0] || 'calculator',
+        citations,
+        op,
+        tie
+      }
+    }
   }
   return {ok: false, error: 'unsupported-calc-op:' + op}
 }

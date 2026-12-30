@@ -271,6 +271,40 @@ export function parseClockTime(raw) {
       formatted: formatClockMinutes(h * 60, {use12h: true})
     }
   }
+  // Spoken English clock phrases ("a quarter past 5 in the evening", "half past seven", "quarter to 8 in the morning")
+  const spoken = s
+    .replace(/^(?:a\s+)/, '')
+    .replace(/,?\s*please$/i, '')
+    .trim()
+  const spokenMatch = spoken.match(
+    /^(quarter\s+past|half\s+past|quarter\s+to)\s+([a-z0-9]+)(?:\s+in\s+the\s+(morning|afternoon|evening)|\s+at\s+(night))?$/i
+  )
+  if (spokenMatch) {
+    let h = parseNumberToken(spokenMatch[2])
+    if (h !== null && Number.isInteger(h) && h >= 1 && h <= 23) {
+      const rel = spokenMatch[1].toLowerCase().replace(/\s+/g, ' ')
+      const period = (spokenMatch[3] || spokenMatch[4] || '').toLowerCase()
+      let m = 0
+      if (rel === 'quarter past') m = 15
+      else if (rel === 'half past') m = 30
+      else if (rel === 'quarter to') {
+        m = 45
+        h = h === 1 ? 12 : h - 1
+      }
+      if ((period === 'afternoon' || period === 'evening' || period === 'night') && h < 12) h += 12
+      if (period === 'morning' && h === 12) h = 0
+      return {
+        hours: h,
+        minutes: m,
+        totalMinutes: h * 60 + m,
+        use12h: Boolean(period),
+        zeroPaddedHour: false,
+        spoken: true,
+        rawSpoken: spoken,
+        formatted: formatClockMinutes(h * 60 + m, {use12h: false, zeroPaddedHour: true})
+      }
+    }
+  }
   return null
 }
 

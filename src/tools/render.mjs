@@ -97,7 +97,8 @@ export function executeReasonRender(call, {reasonState, workingMemory, resolveWi
     }
   }
 
-  const targetId = String(call.args?.verdict ?? '')
+  const rawTargetId = String(call.args?.verdict ?? '')
+  const targetId = rawTargetId.startsWith('@') ? rawTargetId.slice(1) : rawTargetId
   if (!targetId || targetId === 'arg.none') {
     return {
       status: 'rejected',
@@ -180,8 +181,8 @@ export function executeReasonRender(call, {reasonState, workingMemory, resolveWi
     }
   }
 
-  // 2. Check solver / calculator verdict stored in `reasonState.verdicts`
-  const verdictObj = reasonState?.verdicts?.[targetId] ?? null
+  // 2. Check solver / calculator verdict or reusable `@v*` (`value.quantity`) stored in `reasonState`
+  const verdictObj = reasonState?.verdicts?.[targetId] ?? reasonState?.values?.[targetId] ?? null
   if (!verdictObj) {
     return {
       status: 'rejected',
@@ -295,15 +296,17 @@ function renderWorkingMemoryConclusion(conc, format, focus) {
 }
 
 function renderSolverVerdict(v, targetId, format, focus) {
-  if (v.kind === 'calc') {
+  if (v.kind === 'calc' || v.kind === 'value') {
+    const body = format === 'explain' && v.explainText ? v.explainText : v.text || String(v.amount ?? v.value ?? '')
     return {
       status: 'found',
       count: 1,
       items: [v],
       selectedRef: targetId,
       sources: v.sources ?? ['calculator'],
+      ...(v.citations?.length ? {citations: v.citations} : {}),
       origin: 'tool.reason-render',
-      reply: v.text.endsWith('.') ? v.text : `${v.text}.`
+      reply: body.endsWith('.') ? body : `${body}.`
     }
   }
 
@@ -414,6 +417,20 @@ function renderSolverVerdict(v, targetId, format, focus) {
       } else {
         reply = `No, there is no path between ${subj} and ${obj}.`
       }
+    } else if (v.rel === 'kinship') {
+      const roleWord = v.prop || 'related'
+      reply =
+        v.verdict === 'yes'
+          ? `Yes, ${subj} is ${obj}'s ${roleWord}.`
+          : `No, ${subj} is not ${obj}'s ${roleWord}${v.actualRelation ? ` (${subj} is ${obj}'s ${v.actualRelation})` : ''}.`
+    } else if (v.rel === 'spatial') {
+      const spWord = v.prop || 'there'
+      reply =
+        v.verdict === 'yes'
+          ? `Yes, ${subj} is ${spWord} ${obj}.`
+          : `No, ${subj} is not ${spWord} ${obj}${v.actualSpatial ? ` (${subj} is ${v.actualSpatial} ${obj})` : ''}.`
+    } else if (v.rel === 'antonym_of') {
+      reply = v.verdict === 'yes' ? `Yes, ${subj} and ${obj} are opposites.` : `No, ${subj} and ${obj} are not opposites.`
     } else if (v.rel === 'more_than' || v.rel === 'less_than') {
       const compWord = v.prop ? `${v.prop} than` : v.rel === 'less_than' ? 'less than' : 'more than'
       reply = v.verdict === 'yes' ? `Yes, ${subj} is ${compWord} ${obj}.` : `No, ${subj} is not ${compWord} ${obj}.`

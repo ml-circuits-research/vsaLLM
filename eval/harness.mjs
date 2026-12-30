@@ -310,8 +310,9 @@ function verifyStoredExpectations(spec, stateAfter, kb = null) {
   const unified = unifiedActiveFacts(stateAfter, kb)
   const premises = (stateAfter?.reasonState?.premises ?? []).filter(p => p && !p.retracted)
 
-  if (Array.isArray(spec.expectStoredFacts) && spec.expectStoredFacts.length) {
-    for (const exp of spec.expectStoredFacts) {
+  const storedFactsSpec = spec.expectStoredFacts ?? spec.expectedFacts
+  if (Array.isArray(storedFactsSpec) && storedFactsSpec.length) {
+    for (const exp of storedFactsSpec) {
       const hit = unified.some(f => {
         const subjOk = !exp.subject || lower(f.subject) === lower(exp.subject)
         const roleOk = exp.role ? entityMatchesRole(f, exp.role) : !f.role
@@ -326,8 +327,9 @@ function verifyStoredExpectations(spec, stateAfter, kb = null) {
     }
   }
 
-  if (Array.isArray(spec.expectPremises) && spec.expectPremises.length) {
-    for (const exp of spec.expectPremises) {
+  const premisesSpec = spec.expectPremises ?? spec.expectedPremises
+  if (Array.isArray(premisesSpec) && premisesSpec.length) {
+    for (const exp of premisesSpec) {
       const expRel = String(exp.rel ?? '').replace(/^rel\./, '')
       const expSubj = cleanRoleKey(exp.subject)
       const expObj = cleanRoleKey(exp.object)
@@ -395,7 +397,9 @@ export function gradeTurnOutcome(exchange, spec = {}, context = {}) {
   )
   const hasStatementSpec = Boolean(
     (Array.isArray(spec.expectStoredFacts) && spec.expectStoredFacts.length) ||
-      (Array.isArray(spec.expectPremises) && spec.expectPremises.length)
+      (Array.isArray(spec.expectedFacts) && spec.expectedFacts.length) ||
+      (Array.isArray(spec.expectPremises) && spec.expectPremises.length) ||
+      (Array.isArray(spec.expectedPremises) && spec.expectedPremises.length)
   )
   const hasGradedExpectation = Boolean(
     spec.expectAbstain || hasFactQuestionSpec || hasCorrectionSpec || hasStatementSpec

@@ -44,6 +44,23 @@ export function encodePartForDecision(config, sessionState, history, partReading
   }
 }
 
+// Shared per-step wire visibility updater (Astra §3):
+// Used identically across live `runCognitiveTurn` (`loop.mjs`), `replayConversation` (`training/replay-and-pack.mjs`),
+// and `verify-py-js-parity.mjs` so that after EVERY executed call inside a message part, newly emitted
+// `@b*` (`knowledge.batch`), `@v*` (`value.quantity`), and `@verdict.*` (`reason.verdict`) wires are immediately
+// visible to BOTH the VSA encoder/word-reader AND the tool executor for the next step!
+export function appendStepResultWires(encoded, stepWires) {
+  if (!encoded || !Array.isArray(stepWires) || stepWires.length === 0) return encoded
+  encoded.enc.add(stepWires)
+  if (Array.isArray(encoded.enc.message?.wires)) {
+    encoded.enc.message.wires.push(...stepWires)
+  }
+  if (Array.isArray(encoded.allVisibleWires)) {
+    encoded.allVisibleWires.push(...stepWires)
+  }
+  return encoded
+}
+
 // Step 6a: Apply a part's executed tool outcomes to `sessionState` immediately so subsequent parts
 // of the same visitor message (e.g. "Yes. So which was longer?") see the updated facts!
 export function applyPartUpdatesToSessionState(prevState, {partCalls, partOutcomes, reasonState, turnIndex}) {
@@ -265,12 +282,31 @@ const EXPLICIT_REPLY_OPS = new Set([
 ])
 
 function classifyPartReplies(partCalls, partOutcomes) {
+  // Identify intermediate data-flow steps whose emitted `@v*` or `@verdict.*` handle was consumed as an argument
+  // by a later non-rejected `reason-calc` or `reason-render` in the same part (Astra §3).
+  const consumedHandles = new Set()
+  for (let j = 0; j < partCalls.length; j++) {
+    const c = partCalls[j]
+    const o = partOutcomes[j]
+    if (!c || !o || o.status === 'rejected') continue
+    if (c.type === 'tool.reason-calc' || c.type === 'tool.reason-render') {
+      for (const rawV of Object.values(c.args ?? {})) {
+        if (typeof rawV === 'string' && rawV && rawV !== 'arg.none') {
+          consumedHandles.add(rawV.startsWith('@') ? rawV.slice(1) : rawV)
+        }
+      }
+    }
+  }
+
   const explicit = []
   const receipts = []
   for (let i = 0; i < partOutcomes.length; i++) {
     const call = partCalls[i]
     const out = partOutcomes[i]
     if (!out?.reply || out.status === 'rejected') continue
+    const stepNum = i + 1
+    const producedHandles = [`v${stepNum}`, `verdict.${stepNum}`, out.valueId, out.verdictId].filter(Boolean)
+    if (producedHandles.some(h => consumedHandles.has(h))) continue
     if (EXPLICIT_REPLY_OPS.has(call?.type)) explicit.push(out.reply)
     else receipts.push(out.reply)
   }
@@ -393,7 +429,7 @@ export async function runCognitiveTurn({
           origin: 'policy-decoder'
         }
         const {wires} = await executeSelectedTool(null, {stepNumber: stepNum})
-        encoded.enc.add(wires)
+        appendStepResultWires(encoded, wires)
         partCalls.push(decision.missingSlot)
         partOutcomes.push(rejOutcome)
         partStepTraces.push({
@@ -423,8 +459,8 @@ export async function runCognitiveTurn({
       executionMsTotal += performance.now() - execStart
       reasonState = execRes.reasonState
 
-      // Feed actual typed result/rejection wires back before the next Decision step!
-      encoded.enc.add(execRes.wires)
+      // Feed actual typed result/value/rejection wires back into BOTH encoder and visible-wire pool before next Decision step!
+      appendStepResultWires(encoded, execRes.wires)
 
       // Apply committed state mutations immediately so later steps in the same part see updated session facts
       const stepUpdate = applyPartUpdatesToSessionState(currentState, {

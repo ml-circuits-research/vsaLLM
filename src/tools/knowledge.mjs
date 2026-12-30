@@ -30,10 +30,21 @@ function readingQuestionContext(reading) {
     if ((rows?.chunks ?? []).some(c => c?.kind === 'verb' && c.form === 'interrogative')) isQuestion = true
   }
   const clauses = extractReadingClauses(reading)
-  const isFirstPersonEpisodic =
+  const hasPersonalPossessiveTarget =
     isQuestion &&
     clauses.length > 0 &&
-    clauses.every(cl => Boolean(cl.subjectNP?.isFirstPerson))
+    clauses.every(cl =>
+      Boolean(
+        cl.subjectNP?.isFirstPerson ||
+          cl.subjectNP?.hasFirstPersonPossessive ||
+          cl.complements?.some(
+            c =>
+              (c.words?.[0] && ['my', 'our'].includes(c.words[0].toLowerCase())) ||
+              (c.possessorTokens?.[0] && ['my', 'our'].includes(c.possessorTokens[0].toLowerCase()))
+          )
+      )
+    )
+  const isFirstPersonEpisodic = hasPersonalPossessiveTarget
   return {words, isQuestion, isFirstPersonEpisodic}
 }
 
@@ -55,6 +66,7 @@ export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumbe
     const stored = {status: 'miss', total: 0, matched: '', records: [], query, source, batchId, episodicBlocked: true}
     batchStore.set(batchId, stored)
     batchStore.set(`batch.${stepNumber}`, stored)
+    batchStore.set(`b${stepNumber}`, stored)
     return {
       status: 'miss',
       count: 0,
@@ -71,8 +83,9 @@ export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumbe
   const batchId = `batch.t${stepNumber}`
   const stored = {...res, query, source, batchId}
   batchStore.set(batchId, stored)
-  // Also allow legacy `batch.N` lookup during training batch replay
+  // Also allow legacy `batch.N` and `@bN` shorthand lookup
   batchStore.set(`batch.${stepNumber}`, stored)
+  batchStore.set(`b${stepNumber}`, stored)
 
   if (res.status === 'pending' || res.status === 'unavailable') {
     return {
@@ -111,7 +124,8 @@ export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumbe
 }
 
 export function executeKnowledgeGet(call, {kb, batchStore, reading = [], sessionState = null}) {
-  const batchRef = String(call.args?.batch ?? '')
+  const rawBatchRef = String(call.args?.batch ?? '')
+  const batchRef = rawBatchRef.startsWith('@') ? rawBatchRef.slice(1) : rawBatchRef
   const field = String(call.args?.field ?? 'kb.other')
   const direction = String(call.args?.direction ?? 'direction.out')
   const batch = batchStore.get(batchRef)
@@ -191,6 +205,7 @@ export function executeKnowledgeGet(call, {kb, batchStore, reading = [], session
     count: out.values.length,
     items: out.values,
     citations: out.citations ?? [],
+    ...(out.quantity ? {quantity: out.quantity} : {}),
     field,
     subject: batch.query,
     knowledgeFocus: {

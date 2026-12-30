@@ -24,15 +24,33 @@ import {
   storyDeltaOfVerb,
   WEEKDAY_TERMS,
   MONTH_TERMS,
+  TIME_OF_DAY_TERMS,
   CORE_OCCUPATION_TERMS,
+  CORE_PET_TERMS,
   CURRENCY_LEXICON,
   DEPARTURE_OR_SCHEDULE_VERBS,
   DURATION_CLAUSE_VERBS,
   RESIDENCE_OR_LOC_VERBS,
+  PREFERENCE_CLAUSE_VERBS,
+  HOBBY_CLAUSE_VERBS,
+  LIVELIHOOD_AS_VERBS,
+  PET_OWNERSHIP_VERBS,
+  VEHICLE_CLAUSE_VERBS,
+  CORE_VEHICLE_TERMS,
+  PERSONAL_ATTRIBUTE_NOUNS,
   KB_FIELD_LEXICAL_CUES,
   indefiniteArticleFor,
   withIndefiniteArticle,
-  formatSubjectWithArticle
+  formatCategoryNounPhrase,
+  formatSubjectWithArticle,
+  lookupKinshipTerm,
+  formatKinshipLabel,
+  composeKinshipPair,
+  inferKinshipClosure,
+  lookupSpatialRelation,
+  parseSpatialComplement,
+  describeSpatialVector,
+  inferSpatialClosure
 } from './lexicon.mjs'
 import {
   REASON_RELS,
@@ -61,7 +79,16 @@ export {
   storyDeltaOfVerb,
   indefiniteArticleFor,
   withIndefiniteArticle,
+  formatCategoryNounPhrase,
   formatSubjectWithArticle,
+  lookupKinshipTerm,
+  formatKinshipLabel,
+  composeKinshipPair,
+  inferKinshipClosure,
+  lookupSpatialRelation,
+  parseSpatialComplement,
+  describeSpatialVector,
+  inferSpatialClosure,
   parseNumberToken,
   parseClockTime,
   formatClockMinutes,
@@ -90,6 +117,9 @@ const KB_FIELD_MAP = Object.freeze({
   'kb.baby': ['baby', 'offspring', 'young'],
   'kb.next': ['next', 'after', 'follows'],
   'kb.other': [
+    'opposite',
+    'antonym',
+    'antonym_of',
     'used_for',
     'made_of',
     'capable_of',
@@ -240,11 +270,34 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     } else if (normField === 'kb.sound') body = `${articleSubj} ${looksPlural(queryTerm) ? 'make' : 'makes'} a ${joined} sound.`
     else if (normField === 'kb.baby') body = `A young ${queryTerm.toLowerCase()} is called ${withIndefiniteArticle(joined)}.`
 
+    // Structured scalar quantity metadata when a single numeric/measured value is retrieved (never prose-scraped!)
+    let quantity = null
+    if (values.length === 1) {
+      const pq = parseQuantityPhrase(values[0])
+      if (pq !== null && Number.isFinite(pq.value)) {
+        const intrinsicUnit =
+          pq.unit ||
+          (pq.countNoun ? canonicalTerm(pq.countNoun, cs.terms, lemmatiseWord) || pq.countNoun : '') ||
+          (normField === 'kb.legs' ? 'leg' : normField === 'kb.population' ? 'person' : '')
+        const intrinsicScale =
+          pq.unit ? pq.scale : intrinsicUnit ? `count:${intrinsicUnit}` : 'scalar'
+        quantity = {
+          subject: queryTerm,
+          amount: pq.value,
+          unit: intrinsicUnit,
+          scale: intrinsicScale,
+          source: [...citations][0] || normField,
+          citations: [...citations]
+        }
+      }
+    }
+
     return {
       status: 'found',
       field: normField,
       subject: queryTerm,
       values,
+      ...(quantity ? {quantity} : {}),
       citations: [...citations],
       body
     }
@@ -279,10 +332,36 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     'city', 'town', 'village', 'country', 'nation', 'capital', 'state', 'province',
     'region', 'island', 'continent', 'room', 'building', 'place', 'location', 'municipality', 'port'
   ])
+  const PET_ANIMAL_SUPERKINDS = new Set([
+    'pet', 'domestic animal', 'dog', 'canine', 'hunting dog', 'working dog', 'toy dog', 'terrier',
+    'cat', 'feline', 'domestic cat', 'parrot', 'rodent', 'rabbit', 'turtle', 'tortoise', 'goldfish'
+  ])
+  const HOBBY_ACTIVITY_SUPERKINDS = new Set([
+    'sport', 'game', 'board game', 'card game', 'hobby', 'pastime', 'craft', 'handicraft',
+    'dance', 'dancing', 'musical instrument', 'art', 'outdoor sport', 'water sport'
+  ])
+  const VEHICLE_SUPERKINDS = new Set([
+    'car', 'automobile', 'motor vehicle', 'automotive vehicle', 'wheeled vehicle', 'truck', 'motorcycle'
+  ])
+
+  function singularUnitOfCountNoun(countNoun) {
+    const clean = normalizeTerm(countNoun)
+    if (!clean) return ''
+    if (clean === 'people' || clean === 'persons') return 'person'
+    if (clean === 'children') return 'child'
+    if (clean === 'feet') return 'foot'
+    if (clean === 'teeth') return 'tooth'
+    if (clean === 'mice') return 'mouse'
+    if (clean === 'geese') return 'goose'
+    return canonicalTerm(clean, cs.terms, lemmatiseWord) || clean
+  }
 
   // Classify a candidate told-fact value phrase into its semantic category & preferred session field
   // strictly via `knowledgeBase` (taxonomy, currencies, units, calendar, clock-time, and verb/marker context).
-  function classifyValueSemantics(rawValue, {marker = '', verbLemma = '', trailingModifier = ''} = {}) {
+  function classifyValueSemantics(
+    rawValue,
+    {marker = '', verbLemma = '', trailingModifier = '', subjectHead = ''} = {}
+  ) {
     const raw = String(rawValue ?? '').trim()
     if (!raw) return {category: 'unknown', field: null}
     let stripped = raw
@@ -293,49 +372,85 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     const mLow = String(marker ?? '').trim().toLowerCase()
     const rawVLow = String(verbLemma ?? '').trim().toLowerCase()
     const vForms = rawVLow ? baseForms(rawVLow) : []
-    const vLow = vForms.find(f => f !== rawVLow) || rawVLow
     const hasVerb = setOrArr =>
       Array.isArray(setOrArr)
         ? vForms.some(f => setOrArr.includes(f))
         : vForms.some(f => setOrArr.has(f))
     const modLow = String(trailingModifier ?? '').trim().toLowerCase()
+    const sHeadLow = normalizeTerm(subjectHead)
+    const attrFieldFromSubj = sHeadLow && Object.hasOwn(PERSONAL_ATTRIBUTE_NOUNS, sHeadLow)
+      ? PERSONAL_ATTRIBUTE_NOUNS[sHeadLow]
+      : null
 
-    // 1. Clock time ("9:15", "14:20", "7:30 am", "noon", or bare hour after "at" + departure verb)
+    // 1. Clock time ("9:15", "14:20", "7:30 am", "quarter past 5 in the evening", "noon", or bare hour after "at" + departure verb)
     const clock = parseClockTime(stripped)
     if (clock) {
-      return {category: 'time', field: 'time', compatibleFields: ['time', 'schedule'], normalizedValue: clock.formatted, clock}
+      return {
+        category: 'time',
+        field: 'time',
+        unit: 'clock',
+        compatibleFields: ['time', 'schedule'],
+        normalizedValue: clock.spoken ? clock.rawSpoken : clock.formatted,
+        clock
+      }
     }
     if (mLow === 'at' && hasVerb(DEPARTURE_OR_SCHEDULE_VERBS)) {
       const bareH = parseNumberToken(low)
       if (bareH !== null && Number.isInteger(bareH) && bareH >= 1 && bareH <= 24) {
-        return {category: 'time', field: 'time', compatibleFields: ['time', 'schedule'], normalizedValue: stripped}
+        return {
+          category: 'time',
+          field: 'time',
+          unit: 'clock',
+          compatibleFields: ['time', 'schedule'],
+          normalizedValue: stripped
+        }
       }
     }
 
-    // 2. Weekday / calendar date ("Thursday", "on Wednesday", "March 14", "every Tuesday")
+    // 2. Weekday / calendar date ("Thursday", "Tuesday evenings", "on Wednesday", "March 14", "every Tuesday")
     const dayTok = low.replace(/^every\s+/, '')
     const parts = dayTok.split(/\s+/)
+    const isWeekdayPlusTimeOfDay =
+      parts.length === 2 && WEEKDAY_TERMS.has(parts[0]) && TIME_OF_DAY_TERMS.has(parts[1])
     if (
       WEEKDAY_TERMS.has(dayTok) ||
+      isWeekdayPlusTimeOfDay ||
       isSubkindInCs(dayTok, new Set(['weekday', 'day of the week'])) ||
       (MONTH_TERMS.has(parts[0]) && (parts.length === 1 || /^\d{1,2}(?:st|nd|rd|th)?$/.test(parts[1]))) ||
       (/^\d{1,2}(?:st|nd|rd|th)?$/.test(parts[0]) && parts[1] && MONTH_TERMS.has(parts[1].replace(/^of\s+/, '')))
     ) {
-      return {category: 'day', field: 'schedule', compatibleFields: ['day', 'schedule'], normalizedValue: stripped}
+      const normDayVal = isWeekdayPlusTimeOfDay
+        ? stripped.split(/\s+/)[0].replace(/s$/i, '')
+        : stripped
+      return {
+        category: 'day',
+        field: 'day',
+        unit: '',
+        compatibleFields: ['day', 'schedule'],
+        normalizedValue: normDayVal
+      }
     }
 
-    // 3. Age ("7 years old", "<N> years" + trailing modifier "old", or "turned <N>")
+    // 3. Age ("7 years old", "<N> years" + trailing modifier "old", or "turned <N>", or "age is <N>")
     const combinedForAge = modLow === 'old' && !/\bold\b/i.test(stripped) ? `${stripped} old` : stripped
     const qty = parseQuantityPhrase(combinedForAge)
     if (qty?.isAge || qty?.scale === 'age') {
-      return {category: 'age', field: 'age', compatibleFields: ['age'], normalizedValue: `${qty.value} ${Math.abs(qty.value) === 1 ? qty.unit : qty.plural} old`, quantity: qty}
+      return {
+        category: 'age',
+        field: 'age',
+        unit: qty.unit || 'year',
+        compatibleFields: ['age'],
+        normalizedValue: `${qty.value} ${Math.abs(qty.value) === 1 ? qty.unit : qty.plural} old`,
+        quantity: qty
+      }
     }
-    if (hasVerb(['turn'])) {
+    if (hasVerb(['turn']) || attrFieldFromSubj === 'age') {
       const bareAge = parseNumberToken(low)
       if (bareAge !== null && Number.isInteger(bareAge) && bareAge >= 1 && bareAge <= 125) {
         return {
           category: 'age',
           field: 'age',
+          unit: 'year',
           compatibleFields: ['age'],
           normalizedValue: String(bareAge),
           quantity: {value: bareAge, unit: 'year', plural: 'years', scale: 'age', canonicalValue: bareAge, baseUnit: 'year', isAge: true, raw: stripped}
@@ -345,7 +460,14 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
 
     // 4. Money / currency ("12 euros", "$20", "850 euros a month", or bare currency word)
     if (qty?.scale === 'money') {
-      return {category: 'money', field: 'money', compatibleFields: ['money', 'quantity'], normalizedValue: stripped, quantity: qty}
+      return {
+        category: 'money',
+        field: 'money',
+        unit: qty.unit || '',
+        compatibleFields: ['money', 'quantity'],
+        normalizedValue: stripped,
+        quantity: qty
+      }
     }
     const lastTok = parts.at(-1)
     if (
@@ -354,7 +476,14 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     ) {
       const curUnit = CURRENCY_LEXICON[lastTok] || lastTok.replace(/s$/, '')
       const moneyQty = {...qty, unit: curUnit, plural: curUnit + 's', scale: 'money', baseUnit: curUnit}
-      return {category: 'money', field: 'money', compatibleFields: ['money', 'quantity'], normalizedValue: stripped, quantity: moneyQty}
+      return {
+        category: 'money',
+        field: 'money',
+        unit: curUnit,
+        compatibleFields: ['money', 'quantity'],
+        normalizedValue: stripped,
+        quantity: moneyQty
+      }
     }
     if (
       qty &&
@@ -362,45 +491,343 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
       hasVerb(['spend', 'cost', 'pay', 'earn', 'save', 'buy', 'sell', 'owe', 'borrow', 'charge'])
     ) {
       const moneyQty = {...qty, unit: 'pound', plural: 'pounds', scale: 'money', baseUnit: 'gbp'}
-      return {category: 'money', field: 'money', compatibleFields: ['money', 'quantity'], normalizedValue: stripped, quantity: moneyQty}
+      return {
+        category: 'money',
+        field: 'money',
+        unit: 'pound',
+        compatibleFields: ['money', 'quantity'],
+        normalizedValue: stripped,
+        quantity: moneyQty
+      }
     }
 
     // 5. Duration ("40 minutes", "1 hour 15 minutes", "two nights")
     if (qty?.scale === 'duration') {
       const field = hasVerb(['stay']) || qty.unit === 'night' ? 'stay' : 'duration'
-      return {category: 'duration', field, compatibleFields: ['duration', 'stay'], normalizedValue: stripped, quantity: qty}
+      return {
+        category: 'duration',
+        field,
+        unit: qty.unit || '',
+        compatibleFields: ['duration', 'stay'],
+        normalizedValue: stripped,
+        quantity: qty
+      }
     }
 
-    // 6. Other physical measure or discrete quantity ("14 km", "3.5 kg", "4 liters", "5 pears")
+    // 6. Other physical measure or discrete quantity ("14 km", "3.5 kg", "4 liters", "5 pears", "12 people", "3 dog")
     if (qty && (qty.unit || qty.countNoun)) {
-      return {category: 'quantity', field: 'quantity', compatibleFields: ['quantity'], normalizedValue: stripped, quantity: qty}
+      const unitOut = qty.unit || singularUnitOfCountNoun(qty.countNoun)
+      // Counted domestic/pet animals ("I have 3 dog", "two cats") denote the `pet` semantic slot with `unit: unitOut`!
+      if (
+        !qty.unit &&
+        unitOut &&
+        (CORE_PET_TERMS.has(unitOut) || isSubkindInCs(unitOut, PET_ANIMAL_SUPERKINDS))
+      ) {
+        return {
+          category: 'pet',
+          field: 'pet',
+          unit: unitOut,
+          compatibleFields: ['pet', 'quantity'],
+          normalizedValue: stripped,
+          quantity: qty
+        }
+      }
+      return {
+        category: 'quantity',
+        field: 'quantity',
+        unit: unitOut,
+        compatibleFields: ['quantity'],
+        normalizedValue: stripped,
+        quantity: qty
+      }
     }
 
-    // 7. Occupation / work ("baker", "an architect", "civil engineer", or "works as a <NP>")
+    // 7. Occupation / work ("baker", "an architect", "civil engineer", "works as a <NP>", "earns his living as a <NP>")
     const headWord = parts.at(-1) || low
     if (
-      (hasVerb(['work']) && mLow === 'as') ||
+      attrFieldFromSubj === 'work' ||
+      (mLow === 'as' && hasVerb(LIVELIHOOD_AS_VERBS)) ||
       CORE_OCCUPATION_TERMS.has(low) ||
       CORE_OCCUPATION_TERMS.has(headWord) ||
       isSubkindInCs(low, OCCUPATION_SUPERKINDS) ||
       (parts.length <= 3 && isSubkindInCs(headWord, OCCUPATION_SUPERKINDS))
     ) {
-      return {category: 'work', field: 'work', compatibleFields: ['work'], normalizedValue: stripped}
+      return {category: 'work', field: 'work', unit: '', compatibleFields: ['work'], normalizedValue: stripped}
     }
 
-    // 8. Place / location ("Ghent", "Turku", "level B2", "floor 3", "platform 4", "room 204")
+    // 8. Pet ("beagle", "golden retriever", "We have a puppy", "My dog is a beagle")
     if (
+      attrFieldFromSubj === 'pet' ||
+      (!mLow &&
+        (hasVerb(['be']) || !rawVLow) &&
+        ['dog', 'cat', 'puppy', 'kitten', 'parrot', 'rabbit', 'hamster', 'turtle', 'tortoise'].includes(sHeadLow)) ||
+      ((hasVerb(PET_OWNERSHIP_VERBS) || hasVerb(['be'])) &&
+        !mLow &&
+        (CORE_PET_TERMS.has(low) ||
+          CORE_PET_TERMS.has(headWord) ||
+          isSubkindInCs(low, PET_ANIMAL_SUPERKINDS) ||
+          (parts.length <= 3 && isSubkindInCs(headWord, PET_ANIMAL_SUPERKINDS))))
+    ) {
+      return {category: 'pet', field: 'pet', unit: '', compatibleFields: ['pet'], normalizedValue: stripped}
+    }
+
+    // 8b. Vehicle ("I drive a mercedes", "My car is a Volvo")
+    if (
+      (!mLow && (hasVerb(['be']) || !rawVLow) && (sHeadLow === 'car' || sHeadLow === 'vehicle')) ||
+      (!mLow &&
+        (hasVerb(VEHICLE_CLAUSE_VERBS) ||
+          ((hasVerb(['have', 'own', 'buy', 'be']) || !rawVLow) &&
+            (CORE_VEHICLE_TERMS.has(low) ||
+              CORE_VEHICLE_TERMS.has(headWord) ||
+              isSubkindInCs(low, VEHICLE_SUPERKINDS)))))
+    ) {
+      return {category: 'vehicle', field: 'vehicle', unit: '', compatibleFields: ['vehicle'], normalizedValue: stripped}
+    }
+
+    // 9. Place / location ("Ghent", "Turku", "level B2", "floor 3", "platform 4", "room 204")
+    if (
+      attrFieldFromSubj === 'city' ||
+      attrFieldFromSubj === 'location' ||
       /^(?:level|floor|platform|gate|room|bay|deck|zone|terminal|aisle|hall|ward|track)\s+[a-z0-9-]+$/i.test(stripped) ||
       cs.capitalCityOf?.(low) ||
       cs.capitalCountryOf?.(low) ||
       isSubkindInCs(low, PLACE_SUPERKINDS) ||
-      ((mLow === 'in' || mLow === 'at' || hasVerb(RESIDENCE_OR_LOC_VERBS)) && /^[A-Z][\p{L}'-]+(?:\s+[A-Z][\p{L}'-]+)*$/u.test(stripped) && !WEEKDAY_TERMS.has(low) && !MONTH_TERMS.has(low))
+      ((mLow === 'in' || mLow === 'at' || mLow === 'from' || hasVerb(RESIDENCE_OR_LOC_VERBS)) &&
+        /^[A-Z][\p{L}'-]+(?:\s+[A-Z][\p{L}'-]+)*$/u.test(stripped) &&
+        !WEEKDAY_TERMS.has(low) &&
+        !MONTH_TERMS.has(low))
     ) {
-      const field = hasVerb(['live', 'reside']) ? 'city' : 'location'
-      return {category: 'place', field, compatibleFields: ['place', 'location', 'city'], normalizedValue: stripped}
+      const field = hasVerb(['live', 'reside', 'study', 'base']) || attrFieldFromSubj === 'city' ? 'city' : 'location'
+      return {category: 'place', field, unit: '', compatibleFields: ['place', 'location', 'city'], normalizedValue: stripped}
     }
 
-    return {category: 'other', field: null, compatibleFields: [], normalizedValue: stripped}
+    // 10. Preference / likes ("I prefer green tea", "My favorite drink is espresso", "I love jazz")
+    if (attrFieldFromSubj === 'preference' || (!mLow && hasVerb(PREFERENCE_CLAUSE_VERBS))) {
+      return {
+        category: 'preference',
+        field: 'preference',
+        unit: '',
+        compatibleFields: ['preference', 'likes'],
+        normalizedValue: stripped
+      }
+    }
+
+    // 11. Hobby ("My hobby is cycling", "enjoys beekeeping", "plays water polo")
+    if (
+      attrFieldFromSubj === 'hobby' ||
+      (!mLow &&
+        (hasVerb(HOBBY_CLAUSE_VERBS) ||
+          (isSubkindInCs(low, HOBBY_ACTIVITY_SUPERKINDS) && hasVerb(['do', 'keep', 'play', 'practice']))))
+    ) {
+      return {
+        category: 'hobby',
+        field: 'hobby',
+        unit: '',
+        compatibleFields: ['hobby', 'likes'],
+        normalizedValue: stripped
+      }
+    }
+
+    // 12. Personal name ("My name is Kofi", "Call me Nora")
+    if (attrFieldFromSubj === 'name' || (hasVerb(['call', 'name']) && /^[A-Z][\p{L}'-]+(?:\s+[A-Z][\p{L}'-]+)?$/u.test(stripped))) {
+      return {category: 'name', field: 'name', unit: '', compatibleFields: ['name'], normalizedValue: stripped}
+    }
+
+    // 13. Goal / feeling from explicit attribute head
+    if (attrFieldFromSubj === 'goal') {
+      return {category: 'goal', field: 'goal', unit: '', compatibleFields: ['goal'], normalizedValue: stripped}
+    }
+    if (attrFieldFromSubj === 'feeling') {
+      return {category: 'feeling', field: 'feeling', unit: '', compatibleFields: ['feeling'], normalizedValue: stripped}
+    }
+
+    return {category: 'other', field: null, unit: '', compatibleFields: [], normalizedValue: stripped}
+  }
+
+  // Lexical Relation Helpers (`WordNet 3.1` in `knowledge.language` + `ConceptNet` in `commonsense` + `COMPARATIVE_AXIS_DEFS`)
+  async function lookupWordNetSenses(rawTerm) {
+    const clean = normalizeTerm(rawTerm)
+    if (!clean) return []
+    const forms = termForms(clean, lemmatiseWord)
+    const res = await find(clean, 'knowledge.language')
+    if (res?.status !== 'found' || !Array.isArray(res.records)) return []
+    const formSet = new Set(forms)
+    return res.records
+      .filter(r => r.type === 'k.words.sense' && r.fields && formSet.has(normalizeTerm(r.fields.word)))
+      .sort((a, b) => Number(a.fields.n ?? 99) - Number(b.fields.n ?? 99))
+  }
+
+  async function antonymsOf(rawTerm) {
+    const clean = normalizeTerm(rawTerm)
+    if (!clean) return {term: '', antonyms: [], sources: []}
+    const out = []
+    const sources = new Set()
+    const add = (w, src) => {
+      const nw = normalizeTerm(w)
+      if (nw && nw !== clean && !out.includes(nw)) {
+        out.push(nw)
+        if (src) sources.add(src)
+      }
+    }
+    const senses = await lookupWordNetSenses(clean)
+    for (const s of senses) {
+      const opp = s.fields?.opposite
+      if (Array.isArray(opp)) for (const x of opp) add(x, s.source || 'wordnet 3.1')
+      else if (opp) add(opp, s.source || 'wordnet 3.1')
+    }
+    for (const a of cs.antonymsOf(clean)) add(a, 'commonsense')
+    const invComp = inverseComparativeOf(clean)
+    if (invComp) add(invComp, 'lexicon.comparatives')
+    return {term: clean, antonyms: out, sources: [...sources]}
+  }
+
+  async function hypernymPathsOf(rawTerm) {
+    const clean = normalizeTerm(rawTerm)
+    if (!clean) return []
+    const paths = []
+    const senses = await lookupWordNetSenses(clean)
+    for (const s of senses) {
+      if (s.fields?.pos && s.fields.pos !== 'noun') continue
+      const direct = Array.isArray(s.fields?.is_a) ? s.fields.is_a : s.fields?.is_a ? [s.fields.is_a] : []
+      const chain = Array.isArray(s.fields?.kind_of) ? s.fields.kind_of : s.fields?.kind_of ? [s.fields.kind_of] : []
+      const merged = []
+      for (const h of [...direct, ...chain]) {
+        const nh = normalizeTerm(h)
+        if (nh && !merged.includes(nh)) merged.push(nh)
+      }
+      if (merged.length) {
+        paths.push({
+          senseRank: Number(s.fields?.n ?? 1) || 1,
+          supersense: s.fields?.supersense || '',
+          hypernyms: merged, // leaf-nearest first, root ('entity') last
+          source: s.source || 'wordnet 3.1'
+        })
+      }
+    }
+    // Fallback to ConceptNet `commonsense` single-branch `is_a` paths ONLY when WordNet 3.1 has no noun senses
+    if (!paths.length) {
+      const csStart = canonicalTerm(clean, cs.terms, lemmatiseWord)
+      if (csStart && cs.bySubject?.has(csStart)) {
+        for (const e1 of (cs.bySubject.get(csStart) ?? []).filter(e => e.rel === 'is_a' && e.polarity > 0).slice(0, 4)) {
+          const branch = [normalizeTerm(e1.object)]
+          let cur = branch[0]
+          for (let d = 1; d < 4; d++) {
+            const nextEdge = (cs.bySubject.get(cur) ?? []).find(
+              e => e.rel === 'is_a' && e.polarity > 0 && !branch.includes(normalizeTerm(e.object))
+            )
+            if (!nextEdge) break
+            cur = normalizeTerm(nextEdge.object)
+            branch.push(cur)
+          }
+          paths.push({
+            senseRank: paths.length + 1,
+            supersense: '',
+            hypernyms: [...branch, 'entity'],
+            source: 'commonsense'
+          })
+        }
+      }
+    }
+    return paths
+  }
+
+  // Specificity of hypernym `h` along a leaf->root path `hypernyms` (root `'entity'` has specificity 0; deeper nodes have larger specificity).
+  function hypernymSpecificity(hypernyms, h) {
+    const idx = hypernyms.indexOf(h)
+    if (idx < 0) return -1
+    return hypernyms.length - 1 - idx
+  }
+
+  const GENERIC_UPPER_HYPERNYMS = new Set([
+    'entity', 'physical entity', 'abstraction', 'object', 'whole', 'thing', 'matter', 'unit', 'part'
+  ])
+
+  async function commonHypernymOf(terms) {
+    const cleanTerms = (terms ?? []).map(normalizeTerm).filter(Boolean)
+    if (cleanTerms.length < 2) return null
+    const allPaths = await Promise.all(cleanTerms.map(hypernymPathsOf))
+    if (allPaths.some(p => p.length === 0)) return null
+
+    const candidateHypernyms = new Set(allPaths[0].flatMap(p => p.hypernyms))
+    let best = null
+    for (const h of candidateHypernyms) {
+      let minSpec = Infinity
+      let rankPenalty = 0
+      let ok = true
+      const sources = new Set()
+      for (const pathsOfWord of allPaths) {
+        let bestForWord = null
+        for (const p of pathsOfWord) {
+          const sp = hypernymSpecificity(p.hypernyms, h)
+          if (sp >= 0) {
+            const sc = sp - 0.2 * (p.senseRank - 1)
+            if (!bestForWord || sc > bestForWord.sc) {
+              bestForWord = {sp, sc, rank: p.senseRank, source: p.source}
+            }
+          }
+        }
+        if (!bestForWord) {
+          ok = false
+          break
+        }
+        minSpec = Math.min(minSpec, bestForWord.sp)
+        rankPenalty += 0.15 * (bestForWord.rank - 1)
+        sources.add(bestForWord.source)
+      }
+      if (!ok) continue
+      const genericPenalty = GENERIC_UPPER_HYPERNYMS.has(h) ? 3.5 : 0
+      const score = minSpec - rankPenalty - genericPenalty
+      if (!best || score > best.score) {
+        best = {hypernym: h, specificity: minSpec, score, sources: [...sources]}
+      }
+    }
+    return best
+  }
+
+  // Odd-one-out across 3..6 words (especially 4 words: 3 sharing a closer hypernym vs 1 outlier!).
+  async function findOddOneOut(rawTerms) {
+    const displayTerms = (rawTerms ?? []).map(t => String(t ?? '').trim()).filter(Boolean)
+    if (displayTerms.length < 3) return null
+    const pathsPerWord = await Promise.all(displayTerms.map(hypernymPathsOf))
+    if (pathsPerWord.filter(p => p.length > 0).length < displayTerms.length - 1) return null
+
+    let bestChoice = null
+    for (let outIdx = 0; outIdx < displayTerms.length; outIdx++) {
+      const groupIndices = displayTerms.map((_, i) => i).filter(i => i !== outIdx)
+      const groupTerms = groupIndices.map(i => displayTerms[i])
+      const common = await commonHypernymOf(groupTerms)
+      if (!common || GENERIC_UPPER_HYPERNYMS.has(common.hypernym)) continue
+
+      // Check whether the candidate outlier's primary sense ALSO belongs to `common.hypernym`
+      const outlierPaths = pathsPerWord[outIdx]
+      const outlierPrimaryHasH = outlierPaths
+        .filter(p => p.senseRank === 1)
+        .some(p => p.hypernyms.includes(common.hypernym))
+      if (outlierPrimaryHasH) continue
+      const outlierAnySenseHasH = outlierPaths.some(p => p.hypernyms.includes(common.hypernym))
+      const effectiveScore = common.score - (outlierAnySenseHasH ? 2.0 : 0)
+
+      const outlierPrimaryCategory =
+        outlierPaths[0]?.hypernyms.find(h => !GENERIC_UPPER_HYPERNYMS.has(h) && h !== common.hypernym) || ''
+
+      if (!bestChoice || effectiveScore > bestChoice.score) {
+        const outlier = displayTerms[outIdx]
+        bestChoice = {
+          outlier,
+          outlierIndex: outIdx,
+          group: groupTerms,
+          sharedHypernym: common.hypernym,
+          outlierHypernym: outlierPrimaryCategory,
+          specificity: common.specificity,
+          score: effectiveScore,
+          sources: common.sources,
+          explanation: outlierPrimaryCategory
+            ? `${outlier} is the odd one out — ${groupTerms.join(', ')} are ${common.hypernym}s, whereas ${outlier} is ${formatCategoryNounPhrase(outlierPrimaryCategory, {cs, looksPluralFn: looksPlural})}.`
+            : `${outlier} is the odd one out — ${groupTerms.join(', ')} share the category ${common.hypernym}.`
+        }
+      }
+    }
+    return bestChoice
   }
 
   function questionMatchesKbField(fieldId, words = []) {
@@ -436,8 +863,19 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     storyDeltaOfVerb,
     classifyValueSemantics,
     questionMatchesKbField,
+    antonymsOf,
+    hypernymPathsOf,
+    commonHypernymOf,
+    findOddOneOut,
+    lookupKinshipTerm,
+    formatKinshipLabel,
+    inferKinshipClosure,
+    lookupSpatialRelation,
+    parseSpatialComplement,
+    inferSpatialClosure,
     indefiniteArticleFor,
     withIndefiniteArticle,
+    formatCategoryNounPhrase: (term, opts = {}) => formatCategoryNounPhrase(term, {cs, looksPluralFn: looksPlural, ...opts}),
     formatSubjectWithArticle: (term, opts = {}) => formatSubjectWithArticle(term, {cs, looksPluralFn: looksPlural, ...opts}),
     lookupUnit,
     parseNumberToken,

@@ -164,13 +164,13 @@ export function createWordReader({files, math, manifest}) {
         const semanticText =
           isMention && mentionTokens.length ? mentionTokens[seed(text.toLowerCase()) % mentionTokens.length] : text
         held.set(cell, {places, meaning: meaning(semanticText)})
-      } else if (type.startsWith('wm.')) {
-        // Semantic meaning vector for selectable workingMemory wires (@wm.c*, @wm.f*, @wm.d*, @wm.n*, @wm.offer*)
+      } else if (type.startsWith('wm.') || type === 'value.quantity') {
+        // Semantic meaning vector for selectable workingMemory (@wm.*) and reusable quantity (@v*) wires
         const label =
           slots.find(([k]) => k === 'summary' || k === 'answer' || k === 'spanLabel' || k === 'subject')?.[2] ?? ''
         if (label) held.set(cell, {places: [], meaning: meaning(String(label))})
       }
     }
-    return {gone, held, vocabSize: vocab.size}
+    return {gone, held, vocabSize: vocab.size, wireCount: wires.length}
   }
 }

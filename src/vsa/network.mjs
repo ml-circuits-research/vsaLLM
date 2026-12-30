@@ -106,11 +106,24 @@ export function buildWireKeyList(config) {
     ['wm.conclusion', 'diff', 'atom'],
     ['wm.conclusion', 'scope', 'atom'],
     ['wm.fact', 'summary', 'str'],
+    ['wm.fact', 'owner', 'str'],
+    ['wm.fact', 'aliases', 'str'],
+    ['wm.fact', 'field', 'str'],
     ['wm.fact', 'subject', 'str'],
     ['wm.fact', 'relation', 'str'],
     ['wm.fact', 'value', 'str'],
     ['wm.fact', 'unit', 'str'],
     ['wm.fact', 'origin', 'atom'],
+    ['value.quantity', 'by', 'ref'],
+    ['value.quantity', 'summary', 'str'],
+    ['value.quantity', 'subject', 'str'],
+    ['value.quantity', 'amount', 'atom'],
+    ['value.quantity', 'unit', 'str'],
+    ['value.quantity', 'source', 'str'],
+    ['value.quantity', 'op', 'atom'],
+    ['value.quantity', 'left', 'ref'],
+    ['value.quantity', 'right', 'ref'],
+    ['value.quantity', 'tie', 'atom'],
     ['wm.doubt', 'summary', 'str'],
     ['wm.doubt', 'spanLabel', 'str'],
     ['wm.doubt', 'kind', 'atom'],
@@ -236,7 +249,7 @@ export async function createVsaModel({archiveBytes, wasmBytes = null, config, re
           keys = constants.slice()
           input = items.slice()
         }
-        if (!told) told = read(rep)
+        if (!told || told.wireCount !== (rep.message?.wires?.length ?? 0)) told = read(rep)
         const shown = rep.features.length - (told?.gone.size ?? 0)
         if (shown > config.positions) {
           throw Error('Decision requires ' + shown + ' positions (limit ' + config.positions + ')')

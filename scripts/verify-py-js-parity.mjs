@@ -16,7 +16,7 @@ import {createVsaModel} from '../src/vsa/network.mjs'
 import {openSyntaxReader, readVisitorMessage} from '../src/cognitive/reading.mjs'
 import {createEmptySessionState, createEmptyHistory} from '../src/cognitive/state.mjs'
 import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
-import {encodePartForDecision, applyPartUpdatesToSessionState} from '../src/cognitive/loop.mjs'
+import {encodePartForDecision, applyPartUpdatesToSessionState, appendStepResultWires} from '../src/cognitive/loop.mjs'
 import {executeSelectedTool} from '../src/tools/executor.mjs'
 import {vsaTarget} from '../src/vsa/contract.mjs'
 import {createKnowledgeBase, loadCommonsense} from '../src/kb/index.mjs'
@@ -172,7 +172,7 @@ async function evaluateSliceInProcess({
             batchStore
           })
           reasonState = execRes.reasonState
-          encoded.enc.add(execRes.wires)
+          appendStepResultWires(encoded, execRes.wires)
           const stepUpdate = applyPartUpdatesToSessionState(currentState, {
             partCalls: [goldDec.call],
             partOutcomes: [execRes.outcome],

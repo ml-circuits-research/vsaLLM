@@ -7,8 +7,8 @@
 
 import {wire, str, atom} from '../vsa/wires.mjs'
 import {seed} from '../vsa/encoder.mjs'
-import {activeSessionFacts, unifiedActiveFacts} from '../tools/session-facts.mjs'
-import {solveReasonQuery, ensureReasonState} from '../tools/reasoning.mjs'
+import {activeSessionFacts, unifiedActiveFacts, extractPreparedFactCandidates} from '../tools/session-facts.mjs'
+import {solveReasonQuery, ensureReasonState, applyReasonAssert} from '../tools/reasoning.mjs'
 import {
   comparativeOf,
   convertQuantity,
@@ -19,8 +19,15 @@ import {
   formatClockMinutes,
   parseQuantityPhrase
 } from '../kb/units.mjs'
-import {isQuantitativeVerb, storyDeltaOfVerb, lookupComparativeAxis} from '../kb/lexicon.mjs'
-import {extractReadingClauses} from './reading.mjs'
+import {
+  isQuantitativeVerb,
+  storyDeltaOfVerb,
+  lookupComparativeAxis,
+  lookupKinshipTerm,
+  lookupSpatialRelation,
+  parseSpatialComplement
+} from '../kb/lexicon.mjs'
+import {extractReadingClauses, extractCoordinatedEndpoints} from './reading.mjs'
 import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
 import {
   CLOSED_CLASS_WORDS,
@@ -118,9 +125,9 @@ export function doubtSemanticKey(d) {
 
 function factSemanticKey(f) {
   return JSON.stringify([
-    f.origin || '',
-    normKey(f.subject || ''),
-    normKey(f.relation || ''),
+    f.candidate ? 'candidate' : f.origin || '',
+    normKey(f.owner || f.subject || ''),
+    normKey(f.field || f.relation || ''),
     normKey(f.value || ''),
     String(f.unit || '')
   ])
@@ -172,19 +179,21 @@ export function retrieveFromSession(sessionState, history, partReading, kb = nul
     const subjLabel = entry.role || (entry.subject === 'user' ? 'visitor' : entry.subject)
     const fRec = {
       id: `wm.f${++fIdx}`,
+      owner: subjLabel,
+      field: entry.field,
       subject: subjLabel,
       subjectKey: entry.subject,
       relation: entry.field,
       role: entry.role || '',
-      ...(entry.aliases?.length ? {aliases: entry.aliases} : {}),
+      aliases: entry.aliases ? [...entry.aliases] : [],
       value: entry.value,
       ...(entry.numValue !== undefined ? {numValue: entry.numValue} : {}),
-      ...(entry.unit ? {unit: entry.unit} : {}),
+      unit: entry.unit || '',
       ...(entry.countNoun ? {countNoun: entry.countNoun} : {}),
       ...(entry.scale ? {scale: entry.scale} : {}),
       ...(entry.canonicalValue !== undefined ? {canonicalValue: entry.canonicalValue} : {}),
       ...(entry.deltaSign !== undefined ? {deltaSign: entry.deltaSign, deltaRole: entry.deltaRole} : {}),
-      summary: [subjLabel, entry.field, entry.value, entry.unit || ''].filter(Boolean).join(' '),
+      summary: [subjLabel, ...(entry.aliases ?? []), entry.field, entry.value, entry.unit || ''].filter(Boolean).join(' '),
       polarity: 'pos',
       quantifier: 'all',
       turn: entry.turn ?? 0,
@@ -221,9 +230,24 @@ export function retrieveFromSession(sessionState, history, partReading, kb = nul
     }
   }
 
+  // Prepare complete structured `wm.fact` candidates for declarative told statements in `partReading` (Opus §3.1)
+  const rawPreparedCandidates = extractPreparedFactCandidates(partReading, sessionState, kb)
+  const preparedFacts = []
+  for (const cand of rawPreparedCandidates) {
+    const dedupK = `${normKey(cand.owner)}|${normKey(cand.field)}|${normKey(cand.value)}|candidate`
+    if (seenFactKeys.has(dedupK)) continue
+    seenFactKeys.add(dedupK)
+    const rec = {
+      ...cand,
+      id: `wm.f${++fIdx}`
+    }
+    preparedFacts.push(rec)
+    facts.push(rec)
+  }
+
   // Also surface active `reasonState.premises` (with negation, quantifiers all/some/none/most, belief scope, connected_to, comparatives!)
   for (const p of rs.premises) {
-    if (!p || p.retracted) continue
+    if (!p || p.retracted || p.superseded) continue
     const subjDisp = p.rawSubject || p.subject
     const objDisp = p.rawObject || p.object
     const polStr = p.polarity < 0 ? 'neg' : 'pos'
@@ -317,6 +341,7 @@ export function retrieveFromSession(sessionState, history, partReading, kb = nul
 
   return {
     facts,
+    preparedFacts,
     quantities,
     clockTimes,
     referents,
@@ -378,6 +403,10 @@ export async function retrieveFacts(sessionCtx, kb, partReading) {
       for (const t of triples.slice(0, 4)) {
         facts.push({
           id: `wm.f${++fIdx}`,
+          owner: t.subject,
+          field: t.rel,
+          aliases: [],
+          unit: '',
           subject: t.subject,
           relation: t.rel,
           value: t.object,
@@ -391,7 +420,114 @@ export async function retrieveFacts(sessionCtx, kb, partReading) {
     }
   }
 
-  return {...sessionCtx, facts, referents, nothings, conclusions: []}
+  // Lexical Retrieval (`WordNet 3.1` + `ConceptNet` via `knowledgeBase`):
+  //   1. `antonym_of` / opposite lookups when an antonym question is read
+  //   2. `hypernymPathsOf` (`is_a`) enrichment on nominal terms in taxonomic questions
+  //   3. `findOddOneOut` candidate over 3..5 listed terms when an odd-one-out question is read
+  const partWords = readingWords(partReading)
+  const lowPartWords = partWords.map(normKey).filter(Boolean)
+  const isQ = isQuestionReading(partReading)
+  let oddOneOutCandidate = null
+
+  if (isQ) {
+    const asksAntonym = lowPartWords.some(w => ['opposite', 'opposites', 'antonym', 'antonyms'].includes(w))
+    const asksOddOneOut =
+      (lowPartWords.includes('odd') && lowPartWords.includes('out')) ||
+      (lowPartWords.includes('not') && lowPartWords.includes('belong')) ||
+      lowPartWords.includes('outlier') ||
+      (lowPartWords.includes('different') && lowPartWords.includes('rest'))
+
+    if (asksAntonym && typeof kb.antonymsOf === 'function') {
+      for (const term of seenTerms) {
+        if (['opposite', 'opposites', 'antonym', 'antonyms', 'word', 'words'].includes(term)) continue
+        const antRes = await kb.antonymsOf(term)
+        for (const ant of (antRes?.antonyms ?? []).slice(0, 3)) {
+          facts.push({
+            id: `wm.f${++fIdx}`,
+            owner: term,
+            field: 'antonym_of',
+            aliases: [],
+            unit: '',
+            subject: term,
+            relation: 'antonym_of',
+            value: ant,
+            summary: `${term} antonym_of ${ant}`,
+            polarity: 'pos',
+            quantifier: 'all',
+            origin: 'public',
+            source: antRes.sources?.[0] || 'wordnet 3.1'
+          })
+        }
+      }
+    }
+
+    if (asksOddOneOut && typeof kb.findOddOneOut === 'function') {
+      const skipMeta = new Set([
+        'odd', 'one', 'out', 'word', 'words', 'item', 'items', 'thing', 'things',
+        'group', 'list', 'rest', 'others', 'belong', 'belongs', 'different', 'outlier'
+      ])
+      // Reconstruct list segments using `sourceOrder` non-enumerable `listSep` (`:` and `,` from `gaps`) + `or`/`and` conjunctions!
+      const allOrder = (Array.isArray(partReading) ? partReading : []).flatMap(r => r?.sourceOrder ?? [])
+      const colonStart = allOrder.findIndex(o => o?.listSep === ':')
+      const firstComma = allOrder.findIndex(o => o?.listSep === ',')
+      const sliceFrom = colonStart >= 0 ? colonStart : firstComma > 0 ? Math.max(0, firstComma - 2) : 0
+      const segments = []
+      let curSeg = []
+      for (let oi = sliceFrom; oi < allOrder.length; oi++) {
+        const o = allOrder[oi]
+        const val = String(o?.value ?? '').trim()
+        const low = normKey(val)
+        if ((oi > sliceFrom && o?.listSep) || low === 'or' || low === 'and' || val === '?') {
+          if (curSeg.length) {
+            segments.push(curSeg.join(' '))
+            curSeg = []
+          }
+          if (low === 'or' || low === 'and' || val === '?') continue
+        }
+        if (val) curSeg.push(val)
+      }
+      if (curSeg.length) segments.push(curSeg.join(' '))
+
+      const chunkTerms = []
+      for (const seg of segments) {
+        const span = stripLeadingArticles(seg).replace(/^[:;,]+|[:;,.?!]+$/g, '').trim()
+        const low = normKey(span)
+        if (!low || CLOSED_CLASS_WORDS.has(low) || WH_WORDS.has(low) || skipMeta.has(low)) continue
+        if (low.split(' ').every(x => CLOSED_CLASS_WORDS.has(x) || WH_WORDS.has(x) || skipMeta.has(x))) continue
+        if (!chunkTerms.some(x => normKey(x) === low)) chunkTerms.push(span)
+      }
+      if (chunkTerms.length >= 3 && chunkTerms.length <= 6) {
+        oddOneOutCandidate = await kb.findOddOneOut(chunkTerms)
+      }
+    } else if (!asksAntonym && typeof kb.hypernymPathsOf === 'function' && seenTerms.size >= 2 && seenTerms.size <= 4) {
+      // Enrich `is_a` hypernym facts from WordNet 3.1 for polar taxonomic questions ("Is a violin a musical instrument?")
+      for (const term of seenTerms) {
+        const paths = await kb.hypernymPathsOf(term)
+        const topHypernyms = paths[0]?.hypernyms?.slice(0, 6) ?? []
+        for (const h of topHypernyms) {
+          if (seenTerms.has(h)) {
+            facts.push({
+              id: `wm.f${++fIdx}`,
+              owner: term,
+              field: 'is_a',
+              aliases: [],
+              unit: '',
+              subject: term,
+              relation: 'is_a',
+              value: h,
+              summary: `${term} is_a ${h}`,
+              polarity: 'pos',
+              quantifier: 'all',
+              origin: 'public',
+              source: paths[0]?.source || 'wordnet 3.1'
+            })
+          }
+        }
+      }
+    }
+  }
+
+  return {...sessionCtx, facts, referents, nothings, oddOneOutCandidate, conclusions: []}
 }
 
 // Match quantities mentioned in `partReading` (returning matched items with their earliest word position).
@@ -1186,14 +1322,113 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
     }
   }
 
-  // 3. Real `sessionState.reasonState` & Unified Store Deduction (Astra §4 + Opus §3.5 & §3.6):
+  // 3. Real `sessionState.reasonState` & Unified Store Deduction (Astra §4 + Opus §3.5 & §3.6 + 11 Capability Families):
   //    Covers polarity, quantifiers (`all`/`some`/`none`/`most`), belief scope, `is_a`, `has_prop`,
-  //    `capable_of`, `has_part`, `at_loc`, `moves_to`, `connected_to` transitive graph reachability,
-  //    and qualitative KB inverse comparatives (`older/younger`, `taller/shorter`, etc.)!
+  //    `capable_of`, `has_part`, `at_loc`, `moves_to` (`bAbI 1-3` / `ToMi`), `connected_to` graph reachability,
+  //    kinship chain composition (2-3 hops), 2D spatial relation composition & inverses,
+  //    WordNet/ConceptNet `antonym_of` & `odd one out`, and qualitative KB inverse comparatives!
   if (isQuestion && conclusions.length === 0 && nothings.length === 0) {
-    const rs = ensureReasonState(retrieved.reasonState)
+    // Project any unambiguous inline declarative relational clauses stated in the SAME `partReading`
+    // (e.g. "Alice is Bob's mother. Bob is Clara's father. Who is Clara's grandmother?") into a local
+    // Deduction-only working `rs` copy (never mutating `sessionState`!).
+    let rs = ensureReasonState(retrieved.reasonState)
+    const partClausesAll = extractReadingClauses(partReading)
+    for (const cl of partClausesAll) {
+      if (cl.form === 'interrogative' || cl.form === 'imperative' || cl.isFragment || !cl.subjectNP) continue
+      const sRaw = cl.subjectNP.rawText
+      if (!sRaw || WH_WORDS.has(normKey(sRaw)) || cl.subjectNP.isFirstPerson || cl.subjectNP.isSecondPerson) continue
+      const pol = cl.negated ? 'mod.neg' : 'mod.pos'
+      const vLow = normKey(cl.verbText)
+      const vLem = cl.verbLemma
+
+      // Inline `connected_to` ("Lviv is connected to Tampere and Riga", "A connects to B and C")
+      if (/\bconnect(?:s|ed)?\b/.test(vLow) || cl.complements.some(c => /\bconnected\b/i.test(c.text))) {
+        const toComp = cl.complements.find(c => c.marker === 'to' || c.marker === 'with') || cl.complements.at(-1)
+        if (toComp) {
+          const endpoints = extractCoordinatedEndpoints([partReading[0]].filter(Boolean), toComp.expandedText || toComp.text)
+          const targets = endpoints.length >= 2 && toComp.coordinatedWith !== undefined ? endpoints : [toComp.text]
+          for (const ep of targets) {
+            if (!/\bconnected\b/i.test(ep)) {
+              rs = applyReasonAssert(rs, {rel: 'rel.connected_to', polarity: pol, weight: 'wt.all', subject: sRaw, object: ep}, {cs: kb?.commonsense}).reason
+            }
+          }
+        }
+        continue
+      }
+
+      // Inline kinship ("Alice is Bob's mother", "Dario is the brother of Elena")
+      if (vLem === 'be' && cl.complements.length >= 1) {
+        const c0 = cl.complements[0]
+        if (c0.possessorTokens?.length && lookupKinshipTerm(c0.text)) {
+          rs = applyReasonAssert(
+            rs,
+            {rel: 'rel.has_prop', polarity: pol, weight: 'wt.all', subject: sRaw, object: c0.possessorTokens.join(' '), prop: c0.text},
+            {cs: kb?.commonsense}
+          ).reason
+          continue
+        }
+        if (c0.ofTokens?.length && lookupKinshipTerm(c0.text)) {
+          rs = applyReasonAssert(
+            rs,
+            {rel: 'rel.has_prop', polarity: pol, weight: 'wt.all', subject: sRaw, object: c0.ofTokens.join(' '), prop: c0.text},
+            {cs: kb?.commonsense}
+          ).reason
+          continue
+        }
+      }
+
+      // Inline 2D spatial relation ("The cup is to the left of the plate", "A is north of B", "The coin is inside the box")
+      if (vLem === 'be') {
+        const fullPred = cl.complements.map(c => (c.marker ? `${c.marker} ${c.expandedText || c.text}` : c.expandedText || c.text)).join(' ')
+        const parsedSp = parseSpatialComplement(fullPred)
+        if (parsedSp) {
+          rs = applyReasonAssert(
+            rs,
+            {rel: 'rel.at_loc', polarity: pol, weight: 'wt.all', subject: sRaw, object: parsedSp.object, prop: parsedSp.spatial.canonical},
+            {cs: kb?.commonsense}
+          ).reason
+          continue
+        }
+      }
+
+      // Inline movement / pick-up / drop / room departure (`bAbI 1-3` & `ToMi`: "John went to the kitchen", "Mary picked up the football", "Mary dropped the football", "Sally left the kitchen")
+      if (['go', 'move', 'walk', 'travel', 'journey', 'enter', 'return'].includes(vLem)) {
+        const dest = cl.complements.find(c => ['to', 'into', 'in'].includes(c.marker)) || cl.complements[0]
+        if (dest) {
+          rs = applyReasonAssert(rs, {rel: 'rel.moves_to', polarity: pol, weight: 'wt.all', subject: sRaw, object: dest.text}, {cs: kb?.commonsense}).reason
+          continue
+        }
+      }
+      if (vLem === 'leave' || vLem === 'exit') {
+        const fromPlace = cl.complements[0]
+        if (fromPlace && !parseClockTime(fromPlace.text)) {
+          rs = applyReasonAssert(rs, {rel: 'rel.at_loc', polarity: 'mod.neg', weight: 'wt.all', subject: sRaw, object: fromPlace.text}, {cs: kb?.commonsense}).reason
+          continue
+        }
+      }
+      if (['pick', 'grab', 'take', 'get'].includes(vLem) && cl.complements.length >= 1) {
+        const item = cl.complements.find(c => !c.marker) || cl.complements[0]
+        if (item && !parseQuantityPhrase(item.text)) {
+          rs = applyReasonAssert(rs, {rel: 'rel.holds_at', polarity: 'mod.pos', weight: 'wt.all', subject: item.text, object: sRaw}, {cs: kb?.commonsense}).reason
+          continue
+        }
+      }
+      if (['drop', 'put', 'discard', 'leave'].includes(vLem) && cl.complements.length >= 1) {
+        const item = cl.complements.find(c => !c.marker)
+        const intoLoc = cl.complements.find(c => ['in', 'into', 'on', 'inside'].includes(c.marker))
+        if (item) {
+          if (intoLoc) {
+            rs = applyReasonAssert(rs, {rel: 'rel.moves_to', polarity: 'mod.pos', weight: 'wt.all', subject: item.text, object: intoLoc.text}, {cs: kb?.commonsense}).reason
+          } else {
+            rs = applyReasonAssert(rs, {rel: 'rel.holds_at', polarity: 'mod.neg', weight: 'wt.all', subject: item.text, object: sRaw}, {cs: kb?.commonsense}).reason
+          }
+          continue
+        }
+      }
+    }
+
     const rawSessionState = retrieved.rawSessionState ?? null
-    const activePremises = rs.premises.filter(p => p && !p.retracted)
+    const activePremises = rs.premises.filter(p => p && !p.retracted && !p.superseded)
     const solverFacts = (retrieved.facts ?? [])
       .filter(f => (f.quantifier || 'all') === 'all' && f.source !== 'session.premise')
       .map(f => ({
@@ -1299,6 +1534,65 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
       return false
     }
 
+    // 3.0 Lexical Odd-One-Out & Antonym Deduction (`WordNet 3.1` + `ConceptNet`)
+    if (retrieved.oddOneOutCandidate) {
+      const odd = retrieved.oddOneOutCandidate
+      addConc({
+        id: `wm.c${conclusions.length + 1}`,
+        kind: 'odd-one-out',
+        verdict: 'value',
+        subjects: [odd.outlier, ...odd.group],
+        subject: odd.outlier,
+        rel: 'is_a',
+        object: odd.sharedHypernym,
+        answer: odd.outlier,
+        scope: 'public',
+        summary: `odd one out ${odd.outlier} ${odd.sharedHypernym}`,
+        shortAnswer: `${odd.outlier}.`,
+        explanation: odd.explanation,
+        sources: odd.sources ?? ['wordnet 3.1'],
+        premises: [`${odd.group.join(', ')} are ${odd.sharedHypernym}s`]
+      })
+    }
+
+    if (conclusions.length === 0 && lowWords.some(w => ['opposite', 'opposites', 'antonym', 'antonyms'].includes(w))) {
+      const antFacts = (retrieved.facts ?? []).filter(f => f.relation === 'antonym_of')
+      if (antFacts.length > 0) {
+        if (hasWhWord) {
+          const targetTerm = antFacts[0].subject
+          const ans = antFacts[0].value
+          addConc({
+            id: `wm.c${conclusions.length + 1}`,
+            kind: 'antonym',
+            verdict: 'value',
+            subjects: [targetTerm, ans],
+            subject: targetTerm,
+            rel: 'antonym_of',
+            object: ans,
+            answer: ans,
+            scope: 'public',
+            summary: `${targetTerm} antonym_of ${ans}`,
+            shortAnswer: `The opposite of ${targetTerm} is ${ans}.`,
+            explanation: `The opposite of ${targetTerm} is ${ans}.`,
+            sources: [antFacts[0].source || 'wordnet 3.1'],
+            premises: [`${targetTerm} ↔ ${ans}`]
+          })
+        } else {
+          // Polar antonym check ("Are hot and cold opposites?", "Is happy the opposite of sad?")
+          const contentTerms = [...new Set(antFacts.map(f => normKey(f.subject)))].filter(t => lowWords.includes(t))
+          if (contentTerms.length >= 2) {
+            const [tA, tB] = contentTerms
+            const solvedAnt = solveReasonQuery(
+              rs,
+              {op: 'rop.check', rel: 'rel.antonym_of', subject: tA, object: tB},
+              {cs: kb?.commonsense, knowledgeFacts: solverFacts}
+            )
+            emitFromSolved(solvedAnt, {kind: 'antonym', fallbackRel: 'antonym_of', sHint: tA, oHint: tB})
+          }
+        }
+      }
+    }
+
     // 3a. Graph connectivity (`rel.connected_to`): "Can I get from Lviv to Turku?", "Is A connected to C?", "Is there a path between A and D?"
     const hasConnPremises = activePremises.some(p => p.rel === 'connected_to')
     if (hasConnPremises) {
@@ -1389,34 +1683,197 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
       }
     }
 
-    // 3c. False-belief & Temporal location (`believe` scope, `moves_to`, `at_loc`)
-    const hasLocOrBeliefPremises = activePremises.some(p => ['at_loc', 'moves_to', 'holds_at', 'sees', 'told'].includes(p.rel))
+    // 3b-kin. Multi-hop Kinship Deduction ("Who is Clara's grandmother?", "How is Alice related to Clara?", "Is Alice Clara's grandmother?")
+    const hasKinPremises = activePremises.some(
+      p =>
+        (p.prop && lookupKinshipTerm(p.prop)) ||
+        ((p.rawObject || '').includes("'s ") && lookupKinshipTerm((p.rawObject || '').split(/'s\s+/i).at(-1))) ||
+        (/\bof\s+/i.test(p.rawObject || '') && lookupKinshipTerm((p.rawObject || '').split(/\s+of\s+/i)[0]))
+    )
+    if (conclusions.length === 0 && hasKinPremises) {
+      const qClauses = partClausesAll.filter(
+        c =>
+          c.form === 'interrogative' ||
+          c.subjectNP?.rawTokens?.some(t => WH_WORDS.has(t.toLowerCase())) ||
+          c.complements?.some(comp => WH_WORDS.has(normKey(comp.text)))
+      )
+      const qCl = qClauses.at(-1)
+      if (qCl) {
+        const sLow0 = qCl.subjectNP?.rawTokens?.[0]?.toLowerCase() ?? ''
+        const compIsWho = qCl.complements.some(c => normKey(c.text) === 'who')
+        // Form A: "Who is Clara's grandmother?" (syntacticChunker may place `Who` in `subjectNP` OR in `complements`!)
+        if (sLow0 === 'who' || compIsWho) {
+          const roleCarrier = sLow0 === 'who' ? qCl.complements[0] : qCl.subjectNP
+          const roleWord = sLow0 === 'who' ? roleCarrier?.text ?? '' : roleCarrier?.rawText ?? ''
+          const anchor =
+            roleCarrier?.possessorTokens?.join(' ') ||
+            roleCarrier?.ofTokens?.join(' ') ||
+            roleCarrier?.ofModifierTokens?.join(' ') ||
+            ''
+          if (anchor && lookupKinshipTerm(roleWord)) {
+            const solvedKin = solveReasonQuery(
+              rs,
+              {op: 'rop.check', rel: 'rel.has_prop', subject: '', object: anchor, prop: roleWord},
+              {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState}
+            )
+            emitFromSolved(solvedKin, {kind: 'kinship', fallbackRel: 'kinship', oHint: anchor})
+          }
+        } else if (lowWords.includes('how') || (lowWords.includes('what') && lowWords.includes('to'))) {
+          // Form B: "How is Alice related to Clara?" / "What is Dario to Felix?"
+          const personA = qCl.subjectNP && !WH_WORDS.has(sLow0) ? qCl.subjectNP.rawText : ''
+          const toPP = qCl.complements.find(c => c.marker === 'to')
+          if (personA && toPP?.text) {
+            const solvedKin = solveReasonQuery(
+              rs,
+              {op: 'rop.check', rel: 'rel.has_prop', subject: personA, object: toPP.text, prop: 'kinship'},
+              {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState}
+            )
+            emitFromSolved(solvedKin, {kind: 'kinship', fallbackRel: 'kinship', sHint: personA, oHint: toPP.text})
+          }
+        } else if (qCl.form === 'interrogative' && qCl.subjectNP && qCl.complements.length >= 1) {
+          // Form C: "Is Alice Clara's grandmother?"
+          const personA = qCl.subjectNP.rawText
+          const c0 = qCl.complements[0]
+          const roleWord = c0.text
+          const personB = c0.possessorTokens?.join(' ') || c0.ofTokens?.join(' ') || ''
+          if (personA && personB && lookupKinshipTerm(roleWord)) {
+            const solvedKin = solveReasonQuery(
+              rs,
+              {op: 'rop.check', rel: 'rel.has_prop', subject: personA, object: personB, prop: roleWord},
+              {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: false, sessionState: rawSessionState}
+            )
+            emitFromSolved(solvedKin, {kind: 'kinship', fallbackRel: 'kinship', sHint: personA, oHint: personB})
+          }
+        }
+      }
+    }
+
+    // 3b-spat. 2D Spatial Composition & Inverses ("Is the lamp to the right of the cup?", "What is north of B?", "Where is A relative to C?")
+    const hasSpatialPremises = activePremises.some(
+      p => (p.prop && lookupSpatialRelation(p.prop)) || parseSpatialComplement(p.rawObject || '')
+    )
+    if (conclusions.length === 0 && hasSpatialPremises) {
+      const qClauses = partClausesAll.filter(
+        c =>
+          c.form === 'interrogative' ||
+          c.subjectNP?.rawTokens?.some(t => WH_WORDS.has(t.toLowerCase())) ||
+          c.complements?.some(comp => WH_WORDS.has(normKey(comp.text)))
+      )
+      const qCl = qClauses.at(-1)
+      if (qCl) {
+        const sLow0 = qCl.subjectNP?.rawTokens?.[0]?.toLowerCase() ?? ''
+        let fullQPred = qCl.complements
+          .map(c => (c.marker ? `${c.marker} ${c.expandedText || c.text}` : c.expandedText || c.text))
+          .join(' ')
+        // In inverted polar questions ("Is the lamp to the right of the cup?"), `repairNominalPP` attaches `"to the right of the cup"`
+        // under `subjectNP` ("the lamp") rather than the copula verb! Check tokens following `subjectNP` in the interrogative sentence:
+        if (!fullQPred && qCl.form === 'interrogative' && qCl.subjectNP) {
+          const lastRows = (Array.isArray(partReading) ? partReading : []).at(-1)
+          const order = lastRows?.sourceOrder ?? []
+          const subjChunk = (lastRows?.chunks ?? []).find(c => c.id === qCl.subjectNP.chunkId)
+          if (subjChunk?.parts?.length) {
+            const afterSubjIdx = subjChunk.parts.at(-1) + 1
+            const qSent = order[subjChunk.parts[0]]?.sent ?? 0
+            const tailWords = []
+            for (let ti = afterSubjIdx; ti < order.length; ti++) {
+              if ((order[ti]?.sent ?? 0) !== qSent) break
+              const v = String(order[ti]?.value ?? '').trim()
+              if (v && v !== '?') tailWords.push(v)
+            }
+            fullQPred = tailWords.join(' ')
+          }
+        }
+        const parsedQSp = parseSpatialComplement(fullQPred)
+        if ((sLow0 === 'what' || sLow0 === 'which' || sLow0 === 'who') && parsedQSp) {
+          const solvedSp = solveReasonQuery(
+            rs,
+            {op: 'rop.check', rel: 'rel.at_loc', subject: '', object: parsedQSp.object, prop: parsedQSp.spatial.canonical},
+            {cs: kb?.commonsense, isWhQuestion: true, sessionState: rawSessionState}
+          )
+          emitFromSolved(solvedSp, {kind: 'spatial', fallbackRel: 'spatial', oHint: parsedQSp.object})
+        } else if (lowWords.includes('where') && lowWords.includes('relative')) {
+          const entA = qCl.subjectNP && !WH_WORDS.has(sLow0) ? stripLeadingArticles(qCl.subjectNP.rawText) : ''
+          const toPP = qCl.complements.find(c => c.marker === 'to')
+          const entB = toPP ? stripLeadingArticles(toPP.text) : ''
+          if (entA && entB) {
+            const solvedSp = solveReasonQuery(
+              rs,
+              {op: 'rop.check', rel: 'rel.at_loc', subject: entA, object: entB, prop: 'spatial'},
+              {cs: kb?.commonsense, isWhQuestion: true, sessionState: rawSessionState}
+            )
+            emitFromSolved(solvedSp, {kind: 'spatial', fallbackRel: 'spatial', sHint: entA, oHint: entB})
+          }
+        } else if (qCl.form === 'interrogative' && qCl.subjectNP && parsedQSp) {
+          const entA = stripLeadingArticles(qCl.subjectNP.rawText)
+          const entB = stripLeadingArticles(parsedQSp.object)
+          const solvedSp = solveReasonQuery(
+            rs,
+            {op: 'rop.check', rel: 'rel.at_loc', subject: entA, object: entB, prop: parsedQSp.spatial.canonical},
+            {cs: kb?.commonsense, isWhQuestion: false, sessionState: rawSessionState}
+          )
+          emitFromSolved(solvedSp, {kind: 'spatial', fallbackRel: 'spatial', sHint: entA, oHint: entB})
+        }
+      }
+    }
+
+    // 3c. False-belief & Temporal location (`bAbI 1-3` & `ToMi`: `believe` scope, `moves_to`, `holds_at`, `at_loc`)
+    const allChronPremises = rs.premises.filter(p => p && !p.retracted)
+    const hasLocOrBeliefPremises = allChronPremises.some(p => ['at_loc', 'moves_to', 'holds_at', 'sees', 'told'].includes(p.rel))
     if (conclusions.length === 0 && hasLocOrBeliefPremises) {
       const asksBelief = lowWords.some(w => ['think', 'thinks', 'believe', 'believes', 'look'].includes(w)) || rs.scope?.mode === 'believe'
       if (asksBelief && lowWords.includes('where')) {
-        const agentPrem = activePremises.find(p => p.rel === 'sees' || p.rel === 'told' || p.scope?.agent)
-        const agent = rs.scope?.agent || agentPrem?.rawSubject || agentPrem?.scope?.agent || ''
-        const movedPrem = activePremises.find(p => ['moves_to', 'at_loc'].includes(p.rel))
-        if (agent && movedPrem) {
+        // Prefer the syntactic subject of the belief verb ("Where does Anne think the apple is?" -> "Anne")!
+        const beliefClause = partClausesAll.find(
+          c => ['think', 'believe', 'look'].includes(c.verbLemma) && c.subjectNP && !WH_WORDS.has(normKey(c.subjectNP.rawText))
+        )
+        const syntacticBeliefAgent = beliefClause?.subjectNP?.rawText ? stripLeadingArticles(beliefClause.subjectNP.rawText) : ''
+        const candidateAgents = [
+          ...new Set(
+            allChronPremises.flatMap(p => [
+              p.rel === 'sees' || p.rel === 'told' ? p.rawSubject || p.subject : '',
+              p.scope?.agent || '',
+              ['moves_to', 'at_loc'].includes(p.rel) ? p.rawSubject || p.subject : ''
+            ]).filter(Boolean)
+          )
+        ]
+        const namedAgent = syntacticBeliefAgent || candidateAgents.find(a => lowWords.includes(normKey(a))) || ''
+        const agentPrem = allChronPremises.find(p => p.rel === 'sees' || p.rel === 'told' || p.scope?.agent)
+        const agent = namedAgent || rs.scope?.agent || agentPrem?.rawSubject || agentPrem?.scope?.agent || ''
+
+        const movedCandidates = allChronPremises.filter(
+          p => ['moves_to', 'at_loc'].includes(p.rel) && normKey(p.rawSubject || p.subject) !== normKey(agent)
+        )
+        const namedObjPrem =
+          [...movedCandidates].reverse().find(p => lowWords.includes(normKey(p.rawSubject || p.subject))) ||
+          movedCandidates.at(-1)
+        if (agent && namedObjPrem) {
+          const objName = namedObjPrem.rawSubject || namedObjPrem.subject
           const belRs = {...rs, scope: {mode: 'believe', agent, anchor: null}}
           const solvedBel = solveReasonQuery(
             belRs,
-            {op: 'rop.belief', rel: 'rel.at_loc', subject: movedPrem.rawSubject || movedPrem.subject},
+            {op: 'rop.belief', rel: 'rel.at_loc', subject: objName},
             {cs: kb?.commonsense, sessionState: rawSessionState}
           )
-          emitFromSolved(solvedBel, {kind: 'belief', fallbackRel: 'at_loc', sHint: agent, oHint: movedPrem.rawSubject || movedPrem.subject})
+          emitFromSolved(solvedBel, {kind: 'belief', fallbackRel: 'at_loc', sHint: agent, oHint: objName})
         }
       } else if (lowWords[0] === 'where') {
-        for (const cl of extractReadingClauses(partReading)) {
+        const beforeIdx = lowWords.indexOf('before')
+        const beforeLoc = beforeIdx > 0 ? stripLeadingArticles(words.slice(beforeIdx + 1).filter(w => w !== '?').join(' ')) : ''
+        for (const cl of partClausesAll.filter(c => c.form === 'interrogative' || lowWords[0] === 'where')) {
           const targetNominal =
             (cl.subjectNP && !WH_WORDS.has(normKey(cl.subjectNP.rawText)) ? cl.subjectNP.rawText : '') ||
-            cl.complements.find(c => !WH_WORDS.has(normKey(c.text)))?.text ||
+            cl.complements.find(c => !WH_WORDS.has(normKey(c.text)) && c.marker !== 'before')?.text ||
             ''
           const cleanT = stripLeadingArticles(targetNominal)
           if (cleanT) {
             const solvedLoc = solveReasonQuery(
               rs,
-              {op: 'rop.temporal', rel: 'rel.at_loc', subject: cleanT},
+              {
+                op: 'rop.temporal',
+                rel: 'rel.at_loc',
+                subject: cleanT,
+                ...(beforeLoc ? {object: beforeLoc, prop: 'before'} : {})
+              },
               {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState}
             )
             if (emitFromSolved(solvedLoc, {kind: 'location', fallbackRel: 'at_loc', sHint: cleanT})) break
@@ -1577,14 +2034,20 @@ export function buildSelectableWorkingMemoryWires(wm) {
       )
     )
   }
-  for (const f of (wm.facts ?? []).slice(0, 6)) {
+  for (const f of wm.facts ?? []) {
+    const owner = f.owner ?? f.subject ?? ''
+    const field = f.field ?? f.relation ?? ''
+    const aliases = Array.isArray(f.aliases) ? f.aliases.filter(Boolean) : []
     wires.push(
       wire(
         f.id,
         'wm.fact',
-        str('summary', f.summary || [f.subject, f.relation, f.value, f.unit].filter(Boolean).join(' ')),
-        str('subject', f.subject || ''),
-        str('relation', f.relation || ''),
+        str('summary', f.summary || [owner, ...aliases, field, f.value, f.unit].filter(Boolean).join(' ')),
+        str('owner', owner),
+        ...aliases.map(a => str('aliases', a)),
+        str('field', field),
+        str('subject', f.subject || owner),
+        str('relation', f.relation || field),
         str('value', f.value || ''),
         ...(f.unit ? [str('unit', f.unit)] : []),
         atom('origin', f.origin || 'told')
@@ -1663,6 +2126,12 @@ export async function buildWorkingMemory({
     }
   }
 
+  // Keep all prepared/told facts plus up to 6 external KB/commonsense facts so every `wm.f*` in `wm.facts` has a selectable wire!
+  const allRawFacts = wm.facts ?? []
+  const priorityFacts = allRawFacts.filter(f => f.candidate || f.origin === 'told')
+  const externalFacts = allRawFacts.filter(f => !f.candidate && f.origin !== 'told').slice(0, Math.max(2, 8 - priorityFacts.length))
+  const cappedFacts = [...priorityFacts, ...externalFacts].slice(0, Math.max(8, priorityFacts.length))
+
   // Deterministic, turn-order-invariant content-hash permutation of selectable `@wm.*` candidates
   // so position #1 is NOT privileged and reordered turns produce identical candidate lists!
   const partSalt = readingWords(partReading).map(normKey).filter(Boolean).join(' ')
@@ -1670,7 +2139,8 @@ export async function buildWorkingMemory({
   const orderedNothings = deterministicSortAndAssignIds(wm.nothings ?? [], 'wm.n', nothingSemanticKey, partSalt)
   const orderedDoubts = deterministicSortAndAssignIds(wm.doubts ?? [], 'wm.d', doubtSemanticKey, partSalt)
   const orderedOffers = deterministicSortAndAssignIds(wm.offers ?? [], 'wm.offer', offerSemanticKey, partSalt)
-  const orderedFacts = deterministicSortAndAssignIds(wm.facts ?? [], 'wm.f', factSemanticKey, partSalt)
+  const orderedFacts = deterministicSortAndAssignIds(cappedFacts, 'wm.f', factSemanticKey, partSalt)
+  const orderedPreparedFacts = orderedFacts.filter(f => Boolean(f.candidate))
 
   // Explicit bidirectional mapping between temporary per-part `@wm.offer*` refs and stable `sessionState` `offerId`s (Astra §2)
   const offerIdByWmRef = {}
@@ -1689,7 +2159,8 @@ export async function buildWorkingMemory({
     offers: orderedOffers,
     offerIdByWmRef: Object.freeze(offerIdByWmRef),
     wmRefByOfferId: Object.freeze(wmRefByOfferId),
-    facts: orderedFacts
+    facts: orderedFacts,
+    preparedFacts: Object.freeze(orderedPreparedFacts)
   }
 
   const selectableWires = buildSelectableWorkingMemoryWires(wm)

@@ -14,13 +14,26 @@ import {
   parseNumberToken,
   lookupUnit
 } from '../kb/units.mjs'
-import {storyDeltaOfVerb, withIndefiniteArticle} from '../kb/lexicon.mjs'
+import {
+  storyDeltaOfVerb,
+  withIndefiniteArticle,
+  lookupKinshipTerm,
+  parseSpatialComplement,
+  lookupSpatialRelation,
+  PERSONAL_ATTRIBUTE_NOUNS,
+  BOOKING_ACTION_VERBS,
+  BOOKING_VENUE_TERMS,
+  TOWN_AREA_TERMS,
+  CUISINE_STYLE_TERMS
+} from '../kb/lexicon.mjs'
+import {get, all as allWireSlots} from '../vsa/wires.mjs'
 import {
   ALL_POSSESSIVES,
   ARTICLES,
   LEADING_ART,
   PREPOSITIONS,
   FIRST_PERSON,
+  WH_WORDS,
   ANAPHOR_WORDS,
   CLOSED_CLASS_WORDS
 } from '../kb/grammar.mjs'
@@ -72,6 +85,14 @@ const FIELD_TO_CATEGORY = Object.freeze({
   goal: 'goal',
   happiness: 'happiness',
   preference: 'preference',
+  favorite_food: 'preference',
+  favorite_color: 'preference',
+  favorite_drink: 'preference',
+  favorite_music: 'preference',
+  cuisine: 'preference',
+  vehicle: 'vehicle',
+  party_size: 'quantity',
+  pet: 'pet',
   event: 'event'
 })
 
@@ -87,7 +108,18 @@ const COMPATIBLE_RECALL_FIELDS = Object.freeze({
   work: new Set(['work']),
   age: new Set(['age']),
   money: new Set(['money', 'quantity']),
-  quantity: new Set(['quantity', 'money'])
+  quantity: new Set(['quantity', 'money', 'party_size']),
+  party_size: new Set(['party_size', 'quantity']),
+  preference: new Set(['preference', 'likes', 'favorite_food', 'favorite_color', 'favorite_drink', 'favorite_music', 'cuisine']),
+  favorite_food: new Set(['favorite_food', 'preference', 'likes', 'cuisine']),
+  favorite_color: new Set(['favorite_color', 'preference', 'likes']),
+  favorite_drink: new Set(['favorite_drink', 'preference', 'likes']),
+  favorite_music: new Set(['favorite_music', 'preference', 'likes']),
+  cuisine: new Set(['cuisine', 'favorite_food', 'preference', 'likes']),
+  likes: new Set(['likes', 'preference', 'hobby', 'favorite_food', 'favorite_color', 'favorite_drink', 'favorite_music']),
+  hobby: new Set(['hobby', 'likes']),
+  vehicle: new Set(['vehicle']),
+  pet: new Set(['pet'])
 })
 
 export function areFieldsCompatibleForRecall(askedField, storedField, storedCategory = '') {
@@ -112,6 +144,9 @@ export function semanticSlotGroup(field, semanticCategory = '') {
     if (cat === 'age') return 'age'
     if (cat === 'money') return 'money'
     if (cat === 'quantity') return 'quantity'
+    if (cat === 'pet') return 'pet'
+    if (cat === 'preference') return 'preference'
+    if (cat === 'hobby') return 'hobby'
   }
   const f = lower(field)
   if (f === 'place' || f === 'location' || f === 'city') return 'place'
@@ -535,14 +570,25 @@ function resolveSyntacticToldFact({
         resolvedValue = valueComp.text
       }
 
-      // Inherit elided unit across coordinated story-arithmetic clauses ("I had 12 euros and spent 5 on lunch" -> "5 euros")
-      if (isPureNumber(resolvedValue) && !explicitUnit && clauses.length > 1) {
-        const inherited = findInheritedUnitInClauses(clauses, clause, kb)
-        if (inherited?.unit) {
+      // Inherit elided unit or countNoun across coordinated clauses or earlier same-turn facts
+      // ("I had 12 euros and spent 5 on lunch" -> "5 euros"; "Team Iris has 12 people. Team Nuc has 8." -> "8 people")
+      if (isPureNumber(resolvedValue) && !explicitUnit) {
+        const inherited = clauses.length > 1 ? findInheritedUnitInClauses(clauses, clause, kb) : null
+        const recentSameTurn = [...(sessionState?.facts ?? [])]
+          .reverse()
+          .find(f => f && !f.retracted && f.turn === turnIndex && (f.unit || f.countNoun))
+        const unitToUse = inherited?.unit || recentSameTurn?.unit || ''
+        const countToUse = !unitToUse ? inherited?.countNoun || recentSameTurn?.countNoun || '' : ''
+        if (unitToUse) {
           const n = parseNumberToken(resolvedValue)
-          const uWord = Math.abs(n) === 1 ? inherited.unit : inherited.plural
+          const uInfo = lookupUnit(unitToUse)
+          const uWord = Math.abs(n) === 1 ? unitToUse : inherited?.plural || uInfo?.plural || `${unitToUse}s`
           const nextV = `${resolvedValue} ${uWord}`
           resolutions.push({slot: 'value', from: resolvedValue, to: nextV, evidence: 'strong:coordinated-unit-inheritance'})
+          resolvedValue = nextV
+        } else if (countToUse) {
+          const nextV = `${resolvedValue} ${countToUse}`
+          resolutions.push({slot: 'value', from: resolvedValue, to: nextV, evidence: 'strong:coordinated-countnoun-inheritance'})
           resolvedValue = nextV
         }
       }
@@ -554,15 +600,16 @@ function resolveSyntacticToldFact({
     ? kb.classifyValueSemantics(resolvedValue, {
         marker: valueComp?.marker ?? '',
         verbLemma: clause.verbLemma,
-        trailingModifier: valueComp?.trailingModifier ?? ''
+        trailingModifier: valueComp?.trailingModifier ?? '',
+        subjectHead: subjInfo.attributeField || clause.subjectNP?.rawTokens?.at(-1) || ''
       })
     : {category: 'other', field: null, compatibleFields: []}
 
   if (
-    ['work', 'day', 'time', 'place'].includes(sem.category) &&
+    ['work', 'day', 'time', 'place', 'pet', 'preference', 'hobby'].includes(sem.category) &&
     sem.normalizedValue &&
     sem.normalizedValue !== resolvedValue &&
-    /^(?:a|an|the|on|in|at|as)\s+/i.test(resolvedValue)
+    (/^(?:a|an|the|on|in|at|as)\s+/i.test(resolvedValue) || sem.category === 'day')
   ) {
     resolutions.push({slot: 'value', from: resolvedValue, to: sem.normalizedValue, evidence: 'strong:strip-complement-marker-or-article'})
     resolvedValue = sem.normalizedValue
@@ -728,27 +775,501 @@ function resolveSyntacticToldFact({
   }
 }
 
+function resolveSelectedWmFact(argId, workingMemory = null, wireById = null) {
+  if (!argId || argId === 'arg.none') return null
+  const cleanId = String(argId).startsWith('@') ? String(argId).slice(1) : String(argId)
+  if (workingMemory) {
+    const fromWm =
+      (workingMemory.preparedFacts ?? []).find(f => f.id === cleanId) ??
+      (workingMemory.facts ?? []).find(f => f.id === cleanId) ??
+      null
+    if (fromWm) return fromWm
+  }
+  const w = wireById?.get?.(cleanId)
+  if (w?.type === 'wm.fact') {
+    const owner = get(w, 'owner') || get(w, 'subject') || ''
+    const isSelf = !owner || owner === 'visitor' || owner === 'user' || owner === 'assistant'
+    return {
+      id: cleanId,
+      owner: owner || 'visitor',
+      role: isSelf ? '' : owner,
+      subjectKey: owner === 'assistant' ? 'assistant' : 'user',
+      aliases: allWireSlots(w, 'aliases').filter(Boolean),
+      field: get(w, 'field') || get(w, 'relation') || '',
+      value: get(w, 'value') || '',
+      unit: get(w, 'unit') || '',
+      origin: get(w, 'origin') || 'told'
+    }
+  }
+  return null
+}
+
+// Extract task-oriented booking / reservation / venue-search slot constraints (`owner: 'booking'`)
+// from `partReading` syntactic chunks & clauses when a prospective booking/search frame is expressed.
+function extractBookingFrameCandidates(partReading, clauses, kb) {
+  const words = (Array.isArray(partReading) ? partReading : []).flatMap(r =>
+    (r?.sourceOrder ?? []).map(o => String(o?.value ?? '').trim()).filter(Boolean)
+  )
+  if (!words.length) return []
+  const lowWords = words.map(w => w.toLowerCase())
+  const joined = words.join(' ')
+  const joinedLow = lowWords.join(' ')
+
+  // Check syntactic & lexical cues of a prospective booking / reservation / venue-search request
+  const hasBookingVerb = clauses.some(c => BOOKING_ACTION_VERBS.has(c.verbLemma) || lowWords.some(w => BOOKING_ACTION_VERBS.has(w)))
+  const hasVenueTerm = lowWords.some(w => BOOKING_VENUE_TERMS.has(w))
+  const hasMoodOrSearch =
+    /\bin\s+the\s+mood\s+for\b/i.test(joinedLow) ||
+    /\b(?:looking\s+(?:for|to)|need\s+something\s+in|want\s+something\s+in|want\s+to\s+stay|would\s+like\s+to\s+find|place\s+to\s+eat|can\s+you\s+find\s+me)\b/i.test(joinedLow)
+  const hasCuisineFoodPhrase = lowWords.some(
+    (w, i) =>
+      CUISINE_STYLE_TERMS.has(w) &&
+      [lowWords[i + 1], lowWords[i + 3]].some(nx =>
+        ['food', 'foods', 'cuisine', 'places', 'place', 'restaurant', 'restaurants'].includes(nx || '')
+      )
+  )
+  const hasReachThereClock =
+    /\b(?:reach|arrive|be)\s+there\s+at\b/i.test(joinedLow) &&
+    clauses.some(c => c.complements.some(comp => Boolean(parseClockTime(comp.text))))
+  const standaloneSpokenClock = parseClockTime(joined)
+
+  const isBookingFrame =
+    hasBookingVerb ||
+    hasVenueTerm ||
+    hasMoodOrSearch ||
+    hasCuisineFoodPhrase ||
+    hasReachThereClock ||
+    Boolean(standaloneSpokenClock && lowWords.includes('please'))
+
+  if (!isBookingFrame) return []
+
+  const out = []
+  const pushBookingSlot = (field, category, value, unit = '', pq = null) => {
+    const cleanV = String(value ?? '').trim()
+    if (!cleanV) return
+    if (out.some(x => x.field === field && lower(x.value) === lower(cleanV))) return
+    out.push({
+      owner: 'booking',
+      role: 'booking',
+      subject: 'booking',
+      subjectKey: 'user',
+      aliases: ['reservation', 'request'],
+      field,
+      relation: field,
+      semanticCategory: category,
+      value: cleanV,
+      unit,
+      ...(pq
+        ? {
+            numValue: pq.value,
+            scale: pq.scale,
+            canonicalValue: pq.canonicalValue
+          }
+        : {}),
+      summary: ['booking', 'reservation', 'request', field, cleanV, unit && unit !== 'clock' ? unit : ''].filter(Boolean).join(' '),
+      polarity: 'pos',
+      quantifier: 'all',
+      origin: 'told',
+      source: 'reading.candidate',
+      candidate: true,
+      isBookingSlot: true
+    })
+  }
+
+  // 1. Clock time (`17:15`, `1:30 pm`, `19:15`, `12:45`, `quarter past 5 in the evening`)
+  if (standaloneSpokenClock) {
+    pushBookingSlot('time', 'time', standaloneSpokenClock.spoken ? standaloneSpokenClock.rawSpoken : standaloneSpokenClock.formatted, 'clock')
+  }
+  for (const cl of clauses) {
+    for (const comp of cl.complements ?? []) {
+      const clk = parseClockTime(comp.expandedText || comp.text) || parseClockTime(comp.text)
+      if (clk) {
+        pushBookingSlot('time', 'time', clk.spoken ? clk.rawSpoken : clk.formatted, 'clock')
+      }
+    }
+  }
+  for (const rows of Array.isArray(partReading) ? partReading : []) {
+    const order = rows?.sourceOrder ?? []
+    for (const c of rows?.chunks ?? []) {
+      if (c?.kind !== 'nominal') continue
+      const cText = (c.parts ?? []).map(idx => String(order[idx]?.value ?? '')).filter(Boolean).join(' ').trim()
+      const clk = parseClockTime(cText)
+      if (clk) {
+        pushBookingSlot('time', 'time', clk.spoken ? clk.rawSpoken : clk.formatted, 'clock')
+      }
+    }
+  }
+
+  // 2. Party size (`table for 2`, `party of six`, `for 4 people`)
+  for (let i = 0; i < lowWords.length; i++) {
+    if ((lowWords[i] === 'table' && lowWords[i + 1] === 'for') || (lowWords[i] === 'party' && lowWords[i + 1] === 'of')) {
+      const n = parseNumberToken(lowWords[i + 2])
+      if (n !== null) pushBookingSlot('party_size', 'quantity', String(n), 'people')
+    } else if (lowWords[i + 1] === 'people' || lowWords[i + 1] === 'person' || lowWords[i + 1] === 'guests') {
+      const n = parseNumberToken(lowWords[i])
+      if (n !== null) pushBookingSlot('party_size', 'quantity', String(n), 'people')
+    }
+  }
+
+  // 3. Stay duration (`5 nights`, `4 nights`)
+  for (let i = 0; i < lowWords.length - 1; i++) {
+    if (lowWords[i + 1] === 'night' || lowWords[i + 1] === 'nights') {
+      const n = parseNumberToken(lowWords[i])
+      if (n !== null) {
+        const pq = parseQuantityPhrase(`${n} nights`)
+        pushBookingSlot('stay', 'duration', String(n), 'night', pq)
+      }
+    }
+  }
+
+  // 4. Cuisine (`<Cuisine> [kind of] food(s)/places/restaurant`, `in the mood for [some] [good] <Cuisine>`)
+  for (let i = 0; i < lowWords.length; i++) {
+    const wLow = lowWords[i]
+    if (!CUISINE_STYLE_TERMS.has(wLow)) continue
+    const next1 = lowWords[i + 1] || ''
+    const next3 = (lowWords[i + 1] === 'kind' && lowWords[i + 2] === 'of' && lowWords[i + 3]) || ''
+    const prevWindow = lowWords.slice(Math.max(0, i - 4), i).join(' ')
+    if (
+      ['food', 'foods', 'cuisine', 'restaurant', 'restaurants', 'place', 'places', 'options'].includes(next1) ||
+      ['food', 'foods'].includes(next3) ||
+      /\bmood\s+for\b/.test(prevWindow)
+    ) {
+      pushBookingSlot('cuisine', 'preference', words[i], '')
+    }
+  }
+
+  // 5. Area / Municipality Location (`in/on the <north|south|east|west|centre> [side of town]`, `in <Place>`)
+  for (let i = 0; i < lowWords.length; i++) {
+    if (['in', 'on', 'near', 'around'].includes(lowWords[i])) {
+      let k = i + 1
+      if (lowWords[k] === 'the') k++
+      if (TOWN_AREA_TERMS.has(lowWords[k]) && lowWords[k + 1] !== 'african') {
+        pushBookingSlot('location', 'place', lowWords[k], '')
+        continue
+      }
+    }
+  }
+  for (const rows of Array.isArray(partReading) ? partReading : []) {
+    const order = rows?.sourceOrder ?? []
+    for (const c of rows?.chunks ?? []) {
+      if (c?.kind !== 'nominal' || String(c.marker ?? '').toLowerCase() !== 'in') continue
+      const cWords = (c.parts ?? []).map(idx => String(order[idx]?.value ?? '')).filter(Boolean)
+      const stripped = cWords.join(' ').replace(/^(?:the\s+)/i, '').trim()
+      const firstLow = stripped.split(/\s+/)[0]?.toLowerCase() ?? ''
+      if (!stripped || TOWN_AREA_TERMS.has(firstLow) || ['mood', 'evening', 'morning', 'afternoon', 'town'].includes(firstLow)) {
+        continue
+      }
+      const sem = kb?.classifyValueSemantics ? kb.classifyValueSemantics(stripped, {marker: 'in'}) : null
+      if (
+        sem?.category === 'place' ||
+        /^[A-Z][\p{L}'-]+(?:\s+[A-Z][\p{L}'-]+)*$/u.test(stripped) ||
+        (cWords.length === 1 && !CLOSED_CLASS_WORDS.has(firstLow) && !CUISINE_STYLE_TERMS.has(firstLow))
+      ) {
+        pushBookingSlot('location', 'place', stripped, '')
+      }
+    }
+  }
+
+  return out
+}
+
+// Prepare structured `wm.fact` candidates (`{owner, aliases, field, value, unit, ...}`) from declarative told statements
+// (and prospective booking/venue-search constraints) in `partReading` BEFORE Decision (`buildWorkingMemory` — Opus Review 13 §3.1).
+export function extractPreparedFactCandidates(partReading, sessionState = null, kb = null) {
+  const clauses = extractReadingClauses(partReading)
+  const bookingCandidates = extractBookingFrameCandidates(partReading, clauses, kb)
+  if (bookingCandidates.length) return bookingCandidates
+  if (!clauses.length) return []
+  const unifiedFacts = unifiedActiveFacts(sessionState, kb)
+  const candidates = []
+  let lastClauseQuant = null // for inherited unit / countNoun across coordinated or consecutive clauses
+
+  for (const cl of clauses) {
+    if (cl.form === 'interrogative' || cl.form === 'imperative') continue
+    if (cl.negated && !cl.hasCorrectionCue && !cl.isFragment) continue
+    if (!cl.complements?.length) continue
+
+    const rawSubjFirst = cl.subjectNP?.rawTokens?.[0]?.toLowerCase() ?? ''
+    if (WH_WORDS.has(rawSubjFirst)) continue
+    // Skip quantified taxonomic/world rules ("All terriers are dogs", "Some couriers have keys", "No birds are mammals")
+    if (['all', 'every', 'no', 'some', 'most', 'many', 'few', 'any'].includes(rawSubjFirst)) continue
+    // Skip relational graph / comparative / spatial / 3rd-person binary kinship assertions
+    const vTextLow = String(cl.verbText ?? '').toLowerCase()
+    if (/\bconnect(?:s|ed)?\b/.test(vTextLow)) continue
+    if (cl.complements.some(c => c.marker === 'than' || /\bconnected\b/i.test(c.text))) continue
+    if (
+      cl.complements.some(c => parseSpatialComplement(c.expandedText || c.text) || (c.ofTokens?.length && lookupSpatialRelation(c.text)))
+    ) {
+      continue
+    }
+
+    const subjInfo = parseSubjectOwnerAndAliases(cl.subjectNP)
+    // Skip 3rd-person binary kinship edges ("Alice is Bob's mother", "Dario is Elena's brother") — handled by kinship solver
+    if (
+      !subjInfo.isUser &&
+      !subjInfo.attributeField &&
+      cl.verbLemma === 'be' &&
+      cl.complements.length === 1 &&
+      (cl.complements[0].possessorTokens?.length || cl.complements[0].ofTokens?.length) &&
+      lookupKinshipTerm(cl.complements[0].text)
+    ) {
+      continue
+    }
+
+    const deltaVerb = storyDeltaOfVerb(cl.verbLemma)
+    const nonPlaceComps = cl.complements.filter(
+      c => !(cl.verbLemma === 'take' && !c.marker && c.text.trim().toLowerCase() === 'place')
+    )
+    if (!nonPlaceComps.length) continue
+
+    // Determine primary & optional secondary complements (e.g. "enjoys beekeeping in Passau" -> hobby + place;
+    // whereas "spent 5 on lunch" or "cycled 14 km on Saturday" -> 1st-person measure + target/time PP qualifier!)
+    const emitCandidateFromComp = (comp, qualifierPP = null) => {
+      let valText = String(comp.hasParticipialModifier && comp.expandedText ? comp.expandedText : comp.text ?? '').trim()
+      if (!valText) return
+      if (comp.trailingModifier === 'old' && !/\bold\b/i.test(valText)) {
+        valText = `${valText} old`
+      } else if (
+        comp.expandedText &&
+        /^(?:level|floor|platform|gate|room|bay|deck|zone|terminal|aisle|track)\s+/i.test(comp.expandedText)
+      ) {
+        valText = comp.expandedText
+      }
+
+      // Inherit elided unit or countNoun across coordinated/consecutive numeric clauses
+      // ("I had 12 euros and spent 5 on lunch" -> "5 euros"; "Team Iris has 12 people. Team Nuc has 8." -> "8 people")
+      let inheritedUnit = ''
+      let inheritedCountNoun = ''
+      let inheritedCategory = ''
+      if (isPureNumber(valText) && lastClauseQuant) {
+        const n = parseNumberToken(valText)
+        if (lastClauseQuant.unit && lastClauseQuant.unit !== 'clock') {
+          const uInfo = lookupUnit(lastClauseQuant.unit)
+          const uWord = Math.abs(n) === 1 ? lastClauseQuant.unit : uInfo?.plural || `${lastClauseQuant.unit}s`
+          valText = `${valText} ${uWord}`
+          inheritedUnit = lastClauseQuant.unit
+          inheritedCategory = lastClauseQuant.category
+        } else if (lastClauseQuant.countNoun) {
+          valText = `${valText} ${lastClauseQuant.countNoun}`
+          inheritedCountNoun = lastClauseQuant.countNoun
+          inheritedUnit = lastClauseQuant.singularUnit || ''
+          inheritedCategory = lastClauseQuant.category || 'quantity'
+        }
+      }
+
+      const subjHead = subjInfo.attributeField || cl.subjectNP?.rawTokens?.at(-1) || ''
+      const sem = kb?.classifyValueSemantics
+        ? kb.classifyValueSemantics(valText, {
+            marker: comp.marker ?? '',
+            verbLemma: cl.verbLemma,
+            trailingModifier: comp.trailingModifier ?? '',
+            subjectHead: subjHead
+          })
+        : {category: 'other', field: subjInfo.attributeField || null, unit: '', normalizedValue: valText}
+
+      let field = subjInfo.attributeField || sem.field || ''
+      let category = sem.category && sem.category !== 'other' ? sem.category : inheritedCategory || FIELD_TO_CATEGORY[field] || ''
+      if (!field && category) field = category === 'place' ? 'location' : category
+      if (!field) return
+
+      let cleanVal =
+        ['work', 'day', 'time', 'place', 'pet', 'preference', 'hobby', 'name'].includes(category) && sem.normalizedValue
+          ? sem.normalizedValue
+          : valText
+
+      let subjectParty = subjInfo.isAssistant ? 'assistant' : 'user'
+      let role = subjInfo.owner || ''
+      let aliases = [...(subjInfo.aliases ?? [])]
+
+      if (comp.namedEntity) {
+        aliases = [...new Set([...aliases, comp.namedEntity])]
+      }
+
+      const isImplicitCorr =
+        cl.isFragment ||
+        cl.isExplicitMeanCorrection ||
+        subjInfo.isAnaphor ||
+        (cl.hasCorrectionCue && (!role || subjInfo.isUser))
+
+      if (!role && isImplicitCorr && unifiedFacts.length) {
+        const targetGroup = semanticSlotGroup(field, category)
+        const matched =
+          [...unifiedFacts].reverse().find(f => semanticSlotGroup(f.field, f.semanticCategory) === targetGroup) ??
+          (subjInfo.isAnaphor ? [...unifiedFacts].reverse().find(f => Boolean(f.role)) : null)
+        if (matched) {
+          subjectParty = matched.subject || 'user'
+          role = matched.role || ''
+          aliases = [...(matched.aliases ?? [])]
+          field = matched.field || field
+        }
+      } else if (!role && subjInfo.isUser && qualifierPP) {
+        role = ['before', 'after'].includes(qualifierPP.marker)
+          ? `${qualifierPP.marker} ${qualifierPP.text}`
+          : qualifierPP.text.replace(/^(?:the|a|an|my|our)\s+/i, '').trim()
+      } else if (role && unifiedFacts.length) {
+        const existingEntity = [...unifiedFacts].reverse().find(
+          f => f.role && (entityMatchesRole(f, role) || aliases.some(a => entityMatchesRole(f, a)))
+        )
+        if (existingEntity) {
+          const canon =
+            /^[A-Z]/.test(existingEntity.role) && /^[a-z]/.test(role) ? existingEntity.role : role
+          aliases = [
+            ...new Set(
+              [...aliases, ...(existingEntity.aliases ?? []), existingEntity.role, role]
+                .filter(a => a && cleanRoleKey(a) !== cleanRoleKey(canon))
+            )
+          ]
+          role = canon
+        }
+      }
+
+      const pq = sem.quantity ?? parseQuantityPhrase(cleanVal)
+      const unit = sem.unit || pq?.unit || inheritedUnit || ''
+      if (pq || unit) {
+        lastClauseQuant = {
+          unit: pq?.unit || (unit !== 'clock' ? unit : ''),
+          countNoun: pq?.countNoun || inheritedCountNoun || '',
+          singularUnit: unit !== 'clock' ? unit : '',
+          category
+        }
+      }
+
+      const ownerDisplay = role || (subjectParty === 'assistant' ? 'assistant' : 'visitor')
+      const finalAliases = !role && subjectParty === 'user'
+        ? [...new Set(['I', 'user', ...aliases])]
+        : role && cl.subjectNP?.hasFirstPersonPossessive
+          ? [...new Set([...aliases, `my ${role.toLowerCase()}`].filter(a => cleanRoleKey(a) !== cleanRoleKey(role) || a.toLowerCase().startsWith('my ')))]
+          : aliases
+      candidates.push({
+        owner: ownerDisplay,
+        role,
+        subject: ownerDisplay,
+        subjectKey: subjectParty,
+        aliases: finalAliases,
+        field,
+        relation: field,
+        semanticCategory: category,
+        value: cleanVal,
+        unit,
+        ...(pq
+          ? {
+              numValue: pq.value,
+              ...(pq.countNoun ? {countNoun: pq.countNoun} : {}),
+              scale: pq.scale,
+              canonicalValue: pq.canonicalValue
+            }
+          : {}),
+        ...(deltaVerb ? {deltaSign: deltaVerb.sign, deltaRole: deltaVerb.role} : {}),
+        summary: [ownerDisplay, ...aliases, field, cleanVal, unit && unit !== 'clock' ? unit : ''].filter(Boolean).join(' '),
+        polarity: 'pos',
+        quantifier: 'all',
+        origin: 'told',
+        source: 'reading.candidate',
+        candidate: true
+      })
+    }
+
+    const directComps = nonPlaceComps.filter(c => !c.marker)
+    const ppComps = nonPlaceComps.filter(c => Boolean(c.marker))
+    if (directComps.length >= 1 && ppComps.length >= 1 && subjInfo.isUser) {
+      // Check if directComp is a measure/money/quantity and ppComp is its qualifier ("spent 5 on lunch", "cycled 14 km on Saturday")
+      const dSem = kb?.classifyValueSemantics
+        ? kb.classifyValueSemantics(directComps[0].text, {verbLemma: cl.verbLemma, trailingModifier: directComps[0].trailingModifier})
+        : null
+      const isQuantDirect =
+        isPureNumber(directComps[0].text) ||
+        ['money', 'quantity', 'duration'].includes(dSem?.category ?? '')
+      if (isQuantDirect) {
+        emitCandidateFromComp(directComps[0], ppComps[0])
+        continue
+      }
+    }
+
+    for (const comp of nonPlaceComps) {
+      emitCandidateFromComp(comp, null)
+    }
+  }
+
+  return candidates
+}
+
 export function executeSessionRemember(
   call,
-  {sessionState, resolveWireText, turnIndex = 0, reading = [], kb = null}
+  {sessionState, workingMemory = null, wireById = null, resolveWireText, turnIndex = 0, reading = [], kb = null}
 ) {
   const subjectHint = strip(call.args?.subject ?? 'party.user', 'party.') || 'user'
   const fieldHint = strip(call.args?.field ?? '', 'field.')
-  const rawValue = resolveWireText(call.args?.value)
-  const rawRole = call.args?.role && call.args.role !== 'arg.none' ? resolveWireText(call.args.role) : ''
-  const explicitUnit = call.args?.unit && call.args.unit !== 'arg.none' ? resolveWireText(call.args.unit) : ''
 
-  const resolved = resolveSyntacticToldFact({
-    subjectHint,
-    fieldHint,
-    rawValue,
-    rawRole,
-    explicitUnit,
-    reading,
-    kb,
-    sessionState,
-    turnIndex
-  })
+  // Direct `@wm.f*` / `@wm.fact*` resolution when the policy selects a prepared `wm.fact` wire!
+  const selectedWmFact =
+    resolveSelectedWmFact(call.args?.value, workingMemory, wireById) ??
+    resolveSelectedWmFact(call.args?.role, workingMemory, wireById)
+
+  let resolved
+  if (selectedWmFact && selectedWmFact.value) {
+    const fField = selectedWmFact.field || selectedWmFact.relation || fieldHint
+    const fCat = selectedWmFact.semanticCategory || FIELD_TO_CATEGORY[fField] || ''
+    const fRole =
+      selectedWmFact.role !== undefined
+        ? selectedWmFact.role
+        : selectedWmFact.owner && !['visitor', 'user', 'assistant'].includes(selectedWmFact.owner)
+          ? selectedWmFact.owner
+          : ''
+    resolved = {
+      subject: selectedWmFact.subjectKey || subjectHint || 'user',
+      field: fField,
+      semanticCategory: fCat,
+      role: fRole,
+      aliases: [...(selectedWmFact.aliases ?? [])],
+      value: selectedWmFact.value,
+      explicitUnit: selectedWmFact.unit && selectedWmFact.unit !== 'clock' ? selectedWmFact.unit : '',
+      quantityFromKb:
+        selectedWmFact.numValue !== undefined
+          ? {
+              value: selectedWmFact.numValue,
+              unit: selectedWmFact.unit && selectedWmFact.unit !== 'clock' ? selectedWmFact.unit : '',
+              countNoun: selectedWmFact.countNoun || '',
+              scale: selectedWmFact.scale || 'amount',
+              canonicalValue: selectedWmFact.canonicalValue ?? selectedWmFact.numValue
+            }
+          : null,
+      deltaInfo:
+        selectedWmFact.deltaSign !== undefined
+          ? {deltaSign: selectedWmFact.deltaSign, deltaRole: selectedWmFact.deltaRole}
+          : null,
+      matchedExisting: null,
+      resolutions: [{slot: 'value', from: String(call.args?.value), to: selectedWmFact.value, evidence: 'strong:prepared-wm.fact'}]
+    }
+  } else {
+    const rawValue = resolveWireText(call.args?.value)
+    const rawRole = call.args?.role && call.args.role !== 'arg.none' ? resolveWireText(call.args.role) : ''
+    const explicitUnit = call.args?.unit && call.args.unit !== 'arg.none' ? resolveWireText(call.args.unit) : ''
+    resolved = resolveSyntacticToldFact({
+      subjectHint,
+      fieldHint,
+      rawValue,
+      rawRole,
+      explicitUnit,
+      reading,
+      kb,
+      sessionState,
+      turnIndex
+    })
+  }
+
+  const rawValue = selectedWmFact ? selectedWmFact.value : resolveWireText(call.args?.value)
+  const rawRole =
+    selectedWmFact
+      ? resolved.role
+      : call.args?.role && call.args.role !== 'arg.none'
+        ? resolveWireText(call.args.role)
+        : ''
+  const explicitUnit =
+    selectedWmFact
+      ? resolved.explicitUnit
+      : call.args?.unit && call.args.unit !== 'arg.none'
+        ? resolveWireText(call.args.unit)
+        : ''
 
   const {subject, field, semanticCategory, role, aliases, value, deltaInfo, matchedExisting, resolutions} = resolved
 
@@ -794,7 +1315,12 @@ export function executeSessionRemember(
     ...new Set(
       [...aliases, ...(previous?.aliases ?? []), ...(previous?.role && cleanRoleKey(previous.role) !== cleanRoleKey(role) ? [previous.role] : [])]
         .map(a => String(a ?? '').trim())
-        .filter(a => a && cleanRoleKey(a) !== cleanRoleKey(role))
+        .filter(a => {
+          if (!a) return false
+          if (!role && ['i', 'user', 'visitor', 'self'].includes(a.toLowerCase())) return false
+          if (role && a.toLowerCase() === `my ${role.toLowerCase()}`) return false
+          return cleanRoleKey(a) !== cleanRoleKey(role)
+        })
     )
   ]
 
@@ -853,6 +1379,7 @@ export function executeSessionRemember(
     updated,
     previousValue: previous ? previous.value : null,
     committedFact: factRecord,
+    ...(selectedWmFact?.id ? {selectedRef: selectedWmFact.id} : {}),
     ...(retractedPremiseIds.length ? {retractedPremiseIds} : {}),
     originalHints: {subject: subjectHint, field: fieldHint, role: rawRole, value: rawValue, unit: explicitUnit},
     ...(resolutions.length ? {resolutions} : {}),
@@ -926,7 +1453,10 @@ function allocateStableOfferId(sessionState) {
   return {offerId: `offer.${seq}`, nextOfferSeq: seq + 1}
 }
 
-export function executeSessionOfferCorrection(call, {sessionState, turnIndex = 0, resolveWireText, kb = null}) {
+export function executeSessionOfferCorrection(
+  call,
+  {sessionState, workingMemory = null, wireById = null, turnIndex = 0, resolveWireText, kb = null}
+) {
   const kind = strip(call.args?.kind ?? 'corr.swap_recent', 'corr.')
   const fieldFilter =
     call.args?.field && call.args.field !== 'arg.none' ? strip(call.args.field, 'field.') : null
@@ -1039,10 +1569,21 @@ export function executeSessionOfferCorrection(call, {sessionState, turnIndex = 0
     }
   }
 
-  // Single-fact replacement offer ("Do you mean ...?")
-  const newVal = call.args?.value && call.args.value !== 'arg.none' ? resolveWireText(call.args.value) : ''
-  const rawRole = call.args?.role && call.args.role !== 'arg.none' ? resolveWireText(call.args.role) : ''
-  const field = fieldFilter || currentFacts.at(-1)?.field || ''
+  // Single-fact replacement offer ("Do you mean ...?") — also supports direct `@wm.f*` / `@wm.fact*` selection!
+  const selectedWmFact =
+    resolveSelectedWmFact(call.args?.value, workingMemory, wireById) ??
+    resolveSelectedWmFact(call.args?.role, workingMemory, wireById)
+  const newVal = selectedWmFact?.value
+    ? selectedWmFact.value
+    : call.args?.value && call.args.value !== 'arg.none'
+      ? resolveWireText(call.args.value)
+      : ''
+  const rawRole = selectedWmFact
+    ? selectedWmFact.role ?? (selectedWmFact.owner && !['visitor', 'user', 'assistant'].includes(selectedWmFact.owner) ? selectedWmFact.owner : '')
+    : call.args?.role && call.args.role !== 'arg.none'
+      ? resolveWireText(call.args.role)
+      : ''
+  const field = fieldFilter || selectedWmFact?.field || selectedWmFact?.relation || currentFacts.at(-1)?.field || ''
   if (!field || !newVal) {
     return {
       status: 'ambiguous',
@@ -1112,6 +1653,7 @@ export function executeSessionOfferCorrection(call, {sessionState, turnIndex = 0
     status: 'pending',
     count: 1,
     items: [replacement],
+    ...(selectedWmFact?.id ? {selectedRef: selectedWmFact.id} : {}),
     pendingOffer: offer,
     nextOfferSeq,
     openQuestion: {
@@ -1211,11 +1753,19 @@ export function executeSessionRecall(call, {sessionState, resolveWireText, turnI
   const subject = strip(call.args?.subject ?? 'party.user', 'party.') || 'user'
   const field = strip(call.args?.field ?? '', 'field.')
   let role = call.args?.role && call.args.role !== 'arg.none' ? resolveWireText(call.args.role) : ''
+  if (role && (isInvalidRoleSpan(role) || Object.hasOwn(PERSONAL_ATTRIBUTE_NOUNS, cleanRoleKey(role)))) {
+    role = ''
+  }
 
-  // If `role` was omitted or bound to a function-word/possessive fragment while the question names an entity
-  // ("What is my cousin's job?", "Where is the workshop?"), check syntactic nominals in `reading` against unified entities!
+  // Inspect syntactic nominals in `reading` to distinguish:
+  //   (a) a known unified-store 3rd-person entity ("What is my cousin's job?", "Where is the workshop?"),
+  //   (b) an UNTOLD 3rd-person entity ("What is my aunt's job?", "How old is Boris?") -> must abstain cleanly, NEVER return cousin's job!,
+  //   (c) a 1st-person visitor-self query ("What is my job?", "Where do I live?", "What is my hobby?") -> must only match `!f.role`!
   const allUnified = unifiedActiveFacts(sessionState, kb).filter(f => f.subject === subject)
-  if (!role && Array.isArray(reading) && reading.length && allUnified.some(f => f.role)) {
+  let queriedUntoldEntity = ''
+  let explicitFirstPersonSelfQuery = false
+
+  if (!role && Array.isArray(reading) && reading.length) {
     const qWords = reading
       .flatMap(r => (r?.sourceOrder ?? []).map(o => String(o?.value ?? '')))
       .filter(Boolean)
@@ -1232,24 +1782,70 @@ export function executeSessionRecall(call, {sessionState, resolveWireText, turnI
     const distinctRoles = [...new Set(candidateEntities.map(f => f.role))]
     if (distinctRoles.length === 1) {
       role = distinctRoles[0]
+    } else if (distinctRoles.length === 0) {
+      const qClauses = extractReadingClauses(reading)
+      for (const cl of qClauses) {
+        if (!cl.subjectNP) continue
+        const sToksLow = cl.subjectNP.rawTokens.map(t => t.toLowerCase())
+        if (WH_WORDS.has(sToksLow[0])) {
+          // e.g. "What is my aunt's job?" vs "What is my job?" vs "How old is my sister?"
+          for (const comp of cl.complements) {
+            if (comp.possessorTokens?.length) {
+              const pInfo = parseSubjectOwnerAndAliases({
+                rawTokens: comp.possessorTokens,
+                rawText: comp.possessorTokens.join(' '),
+                appositiveTokens: [],
+                possessorTokens: [],
+                ofModifierTokens: [],
+                isFirstPerson: false,
+                isSecondPerson: false,
+                isAnaphor: false
+              })
+              if (pInfo.owner) queriedUntoldEntity = pInfo.owner
+            } else {
+              const cToks = comp.words ?? []
+              if (cToks.length >= 2 && ['my', 'our'].includes(cToks[0].toLowerCase())) {
+                const headL = cToks.at(-1).toLowerCase()
+                if (Object.hasOwn(PERSONAL_ATTRIBUTE_NOUNS, headL)) explicitFirstPersonSelfQuery = true
+                else queriedUntoldEntity = cToks.slice(1).join(' ')
+              } else if (cToks.length === 1 && /^[A-Z][\p{L}'-]+$/u.test(cToks[0]) && !WH_WORDS.has(cToks[0].toLowerCase())) {
+                queriedUntoldEntity = cToks[0]
+              }
+            }
+          }
+        } else {
+          const sInfo = parseSubjectOwnerAndAliases(cl.subjectNP)
+          if (sInfo.isUser && !['stay', 'duration'].includes(field)) {
+            explicitFirstPersonSelfQuery = true
+          } else if (sInfo.owner && !Object.hasOwn(PERSONAL_ATTRIBUTE_NOUNS, cleanRoleKey(sInfo.owner))) {
+            queriedUntoldEntity = sInfo.owner
+          }
+        }
+      }
     }
   }
 
-  const facts = allUnified.filter(
-    f =>
-      areFieldsCompatibleForRecall(field, f.field, f.semanticCategory) &&
-      (!role || entityMatchesRole(f, role))
-  )
+  const effectiveRole = role || queriedUntoldEntity
+  const facts = allUnified.filter(f => {
+    if (!areFieldsCompatibleForRecall(field, f.field, f.semanticCategory)) return false
+    if (effectiveRole) return entityMatchesRole(f, effectiveRole)
+    if (explicitFirstPersonSelfQuery) return !f.role
+    return true
+  })
 
   if (!facts.length) {
-    const relatedFacts = allUnified.filter(f => (!role ? !f.role : entityMatchesRole(f, role)))
+    const cleanRoleLabel = effectiveRole.replace(/^(?:my|your|our|the|a|an)\s+/i, '').replace(/(?:'s|’s)$/u, '').trim()
+    const relatedFacts = allUnified.filter(f => (!cleanRoleLabel ? !f.role : entityMatchesRole(f, cleanRoleLabel)))
     const knownFields = [...new Set(relatedFacts.map(f => f.field).filter(Boolean))]
-    const cleanRoleLabel = role.replace(/^(?:my|your|our|the|a|an)\s+/i, '').replace(/(?:'s|’s)$/u, '').trim()
-    const targetDesc = cleanRoleLabel ? `${cleanRoleLabel}'s ${field}` : `your ${field}`
+    const targetDesc = !field
+      ? 'that'
+      : cleanRoleLabel
+        ? `${cleanRoleLabel}'s ${field}`
+        : `your ${field}`
     const abstentionBody =
       subject === 'assistant' && field === 'name'
         ? "You haven't given me a personal name yet — I'm vsaLLM."
-        : knownFields.length > 0 && cleanRoleLabel
+        : knownFields.length > 0 && cleanRoleLabel && field
           ? `You haven't told me ${targetDesc} yet (only ${knownFields.join(', ')}).`
           : `You haven't told me ${targetDesc} yet.`
     return {
@@ -1346,12 +1942,63 @@ export function executeSessionRecall(call, {sessionState, resolveWireText, turnI
   else if (field === 'city' || field === 'place' || field === 'location') reply = `You live in ${hit.value}.`
   else if (field === 'work') reply = `You work as ${withIndefiniteArticle(hit.value)}.`
   else if (field === 'hobby') reply = `Your hobby is ${hit.value}.`
-  else if (field === 'likes') reply = `You like ${hit.value}.`
+  else if (field === 'likes' || field === 'preference') reply = `You prefer ${hit.value}.`
+  else if (field === 'pet') reply = `Your pet is ${withIndefiniteArticle(hit.value)}.`
+
+  // Structured scalar `quantity` metadata for reusable `@v*` (`value.quantity`) wire emission (Astra §3 — zero prose scraping!)
+  let quantity = null
+  const clk = parseClockTime(hit.value)
+  if (hit.numValue !== undefined && Number.isFinite(hit.numValue)) {
+    const singularCount =
+      hit.countNoun
+        ? hit.countNoun.toLowerCase() === 'people' || hit.countNoun.toLowerCase() === 'persons'
+          ? 'person'
+          : kb?.singularOf?.(hit.countNoun) || hit.countNoun.replace(/s$/i, '')
+        : ''
+    const qUnit = hit.unit || singularCount || ''
+    const qScale = hit.unit ? hit.scale || lookupUnit(hit.unit)?.scale || 'amount' : qUnit ? `count:${qUnit}` : 'scalar'
+    quantity = {
+      subject: hit.role || (hit.subject === 'assistant' ? 'assistant' : 'visitor'),
+      amount: hit.numValue,
+      unit: qUnit,
+      scale: qScale,
+      source: hit.id || 'session.facts'
+    }
+  } else if (clk) {
+    quantity = {
+      subject: hit.role || hit.field || 'time',
+      amount: clk.totalMinutes,
+      unit: 'clock',
+      scale: 'clock',
+      clockMeta: {use12h: clk.use12h, zeroPaddedHour: clk.zeroPaddedHour, formatted: clk.formatted},
+      source: hit.id || 'session.facts'
+    }
+  } else {
+    const pq = parseQuantityPhrase(hit.value)
+    if (pq !== null && Number.isFinite(pq.value)) {
+      const singularCount =
+        pq.countNoun
+          ? pq.countNoun.toLowerCase() === 'people' || pq.countNoun.toLowerCase() === 'persons'
+            ? 'person'
+            : kb?.singularOf?.(pq.countNoun) || pq.countNoun.replace(/s$/i, '')
+          : ''
+      const qUnit = pq.unit || singularCount || ''
+      const qScale = pq.unit ? pq.scale : qUnit ? `count:${qUnit}` : 'scalar'
+      quantity = {
+        subject: hit.role || (hit.subject === 'assistant' ? 'assistant' : 'visitor'),
+        amount: pq.value,
+        unit: qUnit,
+        scale: qScale,
+        source: hit.id || 'session.facts'
+      }
+    }
+  }
 
   return {
     status: 'found',
     count: 1,
     items: [hit],
+    ...(quantity ? {quantity} : {}),
     origin: 'tool.session-recall',
     reply
   }
