@@ -47,12 +47,7 @@ const FORBIDDEN_BINARY_EXTS = new Set(['.pt', '.pth', '.onnx', '.npz', '.npy', '
 const MAX_SOURCE_FILE_BYTES = 250 * 1024
 const ALLOWED_SINGLE_POLICY_ARCHIVES = new Set([
   'weights/vsallm-runA.zip',
-  'weights/vsallm-runB.zip',
-  'weights/vsallm-runC.zip',
-  'weights/vsallm-r2-v1.zip',
-  'weights/vsallm-r2-v2.zip',
-  'weights/vsallm-r3-v3.zip',
-  'weights/vsallm-r4-v4.zip'
+  'weights/vsallm-runB.zip'
 ])
 const MAX_POLICY_ARCHIVE_BYTES = 16 * 1024 * 1024
 

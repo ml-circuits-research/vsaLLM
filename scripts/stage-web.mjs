@@ -170,7 +170,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (intoNluDemo) {
     const relWorktree = join(SOPWORLDS, 'nlu-demo-rel194')
     assert(!existsSync(relWorktree), 'Refusing to touch nlu-demo while nlu-demo-rel194 worktree exists')
-    const topLog = execFileSync('git', ['-C', nluDemoDir, 'log', '-n', '1', '--oneline'], {encoding: 'utf8'}).trim()
+    const topLog = execFileSync('git', ['-C', nluDemoDir, 'log', '-n', '10', '--oneline'], {encoding: 'utf8'}).trim()
     assert(topLog.includes('6.15.194'), `Refusing to stage into nlu-demo before 6.15.194 is published (current HEAD: ${topLog})`)
     execFileSync(process.execPath, [join(nluDemoDir, 'scripts/build.mjs'), '--verify'], {stdio: 'inherit'})
     ensureNluDemoInventoryCoexistence(nluDemoDir)

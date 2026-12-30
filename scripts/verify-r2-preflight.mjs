@@ -225,7 +225,8 @@ async function main() {
     'vsallm-core-v1',
     'vsallm-everyday-v2',
     'vsallm-compositional-v3',
-    'vsallm-structural-v4'
+    'vsallm-structural-v4',
+    'vsallm-capabilities-v5'
   ]
 
   const checkBatchResults = {}

@@ -45,6 +45,19 @@ Every prediction step computes and exposes five parameter-free geometric and str
 - `web/` — Minimal single-column local Web Worker chat UI (`/nlu-demo/vsaLLM/`) with optional `"How did you get that?"` evidence & VSA diagnostics drawer.
 - `tests/` — Automated independence audit, Riga/Oslo 5-turn pipeline smoke test, VSA geometry/metrics tests, tool tests, and replay/eval tests.
 
+## Active Tracked Policy Archive & Variant Provenance (`AGENTS.md` Single-Archive Hygiene)
+
+Per `AGENTS.md` (*"No intermediate models in git, whatever the model"*), `weights/vsallm-runA.zip` tracks the current winning standalone `vsaLLM` archive (**`V4`**, identical to staged `nlu-demo/docs/vsaLLM/assets/vsallm.zip`), while `weights/vsallm-runB.zip` preserves the historical Review 12 dialogue comparison archive. All intermediate `R2–R4` exploration variants are recorded below with their exact settings and SHA-256 digests:
+
+| Variant |GPU Job / Checkpoint | Schema & Settings | Batches (`sop-llm-dataset`) | Bytes | SHA-256 | `vsallm-dev` (ON / OFF) |
+| --- | --- | --- | --- | ---: | --- | --- |
+| **`R1 · Run A`** *(historical)* | `gpu-0aad71a78f2c` (`soup` ep 5–7, `28,630` steps) | `189` roles · `argConditioning=none` | `vsallm-core-v1` + core reasoning (`51,780` convs) | `6,146,118` | `728619f41da113b7887bc095d176cafa9223d8cd10f33e9c2ebafa58b5477e91` | `7.6%` / `7.6%` |
+| **`R1 · Run B`** *(tracked dialogue ref)* | `gpu-decbcdb4ff7c` (`soup` ep 5–7, `30,828` steps) | `189` roles · `argConditioning=none` | Run A + `smalltalk181` (`58,258` convs) | `6,120,736` | `2adab2b5acb28188a2ea03fbf0e9f850a48d140c340df79db9f7351d790d7a2b` | — |
+| **`V1`** *(R2 baseline)* | `gpu-039178d2e274` (`step-32000`) | `191` roles · `argConditioning=none` · `margin=0.0` | `+ vsallm-everyday-v2`, `vsallm-compositional-v3` | `6,120,381` | `10d6a68e00e2af8ea2b6ddccf990f2da3cba1a21e5592334b50071b28fe77105` | `9.3%` / `9.3%` |
+| **`V2`** *(R2 successive args)* | `gpu-3a7df3c08e9e` (`step-32000`) | `191` roles · `argConditioning=successive` · `margin=0.15` | `+ vsallm-everyday-v2`, `vsallm-compositional-v3` | `6,463,166` | `6c3f41133edf7aa98e3e5d0fc8dd76f0be73e26de37b4101db14b5e3fd629f00` | `8.4%` / `8.3%` |
+| **`V3`** *(R3 de-lexicalized templates)* | `gpu-7b17265239c2` (`step-24000`, `32,000` steps) | `197` roles (`57` classes, `212` constants) · de-lexicalized `@wm.*`/`@v*` · `argConditioning=none` | `+ vsallm-structural-v4` (`60,612` convs, `323,668` decs) | `6,134,544` | `4fdf9cad8d60c987c8d04cde49ac8033f95cce8099a55f76ec3d67bd2fa51bfe` | `13.6%` / `13.2%` (`19.2%` / `18.2%` on V4 tools) |
+| **`V4`** *(active `weights/vsallm-runA.zip`)* | `gpu-44727c34951b` (`step-24000`, `32,000` steps) | `197` roles (`57` classes, `212` constants) · de-lexicalized `@wm.*`/`@v*` + 5 R4 capabilities · `argConditioning=none` | `+ vsallm-capabilities-v5` (`64,120` convs, `349,101` decs) | `6,128,003` | `83835a1229f034dc25948efd01f685a281f6172511d00634e2c5d68ad21cb14d` | **`28.3%` / `19.8%`** |
+
 ## Commands
 
 ```bash
