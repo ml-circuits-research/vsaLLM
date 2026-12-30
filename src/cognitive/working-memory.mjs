@@ -1471,19 +1471,23 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
       }
       if (solved.op === 'belief' && solved.believedLocation) {
         const loc = solved.believedLocation
+        const outer = solved.outerAgent || dispS
+        const sent = solved.innerAgent
+          ? `${outer} thinks ${solved.innerAgent} thinks the ${dispO} is in the ${loc}.`
+          : `${outer} thinks the ${dispO} is in the ${loc}.`
         addConc({
           id: `wm.c${conclusions.length + 1}`,
           kind: 'belief',
           verdict: solved.verdict === 'no' ? 'no' : 'value',
-          subjects: [dispS, dispO, loc].filter(Boolean),
-          subject: dispS,
+          subjects: [outer, ...(solved.innerAgent ? [solved.innerAgent] : []), dispO, loc].filter(Boolean),
+          subject: outer,
           rel: 'at_loc',
           object: loc,
           answer: loc,
           scope: 'told',
-          summary: `${dispS} believe ${dispO} ${loc}`,
-          shortAnswer: `${dispS} thinks the ${dispO} is in the ${loc}.`,
-          explanation: `${dispS} thinks the ${dispO} is in the ${loc}.`,
+          summary: [outer, solved.innerAgent || '', 'believe', dispO, loc].filter(Boolean).join(' '),
+          shortAnswer: sent,
+          explanation: sent,
           sources: ['session'],
           premises: solved.steps ?? []
         })
@@ -1623,7 +1627,7 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
         const solvedConn = solveReasonQuery(
           rs,
           {op: 'rop.check', rel: 'rel.connected_to', subject: src, object: dst},
-          {cs: kb?.commonsense, knowledgeFacts: solverFacts, sessionState: rawSessionState}
+          {cs: kb?.commonsense, knowledgeFacts: solverFacts, sessionState: rawSessionState, readingWords: words}
         )
         if (solvedConn.verdict === 'unknown' && !solvedConn.partial) {
           addConc({
@@ -1791,10 +1795,33 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
             {cs: kb?.commonsense, isWhQuestion: true, sessionState: rawSessionState}
           )
           emitFromSolved(solvedSp, {kind: 'spatial', fallbackRel: 'spatial', oHint: parsedQSp.object})
-        } else if (lowWords.includes('where') && lowWords.includes('relative')) {
-          const entA = qCl.subjectNP && !WH_WORDS.has(sLow0) ? stripLeadingArticles(qCl.subjectNP.rawText) : ''
-          const toPP = qCl.complements.find(c => c.marker === 'to')
-          const entB = toPP ? stripLeadingArticles(toPP.text) : ''
+        } else if (
+          (lowWords.includes('where') && (lowWords.includes('relative') || lowWords.includes('relation'))) ||
+          (lowWords.includes('what') && lowWords.some(w => ['relation', 'direction', 'position'].includes(w))) ||
+          (lowWords.includes('how') && lowWords.includes('positioned'))
+        ) {
+          let entA = qCl.subjectNP && !WH_WORDS.has(sLow0) ? stripLeadingArticles(qCl.subjectNP.rawText) : ''
+          if (!entA || ['relation', 'direction', 'position'].includes(normKey(entA))) {
+            const ofCarrier =
+              qCl.complements.find(c => c.ofTokens?.length || c.ofModifierTokens?.length) ||
+              (qCl.subjectNP?.ofModifierTokens?.length ? qCl.subjectNP : null)
+            const ofToks = ofCarrier?.ofTokens || ofCarrier?.ofModifierTokens || []
+            if (ofToks.length) entA = stripLeadingArticles(ofToks.join(' '))
+            else {
+              const ofPP = qCl.complements.find(c => c.marker === 'of')
+              if (ofPP) entA = stripLeadingArticles(ofPP.text)
+            }
+          }
+          const toPP = qCl.complements.find(c => c.marker === 'to' || c.marker === 'from')
+          let entB = toPP ? stripLeadingArticles(toPP.text) : ''
+          if ((!entA || !entB) && lowWords.includes('of') && (lowWords.includes('to') || lowWords.includes('from'))) {
+            const ofIdx = lowWords.indexOf('of')
+            const toIdx = lowWords.findIndex((w, idx) => idx > ofIdx && (w === 'to' || w === 'from'))
+            if (ofIdx >= 0 && toIdx > ofIdx + 1) {
+              entA = entA || stripLeadingArticles(words.slice(ofIdx + 1, toIdx).join(' '))
+              entB = entB || stripLeadingArticles(words.slice(toIdx + 1).filter(w => w !== '?').join(' '))
+            }
+          }
           if (entA && entB) {
             const solvedSp = solveReasonQuery(
               rs,
@@ -1852,7 +1879,7 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
           const solvedBel = solveReasonQuery(
             belRs,
             {op: 'rop.belief', rel: 'rel.at_loc', subject: objName},
-            {cs: kb?.commonsense, sessionState: rawSessionState}
+            {cs: kb?.commonsense, sessionState: rawSessionState, readingWords: words}
           )
           emitFromSolved(solvedBel, {kind: 'belief', fallbackRel: 'at_loc', sHint: agent, oHint: objName})
         }

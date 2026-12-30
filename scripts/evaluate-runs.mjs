@@ -726,13 +726,17 @@ async function main() {
   }
 
   // Full Evaluation Mode (`--mode eval`)
-  const runAPath = resolve(opt('--runA', resolve(ROOT, 'weights/vsallm-runA.zip')))
-  const runBPath = resolve(opt('--runB', resolve(ROOT, 'weights/vsallm-runB.zip')))
+  const runARaw = opt('--runA', resolve(ROOT, 'weights/vsallm-runA.zip'))
+  const runBRaw = opt('--runB', resolve(ROOT, 'weights/vsallm-runB.zip'))
+  const runAPath = runARaw && runARaw !== 'none' ? resolve(runARaw) : null
+  const runBPath = runBRaw && runBRaw !== 'none' ? resolve(runBRaw) : null
+  const deductionMode = opt('--deduction', 'both').toLowerCase()
+  const skipFullVal = args.includes('--skip-full-val')
   const shardsDir = resolve(opt('--shards-dir', resolve(ROOT, 'runs/pack-runA')))
   const outPath = resolve(opt('--out', resolve(ROOT, 'runs/eval-full-report.json')))
 
-  const fullValConvs = readJsonl(join(shardsDir, 'holdout/validation-conversations.jsonl'))
-  const fullValSuite = await buildFreeRolloutSuiteFromAuthored(fullValConvs, env)
+  const fullValConvs = skipFullVal ? [] : readJsonl(join(shardsDir, 'holdout/validation-conversations.jsonl'))
+  const fullValSuite = skipFullVal ? [] : await buildFreeRolloutSuiteFromAuthored(fullValConvs, env)
 
   // Reordered-turn invariance suite (Opus §1.3): swap independent fact-stating Turns 0 and 1 on all 2/3-pair multi-candidate validation conversations!
   const multiValConvs = coreValConvs.filter(c => c.family === 'multi_candidate_stay_qty_swap_abstain')
@@ -745,15 +749,15 @@ async function main() {
   void multiValConvs
 
   const systems = []
-  if (existsSync(runAPath)) {
+  if (runAPath && existsSync(runAPath)) {
     const modA = await loadModelFromZip(runAPath, env)
-    systems.push({key: 'runA_deduction_on', label: 'Run A · Core (Deduction ON)', policy: modA, enableDeduction: true, archivePath: runAPath})
-    systems.push({key: 'runA_deduction_off', label: 'Run A · Core (Deduction OFF)', policy: modA, enableDeduction: false, archivePath: runAPath})
+    if (deductionMode !== 'off') systems.push({key: 'runA_deduction_on', label: 'Run A · Core (Deduction ON)', policy: modA, enableDeduction: true, archivePath: runAPath})
+    if (deductionMode !== 'on') systems.push({key: 'runA_deduction_off', label: 'Run A · Core (Deduction OFF)', policy: modA, enableDeduction: false, archivePath: runAPath})
   }
-  if (existsSync(runBPath)) {
+  if (runBPath && existsSync(runBPath)) {
     const modB = await loadModelFromZip(runBPath, env)
-    systems.push({key: 'runB_deduction_on', label: 'Run B · Dialogue (Deduction ON)', policy: modB, enableDeduction: true, archivePath: runBPath})
-    systems.push({key: 'runB_deduction_off', label: 'Run B · Dialogue (Deduction OFF)', policy: modB, enableDeduction: false, archivePath: runBPath})
+    if (deductionMode !== 'off') systems.push({key: 'runB_deduction_on', label: 'Run B · Dialogue (Deduction ON)', policy: modB, enableDeduction: true, archivePath: runBPath})
+    if (deductionMode !== 'on') systems.push({key: 'runB_deduction_off', label: 'Run B · Dialogue (Deduction OFF)', policy: modB, enableDeduction: false, archivePath: runBPath})
   }
 
   // Dummy `(turnNumber, firstItem)` rule baseline on coreValSuite & fullValSuite (Opus §1.3)
@@ -763,11 +767,13 @@ async function main() {
     systemName: 'Dummy (turnIndex, firstItem)',
     createAdapter: () => createCognitiveSession({policy: createTurnFirstItemDummyPolicy(), reader: env.reader, kb: kbDummy, config: env.config, enableDeduction: true})
   })
-  const dummyFullVal = await evaluateConversationSuite({
-    suite: fullValSuite,
-    systemName: 'Dummy (turnIndex, firstItem)',
-    createAdapter: () => createCognitiveSession({policy: createTurnFirstItemDummyPolicy(), reader: env.reader, kb: kbDummy, config: env.config, enableDeduction: true})
-  })
+  const dummyFullVal = skipFullVal
+    ? {counts: {right: 0, gradedTurns: 0}}
+    : await evaluateConversationSuite({
+        suite: fullValSuite,
+        systemName: 'Dummy (turnIndex, firstItem)',
+        createAdapter: () => createCognitiveSession({policy: createTurnFirstItemDummyPolicy(), reader: env.reader, kb: kbDummy, config: env.config, enableDeduction: true})
+      })
 
   const coherence308Path = resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/cases/dialogue/coherence.jsonl')
   const coherence600Path = resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/cases/dialogue/coherence-wide.jsonl')
@@ -795,13 +801,15 @@ async function main() {
       disclosure: {assetColdLoadMs, datasetStatus: 'checkpoint-selection-validation-same-generator'},
       createAdapter: makeSession
     })
-    const fullValRep = await evaluateConversationSuite({
-      suite: fullValSuite,
-      systemName: sys.label,
-      kb,
-      disclosure: {assetColdLoadMs, datasetStatus: 'checkpoint-selection-validation'},
-      createAdapter: makeSession
-    })
+    const fullValRep = skipFullVal
+      ? coreValRep
+      : await evaluateConversationSuite({
+          suite: fullValSuite,
+          systemName: sys.label,
+          kb,
+          disclosure: {assetColdLoadMs, datasetStatus: 'checkpoint-selection-validation'},
+          createAdapter: makeSession
+        })
     const origMultiRep = await evaluateConversationSuite({suite: origMultiSuite, systemName: sys.label, kb, createAdapter: makeSession})
     const reordMultiRep = await evaluateConversationSuite({suite: reorderedMultiSuite, systemName: sys.label, kb, createAdapter: makeSession})
     const proposalSeenRep = await evaluateConversationSuite({

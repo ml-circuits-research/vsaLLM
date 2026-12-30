@@ -231,8 +231,7 @@ export function activeSessionFacts(sessionState) {
       if (!entry.role || !prev.role) return false
       return (
         entityMatchesRole(prev, entry.role) ||
-        entityMatchesRole(entry, prev.role) ||
-        (entry.aliases ?? []).some(a => entityMatchesRole(prev, a))
+        entityMatchesRole(entry, prev.role)
       )
     })
     if (existingIdx >= 0) {
@@ -664,7 +663,7 @@ function resolveSyntacticToldFact({
       f =>
         f.role &&
         (entityMatchesRole(f, resolvedRole) ||
-          resolvedAliases.some(a => entityMatchesRole(f, a)))
+          resolvedAliases.some(a => cleanRoleKey(a) === cleanRoleKey(f.role)))
     )
     if (existingEntity) {
       const canonicalOwner =
@@ -1569,7 +1568,7 @@ export function executeSessionOfferCorrection(
     }
   }
 
-  // Single-fact replacement offer ("Do you mean ...?") — also supports direct `@wm.f*` / `@wm.fact*` selection!
+  // Single-fact retraction offer ("Should I remove ...?") — Astra §1 (`corr.retract`)
   const selectedWmFact =
     resolveSelectedWmFact(call.args?.value, workingMemory, wireById) ??
     resolveSelectedWmFact(call.args?.role, workingMemory, wireById)
@@ -1584,6 +1583,74 @@ export function executeSessionOfferCorrection(
       ? resolveWireText(call.args.role)
       : ''
   const field = fieldFilter || selectedWmFact?.field || selectedWmFact?.relation || currentFacts.at(-1)?.field || ''
+
+  if (kind === 'retract') {
+    const targetToRetract =
+      [...currentFacts].reverse().find(
+        f =>
+          (!field || areFieldsCompatibleForRecall(field, f.field, f.semanticCategory)) &&
+          (!rawRole || entityMatchesRole(f, rawRole)) &&
+          (!newVal || lower(f.value) === lower(newVal) || entityMatchesRole(f, newVal))
+      ) ?? null
+    if (!targetToRetract) {
+      return {
+        status: 'miss',
+        count: 0,
+        items: [],
+        reason: 'no-matching-fact-to-retract',
+        origin: 'tool.session-offer-correction',
+        reply: 'Which detail would you like me to remove?'
+      }
+    }
+    const rLabel = targetToRetract.role
+      ? `${targetToRetract.role}'s ${targetToRetract.field} (${targetToRetract.value})`
+      : `your ${targetToRetract.field} (${targetToRetract.value})`
+    const question = `Do you mean I should remove ${rLabel}?`
+    const questionId = `q.${offerId}`
+    const offer = {
+      offerId,
+      id: offerId,
+      questionId,
+      kind: 'retract',
+      field: targetToRetract.field,
+      role: targetToRetract.role || '',
+      turn: turnIndex,
+      question,
+      summary: `remove ${rLabel}`,
+      targets: [
+        {
+          subject: targetToRetract.subject,
+          field: targetToRetract.field,
+          role: targetToRetract.role || '',
+          before: targetToRetract.value,
+          after: null
+        }
+      ],
+      replacements: [],
+      retractedFactIds: targetToRetract.fromPremiseId ? [] : [targetToRetract.id],
+      retractedPremiseIds: targetToRetract.fromPremiseId ? [targetToRetract.fromPremiseId] : []
+    }
+    return {
+      status: 'pending',
+      count: 1,
+      items: [targetToRetract],
+      ...(selectedWmFact?.id ? {selectedRef: selectedWmFact.id} : {}),
+      pendingOffer: offer,
+      nextOfferSeq,
+      openQuestion: {
+        id: questionId,
+        kind: 'confirm-correction',
+        text: question,
+        offerId,
+        options: [offer.summary],
+        turn: turnIndex
+      },
+      origin: 'tool.session-offer-correction',
+      reply: question
+    }
+  }
+
+  // Single-fact replacement offer ("Do you mean ...?") — also supports direct `@wm.f*` / `@wm.fact*` selection!
   if (!field || !newVal) {
     return {
       status: 'ambiguous',
@@ -1717,6 +1784,27 @@ export function executeSessionApplyCorrection(call, {sessionState, workingMemory
       closeOffer: true,
       origin: 'tool.session-apply-correction',
       reply: 'Okay, I kept the original details as they were.'
+    }
+  }
+
+  if (activeOffer.kind === 'retract') {
+    const rFactIds = [...(activeOffer.retractedFactIds ?? [])]
+    const rPremIds = [...(activeOffer.retractedPremiseIds ?? [])]
+    return {
+      status: 'found',
+      count: 1,
+      items: [],
+      selectedRef,
+      resolvedOfferId: stableOfferId,
+      committedFacts: [],
+      ...(rFactIds.length ? {retractedFactIds: rFactIds} : {}),
+      ...(rPremIds.length ? {retractedPremiseIds: rPremIds} : {}),
+      appliedOffer: activeOffer,
+      closedOfferId: stableOfferId,
+      closedOfferSummary: activeOffer.summary,
+      closeOffer: true,
+      origin: 'tool.session-apply-correction',
+      reply: `Done — I removed ${activeOffer.summary.replace(/^remove\s+/i, '')}.`
     }
   }
 

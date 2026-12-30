@@ -349,7 +349,10 @@ function renderSolverVerdict(v, targetId, format, focus) {
   }
 
   if (v.op === 'belief' && v.believedLocation) {
-    const base = `${capFirst(subj)} thinks the ${obj} is in the ${v.believedLocation}.`
+    const outer = capFirst(v.outerAgent || subj)
+    const base = v.innerAgent
+      ? `${outer} thinks ${capFirst(v.innerAgent)} thinks the ${obj} is in the ${v.believedLocation}.`
+      : `${outer} thinks the ${obj} is in the ${v.believedLocation}.`
     const tail =
       format === 'explain' && v.falseBelief && v.worldLocation
         ? ` (In reality it was moved to the ${v.worldLocation}.)`
@@ -415,7 +418,9 @@ function renderSolverVerdict(v, targetId, format, focus) {
             ? `Yes, there is a path from ${subj} to ${obj} (${v.pathNodes.join(' → ')}).`
             : `Yes, ${subj} is connected to ${obj}.`
       } else {
-        reply = `No, there is no path between ${subj} and ${obj}.`
+        reply = v.asksDistance
+          ? `No, there is no path between ${subj} and ${obj} (unreachable).`
+          : `No, there is no path between ${subj} and ${obj}.`
       }
     } else if (v.rel === 'kinship') {
       const roleWord = v.prop || 'related'

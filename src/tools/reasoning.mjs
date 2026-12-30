@@ -656,22 +656,155 @@ function solveTemporal(subject, rel, object, facts, cs, prop = '') {
   return {verdict: 'unknown', polarity: 0, op: 'temporal', rel, subject: s, object: o, steps: [], sources: ['session']}
 }
 
-function solveBelief(subject, rel, object, reasonState, facts, cs) {
+function filterEventsObservedByAgent(sortedEvents, observerAgent, knownAgents, cs) {
+  const worldState = new Map()
+  const objectSceneRoom = new Map()
+  const observerSeeing = new Map()
+  let observerInitialRoom = null
+  let observerCurrentRoom = null
+  const observed = []
+
+  const resolveWorldRoom = ent => {
+    let cur = ent
+    const seen = new Set()
+    for (let h = 0; h < 4 && worldState.has(cur) && !seen.has(cur); h++) {
+      seen.add(cur)
+      cur = worldState.get(cur).loc
+    }
+    return cur
+  }
+
+  for (const e of sortedEvents) {
+    const sc = e.scope ?? {mode: 'world'}
+    if (e.rel === 'sees') {
+      if (sameTerm(e.subject, observerAgent, cs)) {
+        observerSeeing.set(e.object, e.polarity > 0)
+        observed.push(e)
+      } else if (observerCurrentRoom && observerCurrentRoom !== '__away__') {
+        observed.push(e)
+      }
+      continue
+    }
+    if (e.rel === 'told') {
+      if (
+        sameTerm(e.subject, observerAgent, cs) ||
+        sameTerm(e.object, observerAgent, cs) ||
+        (observerCurrentRoom && observerCurrentRoom !== '__away__')
+      ) {
+        observed.push(e)
+      }
+      continue
+    }
+    if (['moves_to', 'holds_at', 'at_loc'].includes(e.rel)) {
+      if (sc.mode === 'believe' || sc.mode === 'know') {
+        if (!sc.agent || sameTerm(sc.agent, observerAgent, cs)) observed.push(e)
+        continue
+      }
+      if (sameTerm(e.subject, observerAgent, cs)) {
+        if (e.polarity > 0) {
+          observerCurrentRoom = e.object
+          if (!observerInitialRoom) observerInitialRoom = e.object
+        } else if (observerCurrentRoom && sameTerm(observerCurrentRoom, e.object, cs)) {
+          observerCurrentRoom = '__away__'
+        }
+        worldState.set(e.subject, {loc: e.object, edge: e})
+        observed.push(e)
+        continue
+      }
+      // Track another agent leaving/entering the room where `observerAgent` is currently present
+      if (knownAgents.has(e.subject)) {
+        const otherPrevRoom = worldState.get(e.subject)?.loc ?? null
+        const visibleToObserver =
+          !observerCurrentRoom ||
+          (observerCurrentRoom !== '__away__' &&
+            (sameTerm(e.object, observerCurrentRoom, cs) || (otherPrevRoom && sameTerm(otherPrevRoom, observerCurrentRoom, cs))))
+        if (e.polarity > 0) worldState.set(e.subject, {loc: e.object, edge: e})
+        if (visibleToObserver) observed.push(e)
+        continue
+      }
+      if (e.polarity < 0) continue
+      worldState.set(e.subject, {loc: e.object, edge: e})
+      const containerRoom = worldState.has(e.object) ? resolveWorldRoom(e.object) : observerInitialRoom
+      if (containerRoom && !objectSceneRoom.has(e.subject)) objectSceneRoom.set(e.subject, containerRoom)
+      const sceneRoom = objectSceneRoom.get(e.subject) || containerRoom
+      const observerAbsent =
+        Boolean(observerCurrentRoom) &&
+        (observerCurrentRoom === '__away__' || (sceneRoom && !sameTerm(observerCurrentRoom, sceneRoom, cs)))
+      const explicitSee = observerSeeing.get(e.subject)
+      if (
+        explicitSee === true ||
+        observerSeeing.get('all') === true ||
+        (explicitSee !== false && !observerAbsent)
+      ) {
+        observed.push(e)
+      }
+    }
+  }
+  return observed
+}
+
+function solveBelief(subject, rel, object, reasonState, facts, cs, {prop = '', readingWords = []} = {}) {
   const rs = ensureReasonState(reasonState)
   const activeAgent = rs.scope?.agent ? canonicalTerm(rs.scope.agent, cs?.terms) : null
+  const anchorAgent = rs.scope?.anchor ? canonicalTerm(rs.scope.anchor, cs?.terms) : null
+  const propTerm = prop ? canonicalTerm(prop, cs?.terms) : null
   const s = canonicalTerm(subject, cs?.terms)
   const o = canonicalTerm(object, cs?.terms)
-  const agent = activeAgent ?? s
-  const entity = activeAgent ? s : o
   const chronPool = facts.allChronologicalFacts ?? facts.sessionFacts
-  const sorted = [...chronPool].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+  const fullSorted = [...chronPool].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
 
-  // Identify known agents in the scene (anyone who `sees`, is `told`, has `believe` scope, or equals `agent`)
-  const knownAgents = new Set([agent].filter(Boolean))
-  for (const e of sorted) {
-    if (e.rel === 'sees' || e.rel === 'told') knownAgents.add(e.subject)
+  // Identify known agents in the scene (anyone who `sees`, is `told`, has `believe` scope, or moves between rooms)
+  const knownAgents = new Set([activeAgent, anchorAgent].filter(Boolean))
+  const movedTargets = new Set(fullSorted.filter(e => ['at_loc', 'moves_to'].includes(e.rel) && e.polarity > 0).map(e => e.object))
+  for (const e of fullSorted) {
+    if (e.rel === 'sees' || e.rel === 'told') {
+      knownAgents.add(e.subject)
+      if (e.rel === 'told') knownAgents.add(e.object)
+    }
     if (e.scope?.agent) knownAgents.add(canonicalTerm(e.scope.agent, cs?.terms))
+    if (e.rel === 'holds_at') knownAgents.add(e.object)
+    // Person in a room (not used as a container for another entity)
+    if (['at_loc', 'moves_to'].includes(e.rel) && !movedTargets.has(e.subject) && isSubkind(e.object, 'room', cs, 3)) {
+      knownAgents.add(e.subject)
+    }
   }
+
+  // Detect 2nd-order epistemic query ("Where does <outerAgent> think <innerAgent> thinks/will look for the <entity>?")
+  let outerAgent = null
+  let innerAgent = null
+  if (activeAgent && anchorAgent && !sameTerm(activeAgent, anchorAgent, cs) && knownAgents.has(anchorAgent)) {
+    outerAgent = activeAgent
+    innerAgent = anchorAgent
+  } else if (activeAgent && propTerm && !sameTerm(activeAgent, propTerm, cs) && knownAgents.has(propTerm)) {
+    outerAgent = activeAgent
+    innerAgent = propTerm
+  } else if (readingWords.length) {
+    const mentionedAgents = []
+    for (const rw of readingWords) {
+      const cw = canonicalTerm(rw.replace(/(?:'s|’s)$/u, ''), cs?.terms)
+      if (cw && knownAgents.has(cw) && !mentionedAgents.some(a => sameTerm(a, cw, cs))) {
+        mentionedAgents.push(cw)
+      }
+    }
+    const beliefVerbCount = readingWords.filter(w =>
+      ['think', 'thinks', 'believe', 'believes', 'look', 'looks', 'search', 'searches'].includes(w.toLowerCase())
+    ).length
+    if (mentionedAgents.length >= 2 && beliefVerbCount >= 2) {
+      outerAgent = mentionedAgents[0]
+      innerAgent = mentionedAgents[1]
+    }
+  }
+
+  const agent = innerAgent ?? activeAgent ?? s
+  const entity = innerAgent
+    ? (!knownAgents.has(s) ? s : !knownAgents.has(o) ? o : '')
+    : activeAgent
+      ? s
+      : o
+  const sorted =
+    outerAgent && innerAgent
+      ? filterEventsObservedByAgent(fullSorted, outerAgent, knownAgents, cs)
+      : fullSorted
 
   const worldState = new Map()
   const agentBelief = new Map()
@@ -766,34 +899,47 @@ function solveBelief(subject, rel, object, reasonState, facts, cs) {
   }
 
   const nonAgentKeys = [...worldState.keys()].filter(k => !knownAgents.has(k))
-  const target = entity || (nonAgentKeys.length === 1 ? nonAgentKeys[0] : worldState.size === 1 ? [...worldState.keys()][0] : '')
+  const fullWorldLocations = new Map()
+  for (const e of fullSorted) {
+    if (['moves_to', 'holds_at', 'at_loc'].includes(e.rel) && e.polarity > 0 && (e.scope?.mode ?? 'world') === 'world' && !knownAgents.has(e.subject)) {
+      fullWorldLocations.set(e.subject, e.object)
+    }
+  }
+  const target = entity || (nonAgentKeys.length === 1 ? nonAgentKeys[0] : fullWorldLocations.size === 1 ? [...fullWorldLocations.keys()][0] : '')
   const believed = agentBelief.get(target)
-  const actual = worldState.get(target)
-  if (!believed) return {verdict: 'unknown', polarity: 0, op: 'belief', rel, subject: agent, object: target, steps, sources: ['session']}
-  const matchObj = o && activeAgent && !sameTerm(o, target, cs) ? o : null
+  const actualLoc = fullWorldLocations.get(target) ?? worldState.get(target)?.loc ?? null
+  if (!believed) return {verdict: 'unknown', polarity: 0, op: 'belief', rel, subject: outerAgent || agent, ...(innerAgent ? {innerAgent} : {}), object: target, steps, sources: ['session']}
+  const matchObj = o && (activeAgent || innerAgent) && !sameTerm(o, target, cs) && !knownAgents.has(o) ? o : null
   const verdict = matchObj ? (sameTerm(believed.loc, matchObj, cs) ? 'yes' : 'no') : 'yes'
   return {
     verdict,
     polarity: verdict === 'yes' ? 1 : -1,
     op: 'belief',
     rel,
-    subject: agent,
+    subject: outerAgent || agent,
+    ...(innerAgent ? {outerAgent: resolveDisplayTerm(outerAgent, '', facts, cs), innerAgent: resolveDisplayTerm(innerAgent, '', facts, cs)} : {}),
     object: target,
     believedLocation: believed.loc,
-    worldLocation: actual?.loc ?? null,
-    falseBelief: Boolean(actual && !sameTerm(believed.loc, actual.loc, cs)),
+    worldLocation: actualLoc,
+    falseBelief: Boolean(actualLoc && !sameTerm(believed.loc, actualLoc, cs)),
     steps,
     sources: ['session']
   }
 }
 
-// Transitive graph connectivity solver (`rel.connected_to` — Opus §3.6).
-function solveConnected(subject, rel, object, facts, cs) {
+// Transitive graph connectivity & shortest-path distance solver (`rel.connected_to` — Opus §3.6).
+function solveConnected(subject, rel, object, facts, cs, {prop = '', readingWords = []} = {}) {
   const s = canonicalTerm(subject, cs?.terms)
   const o = canonicalTerm(object, cs?.terms)
   const dispS = resolveDisplayTerm(s, subject, facts, cs)
   const dispO = resolveDisplayTerm(o, object, facts, cs)
   const connEdges = facts.sessionFacts.filter(f => f.rel === 'connected_to' && f.scope?.mode !== 'believe')
+  const lowQ = readingWords.map(w => String(w ?? '').toLowerCase())
+  const propLow = String(prop ?? '').toLowerCase()
+  const asksDistance =
+    ['hops', 'hop', 'steps', 'step', 'distance', 'shortest', 'edges', 'length'].includes(propLow) ||
+    (lowQ.includes('how') && lowQ.includes('many')) ||
+    lowQ.some(w => ['hops', 'steps', 'distance'].includes(w))
 
   if (!s || !o || !connEdges.length) {
     return {
@@ -874,6 +1020,27 @@ function solveConnected(subject, rel, object, facts, cs) {
   const certainPath = bfs(false)
   if (certainPath) {
     const pathNodes = certainPath.nodes.map(n => resolveDisplayTerm(n, '', facts, cs))
+    const hopCount = certainPath.edges.length
+    if (asksDistance) {
+      return {
+        verdict: 'yes',
+        openQuery: true,
+        values: [`${hopCount} ${hopCount === 1 ? 'step' : 'steps'}`],
+        asksDistance: true,
+        polarity: 1,
+        op: 'check',
+        rel: 'connected_to',
+        subject: s,
+        object: o,
+        displaySubject: dispS,
+        displayObject: dispO,
+        pathNodes,
+        hopCount,
+        shortestPath: pathNodes.join(' → '),
+        steps: certainPath.edges.map(edgeText),
+        sources: ['session']
+      }
+    }
     return {
       verdict: 'yes',
       polarity: 1,
@@ -884,7 +1051,7 @@ function solveConnected(subject, rel, object, facts, cs) {
       displaySubject: dispS,
       displayObject: dispO,
       pathNodes,
-      hopCount: certainPath.edges.length,
+      hopCount,
       shortestPath: pathNodes.join(' → '),
       steps: certainPath.edges.map(edgeText),
       sources: ['session']
@@ -930,6 +1097,7 @@ function solveConnected(subject, rel, object, facts, cs) {
   )
   return {
     verdict: 'no',
+    ...(asksDistance ? {asksDistance: true} : {}),
     polarity: -1,
     op: 'check',
     rel: 'connected_to',
@@ -1265,7 +1433,7 @@ function extractKinshipSeedEdges(sessionFacts) {
 function solveKinship(subject, rel, object, prop, facts, isWhQuestion = false) {
   const seedEdges = extractKinshipSeedEdges(facts.sessionFacts)
   if (!seedEdges.length) return null
-  const closure = inferKinshipClosure(seedEdges, 3)
+  const closure = inferKinshipClosure(seedEdges, 4)
 
   // Unpack `object` if given as `"Clara's grandmother"` or `"grandmother of Clara"`
   let effObj = String(object ?? '').trim()
@@ -1418,8 +1586,8 @@ function solveSpatial(subject, rel, object, prop, facts, isWhQuestion = false) {
     return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'spatial', subject: '', object: effObj, prop: effSpat.display, steps: [], sources: ['session']}
   }
 
-  // 2. Direction WH-query: "Where is A relative to C?" (`effSubj='A', effObj='C', !effSpat`)
-  if (effSubj && effObj && !effSpat && (isWhQuestion || ['spatial', 'direction', 'relative'].includes(String(prop ?? '').toLowerCase()))) {
+  // 2. Direction WH-query: "Where is A relative to C?" / "What is the relation of A to C?" (`effSubj='A', effObj='C', !effSpat`)
+  if (effSubj && effObj && !effSpat && (isWhQuestion || ['spatial', 'direction', 'relative', 'relation', 'position'].includes(String(prop ?? '').toLowerCase()))) {
     const desc = closure.describePair(effSubj, effObj)
     if (desc) {
       return {
@@ -1542,7 +1710,7 @@ export function solveReasonQuery(
     }
   }
 
-  if (rel === 'connected_to') return attachCasing(solveConnected(subject, rel, object, facts, cs))
+  if (rel === 'connected_to') return attachCasing(solveConnected(subject, rel, object, facts, cs, {prop, readingWords}))
   if (rel === 'antonym_of') return attachCasing(solveAntonym(subject, object, facts, cs, isWhQuestion))
 
   // Check kinship & 2D spatial composition when premises + query carry kinship or spatial structure
@@ -1576,7 +1744,7 @@ export function solveReasonQuery(
   }
 
   if (op === 'temporal') return attachCasing(solveTemporal(subject, rel, object, facts, cs, prop))
-  if (op === 'belief') return attachCasing(solveBelief(subject, rel, object, reasonState, facts, cs))
+  if (op === 'belief') return attachCasing(solveBelief(subject, rel, object, reasonState, facts, cs, {prop, readingWords}))
   if (op === 'deontic') {
     const s = canonicalTerm(subject, cs?.terms)
     const o = canonicalTerm(object, cs?.terms)

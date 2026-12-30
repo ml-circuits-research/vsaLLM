@@ -103,7 +103,7 @@ function resolveSemanticWmSelector(selector, visibleWires) {
   const mustTokens = selector
     .slice(atIdx + 1)
     .split('|')
-    .map(t => lower(t))
+    .map(t => lower(t).replace(/^(?:the|a|an)\s+/u, '').trim())
     .filter(Boolean)
   const candidates = visibleWires.filter(w => typeof w.id === 'string' && w.id.startsWith(prefix))
   for (const w of candidates) {
@@ -1741,6 +1741,7 @@ export async function packConversationsToBinaryShards(
       constants: config.constants,
       ops: config.ops,
       slots: config.slots,
+      optional: config.optional,
       classes: config.classes,
       public: config.public,
       domain: config.domain
@@ -1767,12 +1768,30 @@ export async function packConversationsToBinaryShards(
   const clsWmOffer = config.classes.indexOf('wm.offer')
   const clsWmFact = config.classes.indexOf('wm.fact')
   const clsWmDoubt = config.classes.indexOf('wm.doubt')
+  const clsValQuantity = config.classes.indexOf('value.quantity')
   const wmTypeSet = new Set([clsWmConc, clsWmNothing, clsWmOffer, clsWmFact, clsWmDoubt].filter(x => x > 0))
+  const pubIdByIndex = config.public.map(w => w.id)
+  const opReasonCalc = config.ops.indexOf('tool.reason-calc')
+  const opReasonAssert = config.ops.indexOf('tool.reason-assert')
+  const opReasonQuery = config.ops.indexOf('tool.reason-query')
+  const opOfferCorr = config.ops.indexOf('tool.session-offer-correction')
 
   let hostRejectionCells = 0
   let hostRejectionTargets = 0
   let duplicateWmConclusions = 0
   let duplicateWmNothings = 0
+  const astraInventory = {
+    reasonCalcWithValueQuantityRef: 0,
+    reasonCalcMinCount: 0,
+    reasonCalcMaxCount: 0,
+    reasonCalcMinMaxTotal: 0,
+    relConnectedToAssertCount: 0,
+    relConnectedToQueryCount: 0,
+    relConnectedToTotal: 0,
+    ropBeliefCount: 0,
+    corrRetractCount: 0,
+    wmFactSelectedCount: 0
+  }
   const wmPosCounts = {pos1: 0, pos2: 0, pos3Plus: 0, total: 0}
   const wmPosByType = {}
 
@@ -1823,6 +1842,50 @@ export async function packConversationsToBinaryShards(
 
       const c0 = epStarts[epIdx]
       const c1 = epStarts[epIdx + 1]
+
+      // Astra §1 packed-shard capability inventory counters
+      if (opIdx === opReasonCalc) {
+        const calcOpAddr = decs[base + 3]
+        const calcOpId = calcOpAddr >= 0 && calcOpAddr < nConst ? pubIdByIndex[calcOpAddr] : ''
+        if (calcOpId === 'calcop.min') {
+          astraInventory.reasonCalcMinCount++
+          astraInventory.reasonCalcMinMaxTotal++
+        } else if (calcOpId === 'calcop.max') {
+          astraInventory.reasonCalcMaxCount++
+          astraInventory.reasonCalcMinMaxTotal++
+        }
+        let usedValueQty = false
+        for (const slotOff of [1, 2]) {
+          const opndAddr = decs[base + 3 + slotOff]
+          if (opndAddr >= nConst) {
+            const absOpnd = c0 + (opndAddr - nConst)
+            if (absOpnd >= c0 && absOpnd < c1 && cTypes[absOpnd] === clsValQuantity) usedValueQty = true
+          }
+        }
+        if (usedValueQty) astraInventory.reasonCalcWithValueQuantityRef++
+      } else if (opIdx === opReasonAssert) {
+        const relAddr = decs[base + 3]
+        if (relAddr >= 0 && relAddr < nConst && pubIdByIndex[relAddr] === 'rel.connected_to') {
+          astraInventory.relConnectedToAssertCount++
+          astraInventory.relConnectedToTotal++
+        }
+      } else if (opIdx === opReasonQuery) {
+        const ropAddr = decs[base + 3]
+        const relAddr = decs[base + 4]
+        if (ropAddr >= 0 && ropAddr < nConst && pubIdByIndex[ropAddr] === 'rop.belief') {
+          astraInventory.ropBeliefCount++
+        }
+        if (relAddr >= 0 && relAddr < nConst && pubIdByIndex[relAddr] === 'rel.connected_to') {
+          astraInventory.relConnectedToQueryCount++
+          astraInventory.relConnectedToTotal++
+        }
+      } else if (opIdx === opOfferCorr) {
+        const kindAddr = decs[base + 3]
+        if (kindAddr >= 0 && kindAddr < nConst && pubIdByIndex[kindAddr] === 'corr.retract') {
+          astraInventory.corrRetractCount++
+        }
+      }
+
       for (let a = 0; a < arity; a++) {
         const argAddr = decs[base + 3 + a]
         if (argAddr < nConst) continue
@@ -1830,6 +1893,7 @@ export async function packConversationsToBinaryShards(
         const absCell = c0 + locCell
         if (absCell < c0 || absCell >= c1) continue
         const argType = cTypes[absCell]
+        if (argType === clsWmFact) astraInventory.wmFactSelectedCount++
         if (!wmTypeSet.has(argType)) continue
 
         // Compute 1-based rank among selectable `@wm.*` wires of the SAME class in this episode
@@ -1869,6 +1933,7 @@ export async function packConversationsToBinaryShards(
     duplicateWmConclusions,
     duplicateWmNothings,
     postPackOpCounts,
+    astraInventory,
     wmTargetPositions: {
       ...wmPosCounts,
       pos1Share,
@@ -2242,6 +2307,7 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
       duplicateWmConclusions: hPacked.duplicateWmConclusions,
       duplicateWmNothings: hPacked.duplicateWmNothings,
       postPackOpCounts: hPacked.postPackOpCounts,
+      astraInventory: hPacked.astraInventory,
       wmTargetPositions: hPacked.wmTargetPositions,
       conversationsInput: hPacked.conversationsInput,
       conversationsPacked: hPacked.conversationsPacked,
@@ -2301,6 +2367,7 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
     turnCategoryCounts: turnMix,
     turnCategoryMix: turnMixPct,
     postPackOpCounts: trainPacked.postPackOpCounts,
+    astraInventory: trainPacked.astraInventory,
     wmTargetPositions: trainPacked.wmTargetPositions,
     episodesPacked: trainPacked.episodesPacked,
     decisionsPacked: trainPacked.decisionsPacked,

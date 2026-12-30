@@ -24,6 +24,12 @@ export const TARGET_BATCHES = Object.freeze([
     holdoutFiles: []
   },
   {
+    name: 'vsallm-compositional-v3',
+    tier: 'core',
+    trainFiles: ['authored/train.jsonl'],
+    holdoutFiles: []
+  },
+  {
     name: 'reasoning185',
     tier: 'core',
     trainFiles: [
@@ -183,6 +189,7 @@ export function classifyConversation(conv, {batchName, relFile}) {
   const inRunA =
     batchName === 'vsallm-core-v1' ||
     batchName === 'vsallm-everyday-v2' ||
+    batchName === 'vsallm-compositional-v3' ||
     batchName === 'reasoning185' ||
     batchName === 'reasoning-v9-188' ||
     batchName === 'moved-objects-v53' ||

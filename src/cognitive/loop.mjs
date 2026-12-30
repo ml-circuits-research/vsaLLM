@@ -117,7 +117,7 @@ export function applyPartUpdatesToSessionState(prevState, {partCalls, partOutcom
         if (!sameGroup) return f
         const sameEntity =
           (!f.role && !cf.role) ||
-          (f.role && cf.role && (entityMatchesRole(f, cf.role) || (cf.aliases ?? []).some(a => entityMatchesRole(f, a))))
+          (f.role && cf.role && (entityMatchesRole(f, cf.role) || entityMatchesRole(cf, f.role)))
         return sameEntity ? {...f, retracted: true} : f
       })
       if (cf.previousValue !== null && cf.previousValue !== undefined) {

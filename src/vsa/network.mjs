@@ -199,7 +199,7 @@ export async function createVsaModel({archiveBytes, wasmBytes = null, config, re
   const keyNames = metadata.wires ?? buildWireKeyList(config)
   const form = wireKeys(keyNames)
   const inside = Boolean(metadata.holes ?? true)
-  const write = createCallWriter({config, math})
+  const write = createCallWriter({config, math, manifest: metadata})
   const read = createWordReader({files, math, manifest: metadata})
 
   const convert = (f, said, at, held) => {

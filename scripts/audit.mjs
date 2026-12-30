@@ -48,7 +48,9 @@ const MAX_SOURCE_FILE_BYTES = 250 * 1024
 const ALLOWED_SINGLE_POLICY_ARCHIVES = new Set([
   'weights/vsallm-runA.zip',
   'weights/vsallm-runB.zip',
-  'weights/vsallm-runC.zip'
+  'weights/vsallm-runC.zip',
+  'weights/vsallm-r2-v1.zip',
+  'weights/vsallm-r2-v2.zip'
 ])
 const MAX_POLICY_ARCHIVE_BYTES = 16 * 1024 * 1024
 

@@ -175,13 +175,23 @@ class VsaLlmPolicy(nn.Module):
         layers: int = 4,
         ff_width: int = 768,
         word_embed_dim: int = 256,
+        arg_conditioning: str = 'none',
+        contrastive_margin: float = 0.0,
     ):
         super().__init__()
+        assert arg_conditioning in ('none', 'successive'), f'Unsupported arg_conditioning: {arg_conditioning}'
         self.dim = int(menu['dim'])
         self.width = width
         self.constants = int(menu['constants'])
         self.arity = max(len(s) for s in menu['slots'])
         self.slot_counts = [len(s) for s in menu['slots']]
+        self.arg_conditioning = arg_conditioning
+        self.contrastive_margin = float(contrastive_margin)
+        opt_map = menu.get('optional') or {}
+        self.slot_is_optional = [
+            [k in (opt_map.get(op_name) or []) for k in ks] + [True] * (self.arity - len(ks))
+            for op_name, ks in zip(menu['ops'], menu['slots'])
+        ]
 
         self.messages = nn.Embedding(2 * (len(roles) + 1), width)
         nn.init.normal_(self.messages.weight, std=width ** -0.5)
@@ -205,6 +215,14 @@ class VsaLlmPolicy(nn.Module):
             nn.Linear(ff_width, self.dim),
         )
         self.point = nn.Linear(width, self.dim)
+        if self.arg_conditioning == 'successive':
+            self.arg_step = nn.Sequential(
+                nn.Linear(self.dim, width),
+                nn.GELU(),
+                nn.Linear(width, self.dim),
+            )
+            nn.init.normal_(self.arg_step[2].weight, std=0.02)
+            nn.init.zeros_(self.arg_step[2].bias)
         self.sure = nn.Parameter(torch.tensor(math.log(24.0)))
 
         code = lambda texts: torch.from_numpy(
@@ -233,6 +251,7 @@ class VsaLlmPolicy(nn.Module):
         decision_steps: torch.Tensor,
         wire_types: torch.Tensor,
         target_ops: torch.Tensor | None = None,
+        target_args: torch.Tensor | None = None,
         edge_src: torch.Tensor | None = None,
         edge_dst: torch.Tensor | None = None,
         edge_role: torch.Tensor | None = None,
@@ -267,9 +286,10 @@ class VsaLlmPolicy(nn.Module):
         keys = self.keys(all_cells)
 
         with torch.autocast(wire_bundles.device.type, enabled=False):
+            inv_sqrt_dim = self.dim ** -0.5
             call = F.normalize(self.write(state.float()), dim=-1)
             codes = F.normalize(self.point(keys.float()), dim=-1)
-            tool_cos = (call @ self.tools.float().T) * (self.dim ** -0.5)
+            tool_cos = (call @ self.tools.float().T) * inv_sqrt_dim
 
             chosen_ops = tool_cos.argmax(dim=-1) if target_ops is None else target_ops
             allowed = self.domain[chosen_ops].gather(
@@ -278,9 +298,40 @@ class VsaLlmPolicy(nn.Module):
             pos_grid = torch.arange(keys.shape[1], device=keys.device)[None, None, :]
             allowed = allowed & (pos_grid < (self.constants + decision_steps[:, None, None]))
 
-            unbound = call[:, None, :] * self.slots[chosen_ops].float()
-            role_cos = torch.bmm(unbound, codes.transpose(1, 2))
-            role_cos_masked = role_cos.masked_fill(~allowed, -1e4)
+            if self.arg_conditioning == 'successive':
+                slot_vecs = self.slots[chosen_ops].float()
+                active_slots = self.slot_active[chosen_ops]
+                has_any_slots = active_slots[:, 0]
+                op_vec = self.tools[chosen_ops].float() * inv_sqrt_dim
+                op_updated = F.normalize(call + self.arg_step(op_vec), dim=-1)
+                cur_call = torch.where(has_any_slots.unsqueeze(-1), op_updated, call)
+                role_cos_list = []
+
+                for si in range(self.arity):
+                    s_vec = slot_vecs[:, si, :]
+                    asked_si = cur_call * s_vec
+                    rc_si = torch.bmm(asked_si.unsqueeze(1), codes.transpose(1, 2)).squeeze(1)
+                    rc_si_masked = rc_si.masked_fill(~allowed[:, si, :], -1e4)
+                    role_cos_list.append(rc_si_masked)
+
+                    if si + 1 < self.arity:
+                        if target_args is not None:
+                            chosen_w = target_args[:, si]
+                            has_w = (chosen_w >= 0) & active_slots[:, si]
+                        else:
+                            has_w = allowed[:, si, :].any(dim=-1) & active_slots[:, si]
+                            chosen_w = rc_si_masked.argmax(dim=-1)
+                        if has_w.any():
+                            w_code = codes[batch_idx, chosen_w.clamp_min(0)]
+                            bound_arg = s_vec * w_code
+                            next_call = F.normalize(cur_call + self.arg_step(bound_arg), dim=-1)
+                            cur_call = torch.where(has_w.unsqueeze(-1), next_call, cur_call)
+
+                role_cos_masked = torch.stack(role_cos_list, dim=1)
+            else:
+                unbound = call[:, None, :] * self.slots[chosen_ops].float()
+                role_cos = torch.bmm(unbound, codes.transpose(1, 2))
+                role_cos_masked = role_cos.masked_fill(~allowed, -1e4)
         return call, codes, tool_cos, role_cos_masked, allowed
 
     def supervised_loss_and_metrics(
@@ -304,6 +355,7 @@ class VsaLlmPolicy(nn.Module):
             decision_steps,
             wire_types,
             target_ops=gold_ops,
+            target_args=gold_args,
             edge_src=edge_src,
             edge_dst=edge_dst,
             edge_role=edge_role,
@@ -323,14 +375,34 @@ class VsaLlmPolicy(nn.Module):
             vec_loss = (1.0 - F.cosine_similarity(call, gold_wire_vec, dim=-1)).mean()
             op_loss = F.cross_entropy(tool_cos * scale, gold_ops)
 
+            margin_loss = torch.zeros((), device=gold_ops.device)
             if given.any():
                 active_scores = role_cos[given]
-                active_scores = torch.where(active_scores > -9e3, active_scores * scale, active_scores)
-                arg_loss = F.cross_entropy(active_scores, gold_args[given], reduction='sum') / bsz
+                active_gold = gold_args[given]
+                scaled_scores = torch.where(active_scores > -9e3, active_scores * scale, active_scores)
+                arg_loss = F.cross_entropy(scaled_scores, active_gold, reduction='sum') / bsz
+
+                if self.contrastive_margin > 0.0:
+                    active_allowed = allowed[given]
+                    m_idx = torch.arange(active_scores.shape[0], device=gold_ops.device)
+                    pos_cos = active_scores[m_idx, active_gold]
+                    neg_mask = active_allowed.clone()
+                    neg_mask[m_idx, active_gold] = False
+                    has_competing = neg_mask.any(dim=-1)
+                    if has_competing.any():
+                        hardest_neg_cos = (
+                            active_scores[has_competing]
+                            .masked_fill(~neg_mask[has_competing], -1e4)
+                            .max(dim=-1)
+                            .values
+                        )
+                        margin_loss = (
+                            F.relu(self.contrastive_margin - (pos_cos[has_competing] - hardest_neg_cos)).sum() / bsz
+                        )
             else:
                 arg_loss = torch.zeros((), device=gold_ops.device)
 
-            loss = vec_loss + op_loss + arg_loss
+            loss = vec_loss + op_loss + arg_loss + margin_loss
 
         with torch.no_grad():
             beta = math.sqrt(self.dim)
@@ -451,12 +523,18 @@ def export_vsallm_archive(
     said_bytes = w_scale.astype('<f4').tobytes() + w_quant.tobytes()
 
     width = width_override if width_override is not None else (model.width if model is not None else projected.shape[1])
+    inferred_arg_cond = (
+        model.arg_conditioning
+        if model is not None
+        else ('successive' if 'arg_step.0.weight' in tensors_meta else 'none')
+    )
     manifest = {
         'mode': 'vsaLLM',
         'contract': 'vsaLLM-v1',
         'untrained': bool(untrained),
         'dataset': menu['dataset'],
         'variant': 'twice',
+        'argConditioning': inferred_arg_cond,
         'order': 'links',
         'holes': True,
         'wires': wires,
@@ -795,6 +873,10 @@ def fit_from_shards(
     ckpt_dir: Path | None = None,
     clean_ckpts: bool = True,
     dump_val_preds_path: Path | None = None,
+    arg_conditioning: str = 'none',
+    contrastive_margin: float = 0.0,
+    save_every_steps: int = 0,
+    save_dir: Path | None = None,
 ):
     enforce_gpu_mem_fraction()
     torch.set_num_threads(2)
@@ -838,21 +920,32 @@ def fit_from_shards(
         layers=layers,
         ff_width=ff_width,
         word_embed_dim=word_embed_dim,
+        arg_conditioning=arg_conditioning,
+        contrastive_margin=contrastive_margin,
     ).to(device)
     param_count = sum(p.numel() for p in model.parameters())
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
 
     rng = np.random.default_rng(seed)
-    steps_per_epoch = math.ceil(len(train_ds) / batch_size)
-    total_planned_steps = max_steps if max_steps > 0 else epochs * steps_per_epoch
+    steps_per_epoch = max(1, math.ceil(len(train_ds) / batch_size))
+    is_trial = 0 < max_steps <= 200
+    effective_epochs = (
+        1
+        if is_trial
+        else (max(epochs, math.ceil(max_steps / steps_per_epoch) + 1) if max_steps > 0 else epochs)
+    )
+    total_planned_steps = max_steps if max_steps > 0 else effective_epochs * steps_per_epoch
     warmup_steps = min(250, max(1, total_planned_steps // 10))
 
     active_ckpt_dir = ckpt_dir or (out_zip.parent / f'_ckpts_{out_zip.stem}')
-    if max_steps == 0:
+    if not is_trial:
         active_ckpt_dir.mkdir(parents=True, exist_ok=True)
+    if save_dir is not None and not is_trial:
+        save_dir.mkdir(parents=True, exist_ok=True)
 
     history_log = []
     trial_step_log = []
+    step_exports = []
     global_step = 0
     best_val_acc = -1.0
     best_epoch = 0
@@ -867,21 +960,27 @@ def fit_from_shards(
             'vocabSize': len(vocab),
             'trainDecisions': len(train_ds),
             'holdoutDecisions': len(val_ds) if val_ds else 0,
-            'epochs': epochs,
+            'epochs': effective_epochs,
             'batchSize': batch_size,
             'lr': lr,
             'maxSteps': max_steps,
+            'argConditioning': arg_conditioning,
+            'contrastiveMargin': contrastive_margin,
+            'saveEverySteps': save_every_steps,
+            'saveDir': str(save_dir) if save_dir else None,
         }),
         flush=True,
     )
 
-    for ep_num in range(1, epochs + 1):
+    for ep_num in range(1, effective_epochs + 1):
+        if max_steps > 0 and global_step >= max_steps:
+            break
         perm = rng.permutation(len(train_ds))
         # Length-bucketed mini-batching (bucket width 16) to minimize padding waste & VRAM!
         perm = perm[np.argsort(train_ds.index[perm, 2] // 16, kind='stable')]
         batches = [perm[i:i + batch_size] for i in range(0, len(perm), batch_size)]
         rng.shuffle(batches)
-        if max_steps > 0 and ep_num == 1:
+        if is_trial and ep_num == 1:
             # Put 10 longest mini-batches first in a trial so peak VRAM is tested immediately!
             by_cost = sorted(batches, key=lambda b: int(train_ds.index[b, 2].max()), reverse=True)
             batches = by_cost[:min(10, len(by_cost))] + batches[:max_steps]
@@ -930,7 +1029,7 @@ def fit_from_shards(
                 totals[k] += m[k] * bsz
             seen_n += bsz
 
-            if max_steps > 0:
+            if is_trial:
                 step_rec = {
                     'step': global_step,
                     'of': max_steps,
@@ -957,6 +1056,7 @@ def fit_from_shards(
                         'of': total_planned_steps,
                         'loss': round(totals['loss'] / max(1, seen_n), 4),
                         'full_step_acc': round(totals['full_step_acc'] / max(1, seen_n), 4),
+                        'role_margin': round(totals['role_margin'] / max(1, seen_n), 4),
                         'vsa_ppl': round(totals['vsa_ppl'] / max(1, seen_n), 4),
                         'lr': round(cur_lr, 6),
                         'peakGiB': peak_gib,
@@ -964,6 +1064,28 @@ def fit_from_shards(
                     }),
                     flush=True,
                 )
+
+            if not is_trial and save_every_steps > 0 and save_dir is not None and global_step % save_every_steps == 0:
+                step_zip = save_dir / f'step-{global_step:05d}.zip'
+                exp_info = export_vsallm_archive(
+                    model,
+                    menu,
+                    wires,
+                    roles,
+                    vocab,
+                    step_zip,
+                    untrained=False,
+                    extra_manifest={'fitVariant': f'step-{global_step:05d}', 'step': global_step},
+                )
+                step_exports.append({'step': global_step, **exp_info})
+                # Also save float32 `.pt` snapshot so the final-3 step checkpoints can be souped!
+                ckpt_pt = active_ckpt_dir / f'step-{global_step:05d}.pt'
+                with torch.no_grad():
+                    proj_said = (model.word_pieces.weight.detach() @ model.meaning.weight.detach().T).cpu().float()
+                    cpu_state = {k: v.detach().cpu().float() for k, v in model.state_dict().items()}
+                torch.save({'epoch': ep_num, 'step': global_step, 'state_dict': cpu_state, 'projected_said': proj_said, 'holdout_score': 0.0}, ckpt_pt)
+                ckpt_paths.append(ckpt_pt)
+                print(json.dumps({'event': 'step_checkpoint_saved', 'step': global_step, **exp_info}), flush=True)
 
         denom = max(1, seen_n)
         peak_gib = round(torch.cuda.max_memory_allocated() / (2 ** 30), 3) if use_cuda else 0.0
@@ -976,7 +1098,7 @@ def fit_from_shards(
             **{k: round(v / denom, 4) for k, v in totals.items()},
         }
 
-        if val_ds is not None and max_steps == 0:
+        if val_ds is not None and not is_trial:
             val_metrics = evaluate_dataset(model, val_ds, const_bundles_gpu, batch_size, device)
             ep_row['holdout'] = val_metrics
             score = val_metrics['full_step_acc']
@@ -986,16 +1108,17 @@ def fit_from_shards(
         history_log.append(ep_row)
         print(json.dumps(ep_row), flush=True)
 
-        if max_steps > 0 and global_step >= max_steps:
+        if is_trial and global_step >= max_steps:
             break
 
-        # Save epoch checkpoint in `runs/` for best-epoch selection & final-3-epoch uniform soup
-        ckpt_file = active_ckpt_dir / f'epoch-{ep_num}.pt'
+        # Save epoch checkpoint in `runs/` when step-based checkpointing is disabled
         with torch.no_grad():
             proj_said = (model.word_pieces.weight.detach() @ model.meaning.weight.detach().T).cpu().float()
             cpu_state = {k: v.detach().cpu().float() for k, v in model.state_dict().items()}
-        torch.save({'epoch': ep_num, 'state_dict': cpu_state, 'projected_said': proj_said, 'holdout_score': score}, ckpt_file)
-        ckpt_paths.append(ckpt_file)
+        if save_every_steps <= 0 or save_dir is None:
+            ckpt_file = active_ckpt_dir / f'epoch-{ep_num}.pt'
+            torch.save({'epoch': ep_num, 'step': global_step, 'state_dict': cpu_state, 'projected_said': proj_said, 'holdout_score': score}, ckpt_file)
+            ckpt_paths.append(ckpt_file)
 
         if score > best_val_acc:
             best_val_acc = score
@@ -1011,8 +1134,11 @@ def fit_from_shards(
                     custom_state_np={k: v.numpy() for k, v in cpu_state.items()},
                     custom_projected_said_np=proj_said.numpy(),
                     width_override=width,
-                    extra_manifest={'fitVariant': f'best-epoch-{ep_num}'},
+                    extra_manifest={'fitVariant': f'best-epoch-{ep_num}', 'argConditioning': arg_conditioning},
                 )
+
+        if max_steps > 0 and global_step >= max_steps:
+            break
 
     # Export final epoch archive (`out_zip`) unless this is a trial-only run that passes `--no-write`
     exported_final = export_vsallm_archive(
@@ -1023,11 +1149,11 @@ def fit_from_shards(
         vocab,
         out_zip,
         untrained=False,
-        extra_manifest={'fitVariant': f'final-epoch-{len(history_log)}'},
+        extra_manifest={'fitVariant': f'final-step-{global_step}', 'step': global_step},
     )
 
     soup_report = None
-    if max_steps == 0 and len(ckpt_paths) >= 3 and (soup_out is not None or val_ds is not None):
+    if not is_trial and len(ckpt_paths) >= 3 and (soup_out is not None or val_ds is not None):
         last3 = ckpt_paths[-3:]
         loaded = [torch.load(p, map_location='cpu', weights_only=True) for p in last3]
         avg_state_np = {}
@@ -1046,6 +1172,8 @@ def fit_from_shards(
                 layers=layers,
                 ff_width=ff_width,
                 word_embed_dim=word_embed_dim,
+                arg_conditioning=arg_conditioning,
+                contrastive_margin=contrastive_margin,
             ).to(device)
             soup_sd = {k: torch.from_numpy(v) for k, v in avg_state_np.items()}
             soup_model.load_state_dict(soup_sd, strict=True)
@@ -1059,6 +1187,7 @@ def fit_from_shards(
             soup_holdout = evaluate_dataset(soup_model, val_ds, const_bundles_gpu, batch_size, device)
 
         target_soup_path = soup_out or out_zip.with_name(f'{out_zip.stem}-soup.zip')
+        soup_tags = [d.get('step', d['epoch']) for d in loaded]
         exported_soup = export_vsallm_archive(
             None,
             menu,
@@ -1069,10 +1198,10 @@ def fit_from_shards(
             custom_state_np=avg_state_np,
             custom_projected_said_np=avg_said_np,
             width_override=width,
-            extra_manifest={'fitVariant': f'soup-epochs-{[d["epoch"] for d in loaded]}'},
+            extra_manifest={'fitVariant': f'soup-{soup_tags}', 'argConditioning': arg_conditioning},
         )
         soup_report = {
-            'epochsAveraged': [d['epoch'] for d in loaded],
+            'checkpointsAveraged': soup_tags,
             'holdout': soup_holdout,
             'exported': exported_soup,
         }
@@ -1104,6 +1233,8 @@ def fit_from_shards(
     return {
         'device': str(device),
         'parameters': param_count,
+        'argConditioning': arg_conditioning,
+        'contrastiveMargin': contrastive_margin,
         'vocabSize': len(vocab),
         'decisions': len(train_ds),
         'holdoutDecisions': len(val_ds) if val_ds else 0,
@@ -1111,7 +1242,8 @@ def fit_from_shards(
         'bestHoldoutFullStepAcc': round(best_val_acc, 4) if best_val_acc >= 0 else None,
         'peakGiB': peak_gib,
         'wallSeconds': round(time.monotonic() - t_start, 2),
-        'trialSteps': trial_step_log if max_steps > 0 else None,
+        'trialSteps': trial_step_log if is_trial else None,
+        'stepExports': step_exports or None,
         'epochs': history_log,
         'exported': exported_final,
         'soup': soup_report,
@@ -1136,6 +1268,10 @@ def load_dequantized_archive_model(
     tensors_meta = manifest['tensors']
     layers = sum(1 for k in tensors_meta if k.endswith('.attn.weight'))
     ff_width = int(tensors_meta['write.0.weight']['shape'][0])
+    arg_conditioning = manifest.get(
+        'argConditioning',
+        'successive' if 'arg_step.0.weight' in tensors_meta else 'none',
+    )
 
     mod = VsaLlmPolicy(
         menu,
@@ -1145,6 +1281,7 @@ def load_dequantized_archive_model(
         layers=layers,
         ff_width=ff_width,
         word_embed_dim=width,
+        arg_conditioning=arg_conditioning,
     ).to(device)
 
     sd = mod.state_dict()
@@ -1233,6 +1370,9 @@ def predict_dataset_decisions_f32(
                 args_orig = []
                 for si in range(n_slots):
                     if not has_allowed[bi, si]:
+                        if not model.slot_is_optional[op][si]:
+                            args_orig = []
+                            break
                         args_orig.append(-1)
                     else:
                         snap_pos = int(pred_args[bi, si])
@@ -1288,7 +1428,12 @@ def dump_validation_predictions_for_parity(
     return {'decisions': len(archive_preds), 'pyPreQuantVsDequantArchiveAgreement': py_int8_vs_f32_agree}
 
 
-def run_cpu_smoke_check(menu_json_path: Path, out_zip: Path):
+def run_cpu_smoke_check(
+    menu_json_path: Path,
+    out_zip: Path,
+    arg_conditioning: str = 'none',
+    contrastive_margin: float = 0.0,
+):
     """Fast <3s CPU verification of forward pass, graph messages, supervised + preference loss, metrics, and export."""
     torch.manual_seed(20261229)
     meta = json.loads(menu_json_path.read_text())
@@ -1297,7 +1442,17 @@ def run_cpu_smoke_check(menu_json_path: Path, out_zip: Path):
     roles = [seed_of('r' + json.dumps([*w, 0], separators=(',', ':'))) for w in wires]
     vocab = ['[PAD]', '[UNK]', 'riga', 'oslo', 'nights', 'longer', 'backwards', 'yes', 'happier', 'hello', 'two', 'five']
 
-    model = VsaLlmPolicy(menu, roles, vocab_size=len(vocab), width=192, layers=2, ff_width=384, word_embed_dim=64)
+    model = VsaLlmPolicy(
+        menu,
+        roles,
+        vocab_size=len(vocab),
+        width=192,
+        layers=2,
+        ff_width=384,
+        word_embed_dim=64,
+        arg_conditioning=arg_conditioning,
+        contrastive_margin=contrastive_margin,
+    )
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
 
     bsz = 4
@@ -1318,9 +1473,19 @@ def run_cpu_smoke_check(menu_json_path: Path, out_zip: Path):
     edge_dst = torch.tensor([0], dtype=torch.long)
     edge_role = torch.tensor([1], dtype=torch.long)
 
-    gold_ops = torch.tensor([0, 0, 0, 0], dtype=torch.long)
+    gold_ops = torch.tensor([0, 1, 11, 0], dtype=torch.long)
     arity = max(len(s) for s in menu['slots'])
     gold_args = torch.full((bsz, arity), -1, dtype=torch.long)
+    # Test non-STOP argument conditioning + contrastive margin on bsz[1] (session-remember) & bsz[2] (reason-calc)
+    gold_args[1, 0] = 0  # party.user
+    gold_args[1, 1] = 3  # field.*
+    gold_args[1, 2] = menu['constants']  # spoken vm.value
+    gold_args[1, 3] = 2  # arg.none
+    gold_args[1, 4] = 2  # arg.none
+    calcop_idx = next(i for i, p in enumerate(menu['public']) if p['type'] == 'reason.calc.op')
+    gold_args[2, 0] = calcop_idx
+    gold_args[2, 1] = menu['constants']
+    gold_args[2, 2] = menu['constants'] + 1
 
     metrics_log = []
     for _ in range(3):
@@ -1635,7 +1800,11 @@ def main():
     parser.add_argument('--word-embed-dim', type=int, default=256)
     parser.add_argument('--device', type=str, default='auto')
     parser.add_argument('--seed', type=int, default=731)
-    parser.add_argument('--max-steps', type=int, default=0, help='Cap steps (e.g. 30 for a GPU trial)')
+    parser.add_argument('--max-steps', type=int, default=0, help='Cap steps (e.g. 30 for a GPU trial, 32000 for matched A/B)')
+    parser.add_argument('--arg-conditioning', type=str, default='none', choices=['none', 'successive'], help='Variant 1 (none) vs Variant 2 (successive)')
+    parser.add_argument('--contrastive-margin', type=float, default=0.0, help='Slot candidate cosine contrastive margin (e.g. 0.15)')
+    parser.add_argument('--save-every-steps', type=int, default=0, help='Export intermediate .zip archive every N steps')
+    parser.add_argument('--save-dir', type=Path, default=None, help='Directory for intermediate step checkpoints')
     parser.add_argument('--dump-val-preds', type=Path, default=None, help='Dump float32 & archive validation predictions JSON for JS parity check')
     parser.add_argument('--eval-archive-only', type=Path, default=None, help='Evaluate an existing .zip archive on --shards-dir/holdout and dump predictions')
     parser.add_argument('--smoke-cpu', action='store_true', help='Run fast <3s CPU verification check')
@@ -1674,7 +1843,12 @@ def main():
 
     if args.smoke_cpu:
         assert args.menu_json is not None, '--smoke-cpu requires --menu-json'
-        res = run_cpu_smoke_check(args.menu_json, args.out)
+        res = run_cpu_smoke_check(
+            args.menu_json,
+            args.out,
+            arg_conditioning=args.arg_conditioning,
+            contrastive_margin=args.contrastive_margin,
+        )
         print(json.dumps(res, indent=2))
         return
 
@@ -1682,6 +1856,11 @@ def main():
         None
         if args.dump_val_preds is None or str(args.dump_val_preds) in ('', 'none', 'null')
         else args.dump_val_preds
+    )
+    save_dir_arg = (
+        None
+        if args.save_dir is None or str(args.save_dir) in ('', 'none', 'null')
+        else args.save_dir
     )
     if args.shards_dir is not None:
         res = fit_from_shards(
@@ -1702,6 +1881,10 @@ def main():
             ckpt_dir=args.ckpt_dir,
             clean_ckpts=not args.keep_ckpts,
             dump_val_preds_path=dump_preds_arg,
+            arg_conditioning=args.arg_conditioning,
+            contrastive_margin=args.contrastive_margin,
+            save_every_steps=args.save_every_steps,
+            save_dir=save_dir_arg,
         )
         print(json.dumps(res, indent=2), flush=True)
         return

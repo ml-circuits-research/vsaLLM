@@ -470,12 +470,14 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
       }
     }
     const lastTok = parts.at(-1)
+    const isAmbiguousPound = lastTok === 'pound' || lastTok === 'pounds'
     if (
       qty &&
+      !isAmbiguousPound &&
       (Object.hasOwn(CURRENCY_LEXICON, lastTok) || cs.lookupCurrency?.(lastTok, 'direction.in'))
     ) {
       const curUnit = CURRENCY_LEXICON[lastTok] || lastTok.replace(/s$/, '')
-      const moneyQty = {...qty, unit: curUnit, plural: curUnit + 's', scale: 'money', baseUnit: curUnit}
+      const moneyQty = {...qty, unit: curUnit, plural: curUnit + 's', scale: 'money', baseUnit: curUnit, canonicalValue: qty.value}
       return {
         category: 'money',
         field: 'money',
@@ -487,10 +489,11 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     }
     if (
       qty &&
-      (lastTok === 'pound' || lastTok === 'pounds') &&
-      hasVerb(['spend', 'cost', 'pay', 'earn', 'save', 'buy', 'sell', 'owe', 'borrow', 'charge'])
+      isAmbiguousPound &&
+      (hasVerb(['spend', 'cost', 'pay', 'earn', 'save', 'buy', 'sell', 'owe', 'borrow', 'charge']) ||
+        ['money', 'price', 'cost', 'budget', 'rent', 'fee', 'salary'].includes(attrFieldFromSubj ?? ''))
     ) {
-      const moneyQty = {...qty, unit: 'pound', plural: 'pounds', scale: 'money', baseUnit: 'gbp'}
+      const moneyQty = {...qty, unit: 'pound', plural: 'pounds', scale: 'money', baseUnit: 'gbp', canonicalValue: qty.value}
       return {
         category: 'money',
         field: 'money',

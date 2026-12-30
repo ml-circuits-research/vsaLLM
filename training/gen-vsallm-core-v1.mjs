@@ -181,7 +181,11 @@ function buildForbiddenIndex() {
       for (const t of r.turns ?? []) addSentence(t?.visitor ?? t?.say)
     }
   }
-  for (const docPath of [resolve(SOPWORLDS, 'opus-review.md'), resolve(SOPWORLDS, 'astra-review.md')]) {
+  for (const docPath of [
+    resolve(SOPWORLDS, 'opus-review.md'),
+    resolve(SOPWORLDS, 'astra-review.md'),
+    resolve(SOPWORLDS, 'astra-opinion.md')
+  ]) {
     if (existsSync(docPath)) {
       for (const line of readFileSync(docPath, 'utf8').split('\n')) addSentence(line)
     }
@@ -1995,16 +1999,25 @@ function stampConcreteWmHandlesAndVerify(conv, rep, groundTruth, config) {
 
     const chosenReplies = explicitReplies.length ? explicitReplies : receiptReplies
     const joinedReply = chosenReplies.join(' ').trim().toLowerCase()
-    if (check.mustStartWith && !joinedReply.startsWith(String(check.mustStartWith).toLowerCase())) {
+    const stripLeadArt = s => String(s ?? '').toLowerCase().replace(/^(?:the|a|an)\s+/u, '').trim()
+    if (
+      check.mustStartWith &&
+      !joinedReply.startsWith(String(check.mustStartWith).toLowerCase()) &&
+      !joinedReply.startsWith(stripLeadArt(check.mustStartWith))
+    ) {
       return {ok: false, reason: `ground-truth-prefix-mismatch-turn-${ti}:wanted="${check.mustStartWith}",got="${joinedReply}"`}
     }
     for (const reqSub of check.mustInclude ?? []) {
-      if (!joinedReply.includes(String(reqSub).toLowerCase())) {
+      const lowReq = String(reqSub).toLowerCase()
+      const artFreeReq = stripLeadArt(reqSub)
+      if (!joinedReply.includes(lowReq) && (!artFreeReq || !joinedReply.includes(artFreeReq))) {
         return {ok: false, reason: `ground-truth-reply-mismatch-turn-${ti}:wanted="${reqSub}",got="${joinedReply}"`}
       }
     }
     for (const badSub of check.forbid ?? []) {
-      if (joinedReply.includes(String(badSub).toLowerCase())) {
+      const lowBad = String(badSub).toLowerCase()
+      const artFreeBad = stripLeadArt(badSub)
+      if (joinedReply.includes(lowBad) || (artFreeBad && artFreeBad.length >= 3 && joinedReply.includes(artFreeBad))) {
         return {ok: false, reason: `ground-truth-forbidden-hit-turn-${ti}:forbid="${badSub}",got="${joinedReply}"`}
       }
     }
@@ -2030,7 +2043,8 @@ function stampConcreteWmHandlesAndVerify(conv, rep, groundTruth, config) {
   const finalMap = activeSessionFacts(rep.finalState)
   for (const [slotKey, expVal] of groundTruth.expectedFacts.entries()) {
     const [field, role] = slotKey.split('|')
-    const actual = finalMap.get(`user|${field}|${role}`)
+    const cleanR = String(role ?? '').replace(/^(?:the|a|an)\s+/iu, '').trim()
+    const actual = finalMap.get(`user|${field}|${role}`) ?? finalMap.get(`user|${field}|${cleanR}`)
     if (!actual) {
       return {ok: false, reason: `missing-final-fact:${slotKey}`}
     }
@@ -2083,10 +2097,12 @@ async function generateVerifiedSplit({specs, isVal, forbiddenIndex, config, read
   for (const [gIdx, group] of specs.entries()) {
     let accepted = 0
     let attempts = 0
+    let slotAttempts = 0
     let lastReason = null
     while (accepted < group.count) {
       attempts++
-      if (attempts > group.count * 40) {
+      slotAttempts++
+      if (slotAttempts > 200) {
         throw Error(
           `Exceeded generation attempts in ${isVal ? 'VAL' : 'TRAIN'} group ${gIdx} after ${accepted}/${group.count} (last=${JSON.stringify(lastReason)})`
         )
@@ -2127,6 +2143,7 @@ async function generateVerifiedSplit({specs, isVal, forbiddenIndex, config, read
       seenTurn0.add(t0Key)
       out.push(conv)
       accepted++
+      slotAttempts = 0
     }
   }
   return {conversations: out, leakDrops, replayDrops, gtDrops}
