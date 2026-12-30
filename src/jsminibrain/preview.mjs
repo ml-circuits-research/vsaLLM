@@ -115,9 +115,9 @@ export function previewProgramOnInput(
   inputArgs,
   {
     entryFnId = 'fn.1',
-    maxSteps = 25000,
-    maxCallDepth = 128,
-    maxCollectionLen = 20000
+    maxSteps = 100000,
+    maxCallDepth = 512,
+    maxCollectionLen = 25000
   } = {}
 ) {
   const holes = findUnfilledHoles(prog)

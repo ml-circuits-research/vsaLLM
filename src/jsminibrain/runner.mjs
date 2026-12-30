@@ -79,7 +79,7 @@ export function runNativeExportOnInput(
   inputArgs,
   {
     entryName = null,
-    maxSteps = 25000,
+    maxSteps = 100000,
     maxTimeMs = 250,
     maxOutputBytes = 65536
   } = {}
@@ -186,7 +186,7 @@ export function runProgramChecks(
   examples = [],
   {
     entryFnId = 'fn.1',
-    maxSteps = 25000,
+    maxSteps = 100000,
     maxTimeMs = 250
   } = {}
 ) {

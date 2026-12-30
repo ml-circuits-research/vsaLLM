@@ -450,10 +450,12 @@ export async function evaluateSingleArchive({
 }
 
 export async function runFullJsMiniBrainEvaluation({
-  outPath = resolve(ROOT, 'runs/jsminibrain-v1-eval-report.json')
+  versionTag = 'v2',
+  packDir = resolve(ROOT, 'runs/pack-jsminibrain-v2'),
+  outPath = resolve(ROOT, 'runs/jsminibrain-v2-eval-report.json')
 } = {}) {
   const corpusPath = resolve(ROOT, 'runs/jsminibrain-verified-corpus.json')
-  const valEpisodesPath = resolve(ROOT, 'runs/pack-jsminibrain-v1/holdout/validation-episodes.jsonl')
+  const valEpisodesPath = resolve(packDir, 'holdout/validation-episodes.jsonl')
   const splitJsonPath = resolve(ROOT, 'training/data/mbpp-train-split.json')
   assert(existsSync(corpusPath), `Missing ${corpusPath}`)
   assert(existsSync(valEpisodesPath), `Missing ${valEpisodesPath}`)
@@ -480,9 +482,9 @@ export async function runFullJsMiniBrainEvaluation({
   const codeKb = createCodeKnowledgeBase({sopText: readFileSync(kJsCatalogPath, 'utf8')})
 
   const checkpoints = [
-    ['best', resolve(ROOT, 'runs/fits/jsminibrain-v1-best.zip')],
-    ['last', resolve(ROOT, 'runs/fits/jsminibrain-v1-last.zip')],
-    ['soup', resolve(ROOT, 'runs/fits/jsminibrain-v1-soup.zip')]
+    ['best', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-best.zip`)],
+    ['last', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-last.zip`)],
+    ['soup', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-soup.zip`)]
   ]
 
   const results = {}

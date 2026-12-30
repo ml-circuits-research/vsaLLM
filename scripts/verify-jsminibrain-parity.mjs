@@ -119,9 +119,9 @@ if (!isMainThread && workerData?.isJsMiniBrainParityWorker) {
 }
 
 export async function verifyJsMiniBrainParity({
-  shardsDir = resolve(ROOT, 'runs/pack-jsminibrain-v1'),
-  archivePath = resolve(ROOT, 'runs/fits/jsminibrain-v1-soup.zip'),
-  pyPredsPath = resolve(ROOT, 'runs/fits/jsminibrain-v1-soup-val-preds.json'),
+  shardsDir = resolve(ROOT, 'runs/pack-jsminibrain-v2'),
+  archivePath = resolve(ROOT, 'runs/fits/jsminibrain-v2-soup.zip'),
+  pyPredsPath = resolve(ROOT, 'runs/fits/jsminibrain-v2-soup-val-preds.json'),
   chunkerPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz'),
   wasmPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm'),
   kJsCatalogPath = resolve(ROOT, 'src/jsminibrain/schemas/k-js/catalog.sop'),
@@ -273,9 +273,9 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
     return i >= 0 ? args[i + 1] : d
   }
   const rep = await verifyJsMiniBrainParity({
-    shardsDir: resolve(opt('--shards-dir', resolve(ROOT, 'runs/pack-jsminibrain-v1'))),
-    archivePath: resolve(opt('--archive', resolve(ROOT, 'runs/fits/jsminibrain-v1-soup.zip'))),
-    pyPredsPath: resolve(opt('--py-preds', resolve(ROOT, 'runs/fits/jsminibrain-v1-soup-val-preds.json'))),
+    shardsDir: resolve(opt('--shards-dir', resolve(ROOT, 'runs/pack-jsminibrain-v2'))),
+    archivePath: resolve(opt('--archive', resolve(ROOT, 'runs/fits/jsminibrain-v2-soup.zip'))),
+    pyPredsPath: resolve(opt('--py-preds', resolve(ROOT, 'runs/fits/jsminibrain-v2-soup-val-preds.json'))),
     minFloat32Agreement: Number(opt('--min-agree', '0.999')),
     numWorkers: Number(opt('--workers', '12'))
   })

@@ -11,11 +11,11 @@ import {unpack} from '../src/vsa/index.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
 
-test('Gate 0 report & packed jsminibrain-v1 shards verify 0 checkCircuit errors, 100% replay equivalence, and 0 check-batch leaks', () => {
+test('Gate 0 report & packed jsminibrain-v2 shards verify 0 checkCircuit errors, 100% replay equivalence, >=50k decisions, and 0 check-batch leaks', () => {
   const gate0Path = resolve(ROOT, 'runs/jsminibrain-gate0-report.json')
-  const packAuditPath = resolve(ROOT, 'runs/pack-jsminibrain-v1/pack-audit.json')
+  const packAuditPath = resolve(ROOT, 'runs/pack-jsminibrain-v2/pack-audit.json')
   assert(existsSync(gate0Path), 'Expected runs/jsminibrain-gate0-report.json to exist')
-  assert(existsSync(packAuditPath), 'Expected runs/pack-jsminibrain-v1/pack-audit.json to exist')
+  assert(existsSync(packAuditPath), 'Expected runs/pack-jsminibrain-v2/pack-audit.json to exist')
 
   const gate0 = JSON.parse(readFileSync(gate0Path, 'utf8'))
   assert.equal(gate0.schemas.jsIrCheckSchemaErrors, 0)
@@ -23,18 +23,21 @@ test('Gate 0 report & packed jsminibrain-v1 shards verify 0 checkCircuit errors,
   assert.equal(gate0.schemas.kJsCatalogCheckCircuitErrors, 0)
   assert.equal(gate0.schemas.sopCandidatesCheckCircuitErrors, 0)
   assert.equal(gate0.equivalenceAndParity.decompositionReplayEquivalenceRatePct, 100)
-  assert(gate0.equivalenceAndParity.totalVerifiedTasks >= 200)
-  assert(gate0.equivalenceAndParity.repairEpisodesGeneratedOnTrain >= 250)
+  assert(gate0.equivalenceAndParity.totalVerifiedTasks >= 900)
+  assert(gate0.equivalenceAndParity.repairEpisodesGeneratedOnTrain >= 1000)
 
   const pack = JSON.parse(readFileSync(packAuditPath, 'utf8'))
   assert.equal(pack.mode, 'jsMiniBrain')
-  assert.equal(pack.contractVersion, 'jsMiniBrain-v1')
+  assert.equal(pack.contractVersion, 'jsMiniBrain-v2')
   assert.equal(pack.checkBatchTrainVsDev, 'ok')
+  assert.equal(pack.checkBatchTrainVsSealedMbppTest, 'ok')
   assert.equal(pack.checkBatchTrainVsWebmeet, 'ok')
   assert.equal(pack.incompleteWordpieceSums, 0)
-  assert(pack.constructionEpisodesPacked >= 150)
-  assert(pack.repairEpisodesPacked >= 200)
-  assert(pack.holdout.episodesPacked >= 50)
+  assert(pack.decisionsPacked >= 50000 && pack.decisionsPacked <= 150000, `Expected 50k..150k decisions, got ${pack.decisionsPacked}`)
+  assert(pack.constructionEpisodesPacked >= 1500)
+  assert(pack.draftCheckRepairEpisodesPacked >= 1000)
+  assert(pack.repairEpisodesPacked >= 1000)
+  assert(pack.holdout.episodesPacked >= 100)
   assert(pack.opCounts['tool.js-node-add'] > 0)
   assert(pack.opCounts['tool.js-run-checks'] > 0)
   assert(pack.opCounts['tool.js-replace-op'] > 0)
@@ -43,12 +46,12 @@ test('Gate 0 report & packed jsminibrain-v1 shards verify 0 checkCircuit errors,
   assert(pack.opCounts.STOP > 0)
 })
 
-test('Python-vs-JS Float32 parity on jsminibrain-trial30 achieves 100% full-decision agreement', async t => {
-  const archivePath = resolve(ROOT, 'runs/fits/jsminibrain-trial30.zip')
-  const pyPredsPath = resolve(ROOT, 'runs/fits/jsminibrain-trial30-val-preds.json')
-  const fullReportPath = resolve(ROOT, 'runs/jsminibrain-trial30-parity.json')
+test('Python-vs-JS Float32 parity on jsminibrain-v2-trial30 achieves 100% full-decision agreement', async t => {
+  const archivePath = resolve(ROOT, 'runs/fits/jsminibrain-v2-trial30.zip')
+  const pyPredsPath = resolve(ROOT, 'runs/fits/jsminibrain-v2-trial30-val-preds.json')
+  const fullReportPath = resolve(ROOT, 'runs/jsminibrain-v2-trial30-parity.json')
   if (!existsSync(archivePath) || !existsSync(pyPredsPath)) {
-    t.skip('Trial archive not built yet in this checkout')
+    t.skip('Trial v2 archive not built yet in this checkout')
     return
   }
   if (existsSync(fullReportPath)) {
@@ -57,7 +60,6 @@ test('Python-vs-JS Float32 parity on jsminibrain-trial30 achieves 100% full-deci
     assert.equal(fullRep.float32FullDecisionAgreement, 1.0)
     assert.equal(fullRep.jsFloat32VsWasmAgreement, 1.0)
   }
-  // Live spot check over first 10 validation episodes when trial archive matches current menu contract
   const config = await compileJsMiniBrainMenu()
   const unpackedTrial = await unpack(readFileSync(archivePath))
   const trialManifest = unpackedTrial.get('manifest.json') ?? {}
@@ -66,6 +68,7 @@ test('Python-vs-JS Float32 parity on jsminibrain-trial30 achieves 100% full-deci
     return
   }
   const rep = await verifyJsMiniBrainParity({
+    shardsDir: resolve(ROOT, 'runs/pack-jsminibrain-v2'),
     archivePath,
     pyPredsPath,
     minFloat32Agreement: 1.0,

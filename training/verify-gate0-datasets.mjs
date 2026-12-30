@@ -174,10 +174,10 @@ export async function runGate0Verification({
     assert.equal(rtChk.previewNativeParity, true)
     sopRoundTripPassCount++
 
-    // Keep single-turn episode decision budget <= 48 so sequences stay fast & well within 4096 positions
-    if (replay.decisionCount > 48) {
+    // Keep single-turn episode decision budget <= 72 so sequences stay fast & well within 4096 positions
+    if (replay.decisionCount > 72) {
       if (cand.dataset === 'mbpp') {
-        const cat = 'long_multi_step_construction_over_48_decisions'
+        const cat = 'long_multi_step_construction_over_72_decisions'
         featureNotImplementedByCategory[cat] = (featureNotImplementedByCategory[cat] ?? 0) + 1
       }
       continue

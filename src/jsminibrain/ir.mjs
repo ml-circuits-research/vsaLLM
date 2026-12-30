@@ -1052,7 +1052,12 @@ export function parseProgramFromSop(sopText) {
         value: parsedVal,
         ptype,
         encoding,
-        raw: typeof parsedVal === 'string' ? parsedVal : JSON.stringify(parsedVal),
+        raw:
+          typeof parsedVal === 'bigint'
+            ? parsedVal.toString()
+            : typeof parsedVal === 'string'
+              ? parsedVal
+              : JSON.stringify(parsedVal),
         originSpanId: id,
         isIdentifierHint: isIdent,
         spanMeta: {

@@ -607,11 +607,15 @@ export async function packJsMiniBrainEpisodeList(
 
 export async function buildAndPackJsMiniBrainV1({
   corpusPath = resolve(ROOT, 'runs/jsminibrain-verified-corpus.json'),
-  outDir = resolve(ROOT, 'runs/pack-jsminibrain-v1')
+  compositionalPath = resolve(ROOT, 'runs/jsminibrain-v2-compositional.json'),
+  outDir = resolve(ROOT, 'runs/pack-jsminibrain-v2')
 } = {}) {
   const t0 = performance.now()
   assert(existsSync(corpusPath), `Missing verified corpus at ${corpusPath}; run training/verify-gate0-datasets.mjs first`)
   const corpus = JSON.parse(readFileSync(corpusPath, 'utf8'))
+  const compDoc = existsSync(compositionalPath)
+    ? JSON.parse(readFileSync(compositionalPath, 'utf8'))
+    : {compositionalTasks: [], compositionalDraftRepairs: [], publicTrainRephrased: [], publicDraftRepair: []}
 
   const config = await compileJsMiniBrainMenu()
   const reader = await openSyntaxReader(readFileSync(CHUNKER_PATH), {
@@ -619,8 +623,16 @@ export async function buildAndPackJsMiniBrainV1({
   })
   const codeKb = createCodeKnowledgeBase({sopText: readFileSync(KJS_CATALOG_PATH, 'utf8')})
 
-  // 1. Assemble train episodes (clean construction + continuation-from-spoiled-attempt repairs) strictly from `jsminibrain-train`!
-  const trainClean = (corpus.trainTasks ?? []).map(t => ({
+  // 1. Assemble train episodes strictly from `jsminibrain-train` + compositional JS curriculum (`0` dev/test overlap):
+  //    (a) Canonical from-scratch synthesis trajectories (public + rephrased + compositional `acorn`-compiled JS),
+  //    (b) Draft-check-repair trajectories (1–2 wire repairs from imperfect draft before `op.return`),
+  //    (c) Standalone minimal-counterexample continuation repair episodes, and
+  //    (d) Whole-menu coverage episodes (`bind-arg`, `wrap-branch`, `delete-node`, `knowledge-find`/`get`, `ask`).
+  const trainClean = [
+    ...(corpus.trainTasks ?? []),
+    ...(compDoc.publicTrainRephrased ?? []),
+    ...(compDoc.compositionalTasks ?? [])
+  ].map(t => ({
     id: t.id,
     dataset: t.dataset,
     license: t.license,
@@ -631,13 +643,19 @@ export async function buildAndPackJsMiniBrainV1({
     setupCalls: [],
     supervisedCalls: t.calls
   }))
+
+  const trainDraftRepairs = [
+    ...(compDoc.publicDraftRepair ?? []),
+    ...(compDoc.compositionalDraftRepairs ?? [])
+  ]
+
   const trainRepairs = (corpus.repairEpisodes ?? [])
     .filter(r => r.split === 'jsminibrain-train')
     .map(splitSpoiledAttemptIntoContinuationEpisode)
     .filter(Boolean)
   const trainExtras = buildSplitWholeMenuEpisodes(corpus.trainTasks ?? [], 'jsminibrain-train', reader)
 
-  const allTrainRecords = [...trainClean, ...trainRepairs, ...trainExtras]
+  const allTrainRecordsRaw = [...trainClean, ...trainDraftRepairs, ...trainRepairs, ...trainExtras]
 
   // 2. Assemble holdout (`jsminibrain-dev`) episodes (clean construction + dev repair episodes) strictly from `jsminibrain-dev`!
   const devClean = (corpus.devTasks ?? []).map(t => ({
@@ -678,29 +696,75 @@ export async function buildAndPackJsMiniBrainV1({
   const devExtras = buildSplitWholeMenuEpisodes(corpus.devTasks ?? [], 'jsminibrain-dev', reader)
   const allDevRecords = [...devClean, ...devRepairs, ...devExtras]
 
-  // 3. Mandatory `check-batch.py` verification (`train` vs `dev` AND `train` vs `nlu-demo/benchmarks/webmeet/cases`) BEFORE packing!
-  const checkWorkDir = resolve(ROOT, 'runs/jsminibrain-v1-batch-check')
+  // 3. Mandatory `check-batch.py` verification (`train` vs `dev`, `train` vs sealed `MBPP 11..510` prompts, AND `train` vs `WebMeet`) BEFORE packing!
+  const checkWorkDir = resolve(ROOT, 'runs/jsminibrain-v2-batch-check')
   const batchDir = join(checkWorkDir, 'batch')
   const devCasesDir = join(checkWorkDir, 'dev-cases')
+  const sealedMbppCasesDir = join(checkWorkDir, 'sealed-mbpp-test-cases')
+  rmSync(checkWorkDir, {recursive: true, force: true})
   mkdirSync(join(batchDir, 'episodes'), {recursive: true})
   mkdirSync(devCasesDir, {recursive: true})
+  mkdirSync(sealedMbppCasesDir, {recursive: true})
+
+  // Also include ALL 74 raw `mbpp-dev` prompt texts (even unimplemented ones) in `devCasesDir`!
+  const mbppRawPath = resolve(SOPWORLDS, 'external-data/mbpp/mbpp.jsonl')
+  const splitDoc = JSON.parse(readFileSync(resolve(ROOT, 'training/data/mbpp-train-split.json'), 'utf8'))
+  const devIdSet = new Set(splitDoc.devIds)
+  const sealedRows = []
+  const fullDevRows = [...allDevRecords.map(r => ({id: r.id, say: r.prompt}))]
+  for (const line of readFileSync(mbppRawPath, 'utf8').split('\n')) {
+    if (!line.trim()) continue
+    const m = /"task_id"\s*:\s*(\d+)/.exec(line)
+    const tid = m ? Number(m[1]) : -1
+    const tm = /"text"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(line)
+    if (!tm) continue
+    const rawTxt = JSON.parse(tm[1])
+    if (tid >= 11 && tid <= 510) {
+      sealedRows.push({id: `mbpp-sealed-${tid}-py`, say: rawTxt})
+      sealedRows.push({id: `mbpp-sealed-${tid}-js`, say: rawTxt.replace(/\bWrite a python function\b/i, 'Write a JavaScript function')})
+    } else if (devIdSet.has(tid)) {
+      fullDevRows.push({id: `mbpp-dev-raw-${tid}`, say: rawTxt})
+      fullDevRows.push({id: `mbpp-dev-js-${tid}`, say: rawTxt.replace(/\bWrite a python function\b/i, 'Write a JavaScript function')})
+    }
+  }
+
+  const sealedPromptSet = new Set(sealedRows.map(r => r.say.trim().toLowerCase()))
+  const devPromptSet = new Set(fullDevRows.map(r => r.say.trim().toLowerCase()))
+  const excludedUpstreamPromptDuplicates = []
+  const allTrainRecords = allTrainRecordsRaw.filter(r => {
+    const norm = String(r.prompt ?? '').trim().toLowerCase()
+    if (sealedPromptSet.has(norm) || devPromptSet.has(norm)) {
+      excludedUpstreamPromptDuplicates.push(r.id)
+      return false
+    }
+    return true
+  })
+
   writeFileSync(
     join(batchDir, 'episodes/train.jsonl'),
     allTrainRecords.map(r => JSON.stringify({id: r.id, turns: [{say: r.prompt}]})).join('\n') + '\n'
   )
   writeFileSync(
     join(devCasesDir, 'dev.jsonl'),
-    allDevRecords.map(r => JSON.stringify({id: r.id, say: r.prompt})).join('\n') + '\n'
+    fullDevRows.map(r => JSON.stringify(r)).join('\n') + '\n'
   )
-  writeFileSync(join(batchDir, 'README.md'), '# jsminibrain-v1 train episodes\n')
-  writeFileSync(join(devCasesDir, 'README.md'), '# jsminibrain-v1 dev holdout episodes\n')
+  writeFileSync(
+    join(sealedMbppCasesDir, 'sealed-test.jsonl'),
+    sealedRows.map(r => JSON.stringify(r)).join('\n') + '\n'
+  )
+  writeFileSync(join(batchDir, 'README.md'), '# jsminibrain-v2 train episodes\n')
+  writeFileSync(join(devCasesDir, 'README.md'), '# jsminibrain-v2 dev holdout episodes\n')
+  writeFileSync(join(sealedMbppCasesDir, 'README.md'), '# sealed MBPP test 11..510 prompt check\n')
 
   const checkBatchPy = resolve(SOPWORLDS, 'wireVM-webmeet/tools/check-batch.py')
   const webmeetCasesDir = resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/cases')
   execFileSync('python3', [checkBatchPy, batchDir, devCasesDir, '--write'], {encoding: 'utf8'})
+  execFileSync('python3', [checkBatchPy, batchDir, sealedMbppCasesDir, '--write'], {encoding: 'utf8'})
   const checkVsDev = execFileSync('python3', [checkBatchPy, batchDir, devCasesDir], {encoding: 'utf8'}).trim()
+  const checkVsSealed = execFileSync('python3', [checkBatchPy, batchDir, sealedMbppCasesDir], {encoding: 'utf8'}).trim()
   const checkVsWebmeet = execFileSync('python3', [checkBatchPy, batchDir, webmeetCasesDir], {encoding: 'utf8'}).trim()
   assert(checkVsDev.endsWith('ok'), `check-batch.py train vs dev failed:\n${checkVsDev}`)
+  assert(checkVsSealed.endsWith('ok'), `check-batch.py train vs sealed MBPP 11..510 failed:\n${checkVsSealed}`)
   assert(checkVsWebmeet.endsWith('ok'), `check-batch.py train vs webmeet failed:\n${checkVsWebmeet}`)
 
   // 4. Pack train & deterministic 1-shard holdout!
@@ -755,10 +819,12 @@ export async function buildAndPackJsMiniBrainV1({
     packDataSha256: trainPacked.packDataSha256,
     vocabSize: trainPacked.vocab.length,
     checkBatchTrainVsDev: 'ok',
+    checkBatchTrainVsSealedMbppTest: 'ok',
     checkBatchTrainVsWebmeet: 'ok',
     episodesInput: trainPacked.episodesInput,
     episodesPacked: trainPacked.episodesPacked,
     constructionEpisodesPacked: trainPacked.replayedRecords.filter(r => r.episodeKind === 'construction').length,
+    draftCheckRepairEpisodesPacked: trainPacked.replayedRecords.filter(r => r.episodeKind === 'draft_check_repair').length,
     repairEpisodesPacked: trainPacked.replayedRecords.filter(r => r.episodeKind === 'repair').length,
     decisionsPacked: trainPacked.decisionsPacked,
     contradictionsDropped: trainPacked.contradictionsDropped,

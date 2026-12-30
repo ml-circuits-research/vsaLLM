@@ -622,7 +622,21 @@ export function exportProgramToJavaScript(
       }
     }
   }
-  // Also mark mutual recursion among helpers conservatively
+  // Also mark mutual recursion among helpers conservatively AND propagate transitive `fn.1` captures (`helperA -> helperB -> entryNode`)!
+  for (let pass = 0; pass < prog.functions.length; pass++) {
+    for (const fn of prog.functions.slice(1)) {
+      for (const n of nodesByFn.get(fn.id) ?? []) {
+        for (const sk of ['a', 'b', 'c']) {
+          const r = n.args?.[sk]
+          if (r && fnCapturedEntryNodes.has(r) && r !== entryFn.id) {
+            for (const capId of fnCapturedEntryNodes.get(r)) {
+              fnCapturedEntryNodes.get(fn.id).add(capId)
+            }
+          }
+        }
+      }
+    }
+  }
   for (const fn of prog.functions.slice(1)) {
     const visitedFns = new Set()
     const dfsFn = fid => {
@@ -859,6 +873,16 @@ export function exportProgramToJavaScript(
       return null
     }
 
+    // Helper returning direct + closure-captured `fn` dependencies of an operand handle
+    const operandDepsInFn = refH => {
+      if (!refH || refH === 'arg.none') return []
+      if (fnNodeMap.has(refH)) return [refH]
+      if (fn.id === entryFn.id && fnCapturedEntryNodes.has(refH)) {
+        return [...fnCapturedEntryNodes.get(refH)].filter(cid => fnNodeMap.has(cid))
+      }
+      return []
+    }
+
     // Compute nodes guaranteed to execute unconditionally when evaluating `rootH` (stopping at `boundMap`)
     function computeUnconditionalSet(rootH, boundMap, memoUncond = new Map()) {
       if (!rootH || rootH === 'arg.none' || boundMap.has(rootH) || !fnNodeMap.has(rootH)) {
@@ -868,15 +892,27 @@ export function exportProgramToJavaScript(
       const node = fnNodeMap.get(rootH)
       const res = new Set([rootH])
       if (node.op === 'op.branch_if') {
-        for (const x of computeUnconditionalSet(node.args.a, boundMap, memoUncond)) res.add(x)
-        const armB = computeUnconditionalSet(node.args.b, boundMap, memoUncond)
-        const armC = computeUnconditionalSet(node.args.c, boundMap, memoUncond)
+        for (const d of operandDepsInFn(node.args.a)) {
+          for (const x of computeUnconditionalSet(d, boundMap, memoUncond)) res.add(x)
+        }
+        const armB = new Set()
+        for (const d of operandDepsInFn(node.args.b)) {
+          for (const x of computeUnconditionalSet(d, boundMap, memoUncond)) armB.add(x)
+        }
+        const armC = new Set()
+        for (const d of operandDepsInFn(node.args.c)) {
+          for (const x of computeUnconditionalSet(d, boundMap, memoUncond)) armC.add(x)
+        }
         for (const x of armB) if (armC.has(x)) res.add(x)
       } else if (node.op === 'op.logic_and' || node.op === 'op.logic_or') {
-        for (const x of computeUnconditionalSet(node.args.a, boundMap, memoUncond)) res.add(x)
+        for (const d of operandDepsInFn(node.args.a)) {
+          for (const x of computeUnconditionalSet(d, boundMap, memoUncond)) res.add(x)
+        }
       } else {
         for (const sk of ['a', 'b', 'c']) {
-          for (const x of computeUnconditionalSet(node.args[sk], boundMap, memoUncond)) res.add(x)
+          for (const d of operandDepsInFn(node.args[sk])) {
+            for (const x of computeUnconditionalSet(d, boundMap, memoUncond)) res.add(x)
+          }
         }
       }
       memoUncond.set(rootH, res)
@@ -892,7 +928,9 @@ export function exportProgramToJavaScript(
         if (visited.has(hid)) return
         visited.add(hid)
         const nd = fnNodeMap.get(hid)
-        for (const sk of ['a', 'b', 'c']) walk(nd.args[sk])
+        for (const sk of ['a', 'b', 'c']) {
+          for (const d of operandDepsInFn(nd.args[sk])) walk(d)
+        }
       }
       walk(rootH)
       return counts
@@ -907,13 +945,15 @@ export function exportProgramToJavaScript(
         seen.add(hid)
         const nd = fnNodeMap.get(hid)
         if (nd.op === 'op.branch_if') {
-          visit(nd.args.a)
-          visit(nd.args.b)
-          visit(nd.args.c)
+          for (const d of operandDepsInFn(nd.args.a)) visit(d)
+          for (const d of operandDepsInFn(nd.args.b)) visit(d)
+          for (const d of operandDepsInFn(nd.args.c)) visit(d)
         } else if (nd.op === 'op.logic_and' || nd.op === 'op.logic_or') {
-          visit(nd.args.a)
+          for (const d of operandDepsInFn(nd.args.a)) visit(d)
         } else {
-          for (const sk of ['a', 'b', 'c']) visit(nd.args[sk])
+          for (const sk of ['a', 'b', 'c']) {
+            for (const d of operandDepsInFn(nd.args[sk])) visit(d)
+          }
         }
         order.push(nd)
       }
@@ -938,7 +978,9 @@ export function exportProgramToJavaScript(
         ) {
           needsStmt = true
         }
-        for (const sk of ['a', 'b', 'c']) walk(nd.args[sk])
+        for (const sk of ['a', 'b', 'c']) {
+          for (const d of operandDepsInFn(nd.args[sk])) walk(d)
+        }
       }
       walk(rootH)
       return needsStmt
@@ -976,16 +1018,6 @@ export function exportProgramToJavaScript(
 
     function compileSingleExprHelper(hFn, targetH, outerMap) {
       const hNodes = nodesByFn.get(hFn.id) ?? []
-      const counts = new Map()
-      for (const hn of hNodes) {
-        for (const sk of ['a', 'b', 'c']) {
-          const r = hn.args[sk]
-          if (r && r !== 'arg.none') counts.set(r, (counts.get(r) ?? 0) + 1)
-        }
-      }
-      for (const [nid, cnt] of counts.entries()) {
-        if (cnt >= 2 && hNodes.some(x => x.id === nid)) return null
-      }
       const hNodeMap = new Map(hNodes.map(n => [n.id, n]))
       const localEval = hid => {
         const atom = resolveAtomicOrBound(hid, outerMap)
@@ -1151,10 +1183,12 @@ export function exportProgramToJavaScript(
     }
 
     function materializeUnconditionalBefore(rootH, stmts, bindings, curIndent, includeRoot = false) {
+      flushReadyNestedHelpers(stmts, bindings, curIndent)
       const uncond = computeUnconditionalSet(rootH, bindings)
-      if (!includeRoot) uncond.delete(rootH)
       const counts = countSubgraphUses(rootH, bindings)
-      const ordered = topoOrderSubset(rootH, uncond, bindings)
+      const ordered = topoOrderSubset(rootH, uncond, bindings).filter(
+        nd => includeRoot || nd.id !== rootH
+      )
 
       for (const nd of ordered) {
         if (bindings.has(nd.id)) continue
@@ -2181,6 +2215,7 @@ export function exportProgramToJavaScript(
     const stmts = []
     if (instrumented) stmts.push(`${indent}__tick();`)
     const bindings = new Map()
+    flushReadyNestedHelpers(stmts, bindings, indent)
     emitTargetWithMode(retNode.args.a, {kind: 'return'}, stmts, bindings, indent)
     return stmts.join('\n')
   }
