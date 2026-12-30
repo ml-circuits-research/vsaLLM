@@ -7,9 +7,20 @@
 
 import {wire, str, atom} from '../vsa/wires.mjs'
 import {seed} from '../vsa/encoder.mjs'
-import {activeSessionFacts} from '../tools/session-facts.mjs'
-import {solveReasonQuery, emptyReasonState} from '../tools/reasoning.mjs'
-import {comparativeOf, convertQuantity, humanizeQuantity, lookupUnit} from '../kb/units.mjs'
+import {activeSessionFacts, unifiedActiveFacts} from '../tools/session-facts.mjs'
+import {solveReasonQuery, ensureReasonState} from '../tools/reasoning.mjs'
+import {
+  comparativeOf,
+  convertQuantity,
+  humanizeQuantity,
+  humanizeNumber,
+  lookupUnit,
+  parseClockTime,
+  formatClockMinutes,
+  parseQuantityPhrase
+} from '../kb/units.mjs'
+import {isQuantitativeVerb, storyDeltaOfVerb, lookupComparativeAxis} from '../kb/lexicon.mjs'
+import {extractReadingClauses} from './reading.mjs'
 import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
 import {
   CLOSED_CLASS_WORDS,
@@ -135,11 +146,14 @@ function deterministicSortAndAssignIds(items, prefix, keyFn, partSalt, {preserve
   }))
 }
 
-// Step 2a: Retrieve active session facts, quantities/stays, pending offers, open questions, and pronoun referents.
-export function retrieveFromSession(sessionState, history, partReading) {
+// Step 2a: Retrieve active unified session facts, quantities/stays, reasonState premises, pending offers, open questions, and pronoun referents.
+export function retrieveFromSession(sessionState, history, partReading, kb = null) {
+  const unifiedFacts = unifiedActiveFacts(sessionState, kb)
   const currentFactsMap = activeSessionFacts(sessionState)
+  const rs = ensureReasonState(sessionState?.reasonState)
   const facts = []
   const quantities = []
+  const clockTimes = []
   const referents = []
   const offers = []
   const doubts = []
@@ -147,8 +161,14 @@ export function retrieveFromSession(sessionState, history, partReading) {
   let fIdx = 0
   let rIdx = 0
   let dIdx = 0
+  const seenFactKeys = new Set()
 
-  for (const entry of currentFactsMap.values()) {
+  const allSourceEntries = [...currentFactsMap.values()]
+  for (const uf of unifiedFacts) {
+    if (uf.fromPremiseId) allSourceEntries.push(uf)
+  }
+
+  for (const entry of allSourceEntries) {
     const subjLabel = entry.role || (entry.subject === 'user' ? 'visitor' : entry.subject)
     const fRec = {
       id: `wm.f${++fIdx}`,
@@ -156,19 +176,33 @@ export function retrieveFromSession(sessionState, history, partReading) {
       subjectKey: entry.subject,
       relation: entry.field,
       role: entry.role || '',
+      ...(entry.aliases?.length ? {aliases: entry.aliases} : {}),
       value: entry.value,
       ...(entry.numValue !== undefined ? {numValue: entry.numValue} : {}),
       ...(entry.unit ? {unit: entry.unit} : {}),
+      ...(entry.countNoun ? {countNoun: entry.countNoun} : {}),
       ...(entry.scale ? {scale: entry.scale} : {}),
       ...(entry.canonicalValue !== undefined ? {canonicalValue: entry.canonicalValue} : {}),
+      ...(entry.deltaSign !== undefined ? {deltaSign: entry.deltaSign, deltaRole: entry.deltaRole} : {}),
       summary: [subjLabel, entry.field, entry.value, entry.unit || ''].filter(Boolean).join(' '),
       polarity: 'pos',
       quantifier: 'all',
       turn: entry.turn ?? 0,
       origin: 'told',
-      source: 'session.facts'
+      source: entry.fromPremiseId ? 'session.premise' : 'session.facts'
     }
+    seenFactKeys.add(`${normKey(fRec.subject)}|${normKey(fRec.relation)}|${normKey(fRec.value)}|pos`)
     facts.push(fRec)
+
+    const clk = parseClockTime(entry.value)
+    if (clk) {
+      clockTimes.push({
+        subject: entry.role || entry.field || 'time',
+        field: entry.field,
+        clock: clk,
+        turn: entry.turn ?? 0
+      })
+    }
 
     if (entry.numValue !== undefined && Number.isFinite(entry.numValue)) {
       quantities.push({
@@ -179,13 +213,43 @@ export function retrieveFromSession(sessionState, history, partReading) {
         countNoun: entry.countNoun || '',
         scale: entry.scale || 'amount',
         canonicalValue: entry.canonicalValue ?? entry.numValue,
+        deltaSign: entry.deltaSign ?? null,
+        deltaRole: entry.deltaRole ?? null,
         raw: entry.value,
         turn: entry.turn ?? 0
       })
     }
   }
 
-  // Surface active pending correction offers from sessionState (`@wm.offer*`)
+  // Also surface active `reasonState.premises` (with negation, quantifiers all/some/none/most, belief scope, connected_to, comparatives!)
+  for (const p of rs.premises) {
+    if (!p || p.retracted) continue
+    const subjDisp = p.rawSubject || p.subject
+    const objDisp = p.rawObject || p.object
+    const polStr = p.polarity < 0 ? 'neg' : 'pos'
+    const dedupK = `${normKey(subjDisp)}|${normKey(p.rel)}|${normKey(objDisp)}|${polStr}`
+    if (seenFactKeys.has(dedupK)) continue
+    seenFactKeys.add(dedupK)
+    facts.push({
+      id: `wm.f${++fIdx}`,
+      subject: subjDisp,
+      subjectKey: p.subject,
+      relation: p.rel,
+      role: subjDisp,
+      value: objDisp,
+      ...(p.prop ? {prop: p.prop} : {}),
+      summary: [p.weightLabel && p.weightLabel !== 'all' ? p.weightLabel : '', subjDisp, polStr === 'neg' ? 'not' : '', p.rel, p.prop || '', objDisp].filter(Boolean).join(' '),
+      polarity: polStr,
+      quantifier: p.weightLabel || 'all',
+      scopeMode: p.scope?.mode || 'world',
+      scopeAgent: p.scope?.agent || null,
+      turn: p.turn ?? 0,
+      origin: 'told',
+      source: 'session.premise'
+    })
+  }
+
+  // Surface active pending correction offers from sessionState (`@wm.offer*` mapped to stable `offerId`!)
   const rawOffers =
     Array.isArray(sessionState?.pendingOffers) && sessionState.pendingOffers.length > 0
       ? sessionState.pendingOffers
@@ -193,9 +257,11 @@ export function retrieveFromSession(sessionState, history, partReading) {
         ? [sessionState.pendingOffer]
         : []
   for (const [oi, off] of rawOffers.entries()) {
+    const stableOfferId = off.offerId || off.id || `offer.${oi + 1}`
     offers.push({
       ...off,
-      id: off.id || `wm.offer${oi + 1}`
+      offerId: stableOfferId,
+      id: off.id?.startsWith('wm.offer') ? off.id : `wm.offer${oi + 1}`
     })
   }
 
@@ -252,9 +318,12 @@ export function retrieveFromSession(sessionState, history, partReading) {
   return {
     facts,
     quantities,
+    clockTimes,
     referents,
     offers,
     doubts,
+    reasonState: rs,
+    rawSessionState: sessionState ?? null,
     openQuestion: sessionState?.openQuestion ?? null,
     historyLength: Array.isArray(history) ? history.length : 0
   }
@@ -395,11 +464,6 @@ function extractClauseMainVerbs(partReading) {
   return out
 }
 
-const QUANTITATIVE_CLAUSE_VERBS = new Set([
-  'stay', 'spend', 'last', 'take', 'run', 'walk', 'drive', 'ride', 'swim', 'hike', 'cycle',
-  'measure', 'weigh', 'hold', 'contain', 'span', 'cover', 'have', 'log', 'record', 'stand', 'come'
-])
-
 function detectComparative(partReading, lowWords, quantities) {
   const qtyLemmas = new Set()
   for (const q of quantities) {
@@ -426,14 +490,14 @@ function detectComparative(partReading, lowWords, quantities) {
           !lookupUnit(next) &&
           !comparativeOf(next) &&
           !qtyLemmas.has(nextLem) &&
-          !['time', 'duration', 'distance', 'length', 'weight', 'mass', 'volume', 'space'].includes(next)
+          !['time', 'duration', 'distance', 'length', 'weight', 'mass', 'volume', 'space', 'money'].includes(next)
         ) {
           continue
         }
       } else {
-        // Clause-final "more" / "less" (e.g. "Which one did I enjoy more?" vs "Which one came out more?"):
-        // If the clause's open-class main verb is an attitude/non-quantitative verb not matching any recorded relation, skip!
-        if (mainVerbs.length > 0 && !mainVerbs.every(v => QUANTITATIVE_CLAUSE_VERBS.has(v) || qtyLemmas.has(v))) {
+        // Clause-final "more" / "less" (e.g. "Which one did I enjoy more?" vs "When did I swim more?"):
+        // Check `isQuantitativeVerb(v)` in `knowledgeBase` lexicon — zero ad-hoc verb list in `working-memory.mjs`!
+        if (mainVerbs.length > 0 && !mainVerbs.every(v => isQuantitativeVerb(v) || qtyLemmas.has(v))) {
           continue
         }
       }
@@ -594,8 +658,16 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
     refMatches[1].pos > thanIdx
 
   if (compWord && quantities.length >= 2) {
+    const itemMatchesCompScale = q =>
+      compWord.scales.includes(q.scale) || compWord.scales.includes(q.field)
+
     // Check if the question explicitly names two items of INCOMPATIBLE physical dimensions (e.g. liters vs km)
-    if (refMatches.length === 2 && refMatches[0].q.scale !== refMatches[1].q.scale) {
+    // AND at least one of those dimensions is eligible for the asked comparative!
+    if (
+      refMatches.length === 2 &&
+      refMatches[0].q.scale !== refMatches[1].q.scale &&
+      (itemMatchesCompScale(refMatches[0].q) || itemMatchesCompScale(refMatches[1].q))
+    ) {
       const qA = refMatches[0].q
       const qB = refMatches[1].q
       addNothing({
@@ -620,11 +692,9 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
 
       // Also check if two same-scale items were stored under slightly different field names (e.g. stay vs duration)
       const effectiveGroups = []
-      const usedSubjects = new Set()
       for (const [, list] of groupsByDim.entries()) {
         if (list.length >= 2) {
           effectiveGroups.push(list)
-          for (const q of list) usedSubjects.add(q.subject)
         }
       }
       if (effectiveGroups.length === 0) {
@@ -638,21 +708,20 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
         }
       }
 
-      const anyGroupMatchesComp = effectiveGroups.some(
-        g => compWord.scales.includes(g[0].scale) || refMatches.some(m => g.includes(m.q))
-      )
-
       let emittedForComp = 0
-      for (const groupList of anyGroupMatchesComp ? effectiveGroups : []) {
+      for (const groupList of effectiveGroups) {
         const scale = groupList[0].scale
+        // Astra §4: ALWAYS verify that the asked physical/measure dimension was actually observed for this group!
+        // Never compare two lengths when asked "which is heavier?", even if the entities are explicitly named!
+        const scaleMatchesComp = groupList.every(itemMatchesCompScale)
+        if (!scaleMatchesComp) continue
+
         // Match referenced items inside THIS physical-dimension group
         const groupRefs = refMatches.filter(m => groupList.includes(m.q))
-        const scaleMatchesComp = compWord.scales.includes(scale)
-
-        // When multiple distinct 2-item groups exist in sessionState, emit each valid group's comparison
-        // so `workingMemory` presents real multi-candidate `@wm.c*` choices (Opus §1.2 & Astra §1),
-        // while scoping any >=3-item group strictly to its referenced pair `[A, B]` so `C` never leaks!
-        if (effectiveGroups.length === 1 && !scaleMatchesComp && groupRefs.length === 0) continue
+        // If the question explicitly named entities belonging ONLY to a different group, do not emit an unreferenced group
+        if (refMatches.length > 0 && groupRefs.length === 0 && effectiveGroups.filter(g => g.every(itemMatchesCompScale)).length === 1) {
+          continue
+        }
 
         let pair = null
         if (groupRefs.length >= 2) {
@@ -794,12 +863,14 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
 
       // Cross-dimension incompatible pair when 0 compatible same-dimension pairs exist
       if (isQuestion && emittedForComp === 0 && nothings.length === 0) {
+        const eligibleQtys = quantities.filter(itemMatchesCompScale)
         const distinctScales = [...new Set(quantities.map(q => q.scale).filter(Boolean))]
-        // Emit incompatible-units ONLY when the question refers to the told quantities (never on an unrelated public KB question!)
+        const refSameUnmatchedScale =
+          refMatches.length >= 2 && refMatches.every(m => m.q.scale === refMatches[0].q.scale && !itemMatchesCompScale(m.q))
         const hasExternalOnly =
           refMatches.length === 0 &&
           !lowWords.some(w => SHELL_HEADS.has(w) || ANAPHOR_WORDS.has(w) || FIRST_PERSON.has(w))
-        if (distinctScales.length >= 2 && !hasExternalOnly) {
+        if (distinctScales.length >= 2 && eligibleQtys.length >= 1 && !refSameUnmatchedScale && !hasExternalOnly) {
           const qA = quantities[0]
           const qB = quantities.find(q => q.scale !== qA.scale) ?? quantities[1]
           addNothing({
@@ -818,6 +889,162 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
     }
   }
   void compIndex
+
+  // 1b. Clock-Time + Duration Deduction (`9:15 + 40 minutes = 9:55`, `14:20 + 1 hour 15 minutes = 15:35` — Opus §3.4)
+  if (conclusions.length === 0) {
+    const partClauses = extractReadingClauses(partReading)
+    const clocks = [...(retrieved.clockTimes ?? [])]
+    const durations = quantities.filter(q => q.scale === 'duration' && q.field !== 'stay')
+
+    for (const cl of partClauses) {
+      for (const comp of cl.complements) {
+        const clk = parseClockTime(comp.text)
+        if (clk && !clocks.some(c => c.clock.totalMinutes === clk.totalMinutes)) {
+          clocks.push({subject: cl.subjectNP?.rawText || 'start', field: 'time', clock: clk})
+        } else if (!clk) {
+          const q = parseQuantityPhrase(comp.text)
+          if (q && q.scale === 'duration' && !durations.some(d => d.raw === comp.text)) {
+            durations.push({subject: cl.subjectNP?.rawText || 'duration', field: 'duration', value: q.value, unit: q.unit, scale: 'duration', canonicalValue: q.canonicalValue, raw: comp.text})
+          }
+        }
+      }
+    }
+
+    const asksArrivalOrFinishTime =
+      (isQuestion || lowWords.includes('give')) &&
+      (lowWords.includes('when') ||
+        (lowWords.includes('what') && lowWords.includes('time')) ||
+        lowWords.some(w => ['arrive', 'arrives', 'arrival', 'finish', 'finishes', 'finishing', 'end', 'ends', 'clock'].includes(w)))
+
+    if (asksArrivalOrFinishTime && clocks.length >= 1 && durations.length >= 1) {
+      const latestClock = clocks.at(-1)
+      const latestDur = durations.at(-1)
+      const durMins = convertQuantity(latestDur.value, latestDur.unit || 'minute', 'minute')
+      if (durMins !== null) {
+        const totalMins = latestClock.clock.totalMinutes + durMins
+        const formatted = formatClockMinutes(totalMins, {
+          use12h: latestClock.clock.use12h,
+          zeroPaddedHour: latestClock.clock.zeroPaddedHour
+        })
+        const durProse = humanizeQuantity(latestDur.value, latestDur.unit || 'minute', {prose: false})
+        addConc({
+          id: `wm.c${conclusions.length + 1}`,
+          kind: 'time-calc',
+          verdict: 'value',
+          subjects: [latestClock.subject, latestDur.subject],
+          subject: latestClock.subject,
+          rel: 'time_add',
+          answer: formatted,
+          unit: 'clock',
+          diff: durMins,
+          scope: 'told',
+          summary: `${latestClock.subject} ${latestClock.clock.formatted} ${durProse} ${formatted}`,
+          shortAnswer: `${formatted}.`,
+          explanation: `${formatted} (${latestClock.clock.formatted} plus ${durProse}).`,
+          sources: ['told', 'calculator'],
+          premises: [`${latestClock.subject}: ${latestClock.clock.formatted}`, `${latestDur.subject}: ${durProse}`]
+        })
+      }
+    }
+  }
+
+  // 1c. Story Delta Arithmetic Deduction (`bought/had N, ate/spent/gave M -> N - M left` — Opus §3.4)
+  if (conclusions.length === 0) {
+    const asksRemainingOrTotal =
+      isQuestion &&
+      ((lowWords.includes('how') && (lowWords.includes('much') || lowWords.includes('many'))) ||
+        lowWords.some(w => ['left', 'remain', 'remaining', 'total', 'now'].includes(w)))
+
+    if (asksRemainingOrTotal) {
+      const events = []
+      for (const q of quantities) {
+        if (q.deltaSign === 1 || q.deltaSign === -1) {
+          events.push({
+            sign: q.deltaSign,
+            role: q.deltaRole,
+            value: q.value,
+            unit: q.unit,
+            countNoun: q.countNoun,
+            scale: q.scale,
+            label: q.raw
+          })
+        }
+      }
+      // Also inspect declarative story clauses inside `partReading` ("Kofi bought five pears and ate two. How many pears are left?")
+      const partClauses = extractReadingClauses(partReading)
+      let lastUnit = events.at(-1)?.unit || ''
+      let lastCountNoun = events.at(-1)?.countNoun || ''
+      let lastScale = events.at(-1)?.scale || 'amount'
+      for (const cl of partClauses) {
+        if (cl.form === 'interrogative') continue
+        const dv = storyDeltaOfVerb(cl.verbLemma)
+        if (!dv) continue
+        const numComp = cl.complements.find(c => !c.marker && parseQuantityPhrase(c.text)) || cl.complements.find(c => parseQuantityPhrase(c.text))
+        if (!numComp) continue
+        const pq = parseQuantityPhrase(numComp.text)
+        if (!pq) continue
+        const effUnit = pq.unit || (!pq.countNoun ? lastUnit : '')
+        const effCount = !effUnit ? pq.countNoun || lastCountNoun : ''
+        const effScale = pq.unit ? pq.scale : lastScale
+        if (effUnit) lastUnit = effUnit
+        if (effCount) lastCountNoun = effCount
+        if (pq.unit) lastScale = pq.scale
+        // Avoid double-counting if already in `quantities`
+        if (!quantities.some(q => q.deltaSign === dv.sign && q.value === pq.value)) {
+          events.push({
+            sign: dv.sign,
+            role: dv.role,
+            value: pq.value,
+            unit: effUnit,
+            countNoun: effCount,
+            scale: effScale,
+            label: numComp.text
+          })
+        }
+      }
+
+      if (events.length >= 2 && events.some(e => e.sign > 0) && events.some(e => e.sign < 0 || events.filter(x => x.role === 'gain').length >= 2)) {
+        const anchor = events[0]
+        const compatible = events.filter(
+          e =>
+            (anchor.unit && (!e.unit || e.unit === anchor.unit)) ||
+            (!anchor.unit && (!e.countNoun || !anchor.countNoun || lemmaOf(e.countNoun) === lemmaOf(anchor.countNoun)))
+        )
+        if (compatible.length >= 2) {
+          let running = 0
+          const stepParts = []
+          for (const [idx, ev] of compatible.entries()) {
+            running += ev.sign * ev.value
+            const signedPrefix = idx === 0 ? '' : ev.sign < 0 ? '- ' : '+ '
+            stepParts.push(`${signedPrefix}${ev.value}`)
+          }
+          const outVal = Math.round(running * 1e6) / 1e6
+          const outText = anchor.unit
+            ? humanizeQuantity(outVal, anchor.unit, {prose: false})
+            : anchor.countNoun
+              ? `${humanizeNumber(outVal)} ${Math.abs(outVal) === 1 ? lemmaOf(anchor.countNoun) : anchor.countNoun}`
+              : humanizeNumber(outVal)
+          addConc({
+            id: `wm.c${conclusions.length + 1}`,
+            kind: 'story-arithmetic',
+            verdict: 'value',
+            subjects: [anchor.unit || anchor.countNoun || 'total'],
+            subject: anchor.unit || anchor.countNoun || 'remaining',
+            rel: 'story_delta',
+            answer: outText,
+            unit: anchor.unit || anchor.countNoun || '',
+            diff: outVal,
+            scope: 'told',
+            summary: `${anchor.unit || anchor.countNoun || 'amount'} left remaining ${outText}`,
+            shortAnswer: `${outText}.`,
+            explanation: `${outText} (${stepParts.join(' ')} = ${outText}).`,
+            sources: ['told', 'calculator'],
+            premises: compatible.map(e => `${e.sign > 0 ? '+' : '-'}${e.label}`)
+          })
+        }
+      }
+    }
+  }
 
   // 2. Scoped "not established from told session facts" (`@wm.n*`) — Opus §1.1 & Astra §4.1.
   //    Fires ONLY when the question refers to a told multi-entity group itself AND asks an unrecorded property.
@@ -924,7 +1151,7 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
           if (CLOSED_CLASS_WORDS.has(w) || SHELL_HEADS.has(w) || ANAPHOR_WORDS.has(w)) return false
           const lem = lemmaOf(w)
           if (toldEntityLemmas.has(lem) || recordedPropLemmas.has(lem)) return false
-          if (QUANTITATIVE_CLAUSE_VERBS.has(lem)) return false
+          if (isQuantitativeVerb(lem)) return false
           return true
         })
 
@@ -959,81 +1186,317 @@ export function deriveConclusions(retrieved, kb, partReading, {round = 1} = {}) 
     }
   }
 
-  // 3. Polar deductive / non-universal quantifier check over retrieved facts & commonsense
-  if (isQuestion && conclusions.length === 0 && nothings.length === 0 && retrieved.facts?.length) {
-    for (const rows of Array.isArray(partReading) ? partReading : []) {
-      const order = rows?.sourceOrder ?? []
-      const chunks = rows?.chunks ?? []
-      const qVerb = chunks.find(c => c.kind === 'verb' && c.form === 'interrogative')
-      if (!qVerb) continue
-      const subjC = chunks.find(c => c.kind === 'nominal' && c.verb === qVerb.id && c.role === 'subject')
-      const compC = chunks.find(
-        c =>
-          (c.kind === 'nominal' && c.verb === qVerb.id && c.role === 'complement') ||
-          (c.kind === 'modifier' && c.verb === qVerb.id)
-      )
-      if (!subjC || !compC) continue
-      const sText = (subjC.parts ?? []).map(i => order[i]?.value ?? '').join(' ').replace(/^(?:the|a|an)\s+/i, '').trim()
-      const oText = (compC.parts ?? []).map(i => order[i]?.value ?? '').join(' ').replace(/^(?:the|a|an)\s+/i, '').trim()
-      if (!sText || !oText || CLOSED_CLASS_WORDS.has(normKey(sText))) continue
+  // 3. Real `sessionState.reasonState` & Unified Store Deduction (Astra §4 + Opus §3.5 & §3.6):
+  //    Covers polarity, quantifiers (`all`/`some`/`none`/`most`), belief scope, `is_a`, `has_prop`,
+  //    `capable_of`, `has_part`, `at_loc`, `moves_to`, `connected_to` transitive graph reachability,
+  //    and qualitative KB inverse comparatives (`older/younger`, `taller/shorter`, etc.)!
+  if (isQuestion && conclusions.length === 0 && nothings.length === 0) {
+    const rs = ensureReasonState(retrieved.reasonState)
+    const rawSessionState = retrieved.rawSessionState ?? null
+    const activePremises = rs.premises.filter(p => p && !p.retracted)
+    const solverFacts = (retrieved.facts ?? [])
+      .filter(f => (f.quantifier || 'all') === 'all' && f.source !== 'session.premise')
+      .map(f => ({
+        subject: normKey(f.subject),
+        rawSubject: f.subject,
+        rel: f.relation === 'role' || f.relation === 'work' ? 'is_a' : ['location', 'place', 'city'].includes(f.relation) ? 'at_loc' : f.relation,
+        object: normKey(f.value),
+        rawObject: f.value,
+        polarity: f.polarity === 'neg' ? -1 : 1,
+        weight: 1.0,
+        weightLabel: 'all',
+        origin: f.origin === 'public' ? 'knowledge' : f.origin === 'commonsense' ? 'commonsense' : 'session',
+        source: f.source
+      }))
 
-      const nonUniv = retrieved.facts.find(
-        f => NON_UNIVERSAL_QUANTS.has(f.quantifier) && normKey(f.value) === normKey(oText)
-      )
-      if (nonUniv) {
-        const pText = `${nonUniv.quantifier} ${nonUniv.subject} ${nonUniv.relation} ${nonUniv.value}`
+    const emitFromSolved = (solved, {kind = 'deductive', fallbackRel = 'is_a', sHint = '', oHint = ''} = {}) => {
+      if (!solved) return false
+      const dispS = solved.displaySubject || sHint || solved.subject || ''
+      const dispO = solved.displayObject || oHint || solved.object || ''
+      const scope = (solved.sources ?? []).includes('session') ? 'told' : 'public'
+      if (solved.openQuery && solved.values?.length) {
+        const valAns = solved.values[0]
+        addConc({
+          id: `wm.c${conclusions.length + 1}`,
+          kind,
+          verdict: 'value',
+          subjects: [dispS, valAns].filter(Boolean),
+          subject: dispS || valAns,
+          rel: solved.rel || fallbackRel,
+          object: valAns,
+          answer: valAns,
+          scope,
+          summary: `${dispS} ${solved.rel || fallbackRel} ${valAns}`.trim(),
+          shortAnswer: `${valAns}.`,
+          explanation: solved.steps?.length ? `${valAns} (${solved.steps.map(s => s.replace(/\s*\[[^\]]+\]$/, '')).join('; ')}).` : `${valAns}.`,
+          sources: solved.sources ?? ['session'],
+          premises: solved.steps ?? []
+        })
+        return true
+      }
+      if (solved.op === 'belief' && solved.believedLocation) {
+        const loc = solved.believedLocation
+        addConc({
+          id: `wm.c${conclusions.length + 1}`,
+          kind: 'belief',
+          verdict: solved.verdict === 'no' ? 'no' : 'value',
+          subjects: [dispS, dispO, loc].filter(Boolean),
+          subject: dispS,
+          rel: 'at_loc',
+          object: loc,
+          answer: loc,
+          scope: 'told',
+          summary: `${dispS} believe ${dispO} ${loc}`,
+          shortAnswer: `${dispS} thinks the ${dispO} is in the ${loc}.`,
+          explanation: `${dispS} thinks the ${dispO} is in the ${loc}.`,
+          sources: ['session'],
+          premises: solved.steps ?? []
+        })
+        return true
+      }
+      if (solved.verdict === 'yes' || solved.verdict === 'no' || solved.verdict === 'contradiction' || solved.verdict === 'conflict') {
+        const yn = solved.verdict === 'yes' ? 'Yes' : solved.verdict === 'no' ? 'No' : 'Those premises conflict'
+        const cleanSteps = (solved.steps ?? []).map(s => s.replace(/\s*\[[^\]]+\]$/, '')).join('; ')
+        addConc({
+          id: `wm.c${conclusions.length + 1}`,
+          kind,
+          verdict: solved.verdict,
+          subjects: [dispS, dispO].filter(Boolean),
+          subject: dispS,
+          rel: solved.rel || fallbackRel,
+          object: dispO,
+          answer: solved.verdict,
+          scope,
+          summary: `${dispS} ${solved.rel || fallbackRel} ${dispO} ${solved.verdict}`.trim(),
+          shortAnswer: `${yn}.`,
+          explanation: cleanSteps ? `${yn} — ${cleanSteps}.` : `${yn}.`,
+          sources: solved.sources ?? ['solver'],
+          premises: solved.steps ?? []
+        })
+        return true
+      }
+      if (solved.verdict === 'unknown' && solved.partial) {
+        const cleanSteps = (solved.steps ?? []).map(s => s.replace(/\s*\[[^\]]+\]$/, '')).join('; ')
         addConc({
           id: `wm.c${conclusions.length + 1}`,
           kind: 'quantifier-guard',
           verdict: 'unknown',
-          subjects: [sText, oText],
-          subject: sText,
-          rel: nonUniv.relation || 'has_prop',
-          object: oText,
+          subjects: [dispS, dispO].filter(Boolean),
+          subject: dispS,
+          rel: solved.rel || fallbackRel,
+          object: dispO,
           answer: 'unknown',
-          scope: nonUniv.origin === 'told' ? 'told' : 'public',
-          summary: `${sText} ${nonUniv.relation || 'has_prop'} ${oText} unknown ${nonUniv.quantifier}`,
-          explanation: `I don't know — the premise only says ${nonUniv.quantifier} ${nonUniv.subject}, not all.`,
-          sources: [nonUniv.origin || 'session'],
-          premises: [pText]
-        })
-        break
-      }
-
-      const solverFacts = retrieved.facts
-        .filter(f => (f.quantifier || 'all') === 'all')
-        .map(f => ({
-          subject: normKey(f.subject),
-          rel: f.relation === 'role' ? 'is_a' : f.relation,
-          object: normKey(f.value),
-          polarity: f.polarity === 'neg' ? -1 : 1,
-          weight: 1.0,
-          weightLabel: 'all',
-          origin: f.origin === 'public' ? 'knowledge' : f.origin === 'commonsense' ? 'commonsense' : 'session',
-          source: f.source
-        }))
-      const solved = solveReasonQuery(
-        emptyReasonState(),
-        {op: 'rop.check', rel: 'rel.is_a', subject: sText, object: oText},
-        {cs: kb?.commonsense, knowledgeFacts: solverFacts}
-      )
-      if (solved && (solved.verdict === 'yes' || solved.verdict === 'no')) {
-        addConc({
-          id: `wm.c${conclusions.length + 1}`,
-          kind: 'deductive',
-          verdict: solved.verdict,
-          subjects: [sText, oText],
-          subject: sText,
-          rel: solved.rel || 'is_a',
-          object: oText,
-          answer: solved.verdict,
-          scope: (solved.sources ?? []).includes('session') ? 'told' : 'public',
-          summary: `${sText} ${solved.rel || 'is_a'} ${oText} ${solved.verdict}`,
-          explanation: (solved.steps ?? []).join('; '),
-          sources: solved.sources ?? ['solver'],
+          scope,
+          summary: `${dispS} ${solved.rel || fallbackRel} ${dispO} unknown partial`.trim(),
+          explanation: cleanSteps
+            ? `I can't be sure — the premise is not universal (${cleanSteps}).`
+            : "I don't know — the premise is not universal.",
+          sources: solved.sources ?? ['session'],
           premises: solved.steps ?? []
         })
-        break
+        return true
+      }
+      return false
+    }
+
+    // 3a. Graph connectivity (`rel.connected_to`): "Can I get from Lviv to Turku?", "Is A connected to C?", "Is there a path between A and D?"
+    const hasConnPremises = activePremises.some(p => p.rel === 'connected_to')
+    if (hasConnPremises) {
+      const partClauses = extractReadingClauses(partReading)
+      let src = ''
+      let dst = ''
+      for (const cl of partClauses) {
+        const fromPP = cl.complements.find(c => c.marker === 'from')
+        const toPP = cl.complements.find(c => c.marker === 'to' || c.marker === 'with')
+        const betweenComps = cl.complements.filter(c => c.marker === 'between' || c.coordinatedWith)
+        if (fromPP && toPP) {
+          src = fromPP.text
+          dst = toPP.text
+          break
+        }
+        if (betweenComps.length >= 2) {
+          src = betweenComps[0].text
+          dst = betweenComps[1].text
+          break
+        }
+        if (cl.subjectNP && !cl.subjectNP.isFirstPerson && !cl.subjectNP.isSecondPerson && toPP) {
+          src = cl.subjectNP.rawText
+          dst = toPP.text
+          break
+        }
+      }
+      if (src && dst) {
+        const solvedConn = solveReasonQuery(
+          rs,
+          {op: 'rop.check', rel: 'rel.connected_to', subject: src, object: dst},
+          {cs: kb?.commonsense, knowledgeFacts: solverFacts, sessionState: rawSessionState}
+        )
+        if (solvedConn.verdict === 'unknown' && !solvedConn.partial) {
+          addConc({
+            id: `wm.c${conclusions.length + 1}`,
+            kind: 'graph-connectivity',
+            verdict: 'unknown',
+            subjects: [src, dst],
+            subject: solvedConn.displaySubject || src,
+            rel: 'connected_to',
+            object: solvedConn.displayObject || dst,
+            answer: 'unknown',
+            scope: 'told',
+            summary: `${src} connected_to ${dst} unknown`,
+            explanation: `I don't have enough evidence to tell whether there is a path between ${solvedConn.displaySubject || src} and ${solvedConn.displayObject || dst}.`,
+            sources: ['session'],
+            premises: []
+          })
+        } else {
+          emitFromSolved(solvedConn, {kind: 'graph-connectivity', fallbackRel: 'connected_to', sHint: src, oHint: dst})
+        }
+      }
+    }
+
+    // 3b. Qualitative KB Inverse Comparatives ("Hugo is older than Maelle. Who is younger?", "Is C shorter than A?")
+    const hasQualCompPremises = activePremises.some(p => ['more_than', 'less_than', 'before', 'after'].includes(p.rel))
+    if (conclusions.length === 0 && hasQualCompPremises) {
+      let askedComp = null
+      for (const w of lowWords) {
+        const ax = lookupComparativeAxis(w)
+        if (ax && ax.primaryAxis !== w && ax.primaryAxis !== 'degree') {
+          askedComp = w
+          break
+        }
+      }
+      if (askedComp) {
+        if (hasWhWord && thanIdx < 0) {
+          const solvedWhComp = solveReasonQuery(
+            rs,
+            {op: 'rop.check', rel: 'rel.more_than', subject: '', object: '', prop: askedComp},
+            {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState, readingWords: words}
+          )
+          emitFromSolved(solvedWhComp, {kind: 'qualitative-comparative', fallbackRel: 'more_than'})
+        } else if (!hasWhWord && thanIdx > 0) {
+          const beforeThan = words.slice(0, thanIdx).filter(w => !CLOSED_CLASS_WORDS.has(normKey(w)) && normKey(w) !== askedComp)
+          const afterThan = words.slice(thanIdx + 1).filter(w => !CLOSED_CLASS_WORDS.has(normKey(w)) && w !== '?')
+          if (beforeThan.length && afterThan.length) {
+            const sComp = beforeThan.join(' ')
+            const oComp = afterThan.join(' ')
+            const solvedPolComp = solveReasonQuery(
+              rs,
+              {op: 'rop.check', rel: 'rel.more_than', subject: sComp, object: oComp, prop: askedComp},
+              {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: false, sessionState: rawSessionState}
+            )
+            emitFromSolved(solvedPolComp, {kind: 'qualitative-comparative', fallbackRel: 'more_than', sHint: sComp, oHint: oComp})
+          }
+        }
+      }
+    }
+
+    // 3c. False-belief & Temporal location (`believe` scope, `moves_to`, `at_loc`)
+    const hasLocOrBeliefPremises = activePremises.some(p => ['at_loc', 'moves_to', 'holds_at', 'sees', 'told'].includes(p.rel))
+    if (conclusions.length === 0 && hasLocOrBeliefPremises) {
+      const asksBelief = lowWords.some(w => ['think', 'thinks', 'believe', 'believes', 'look'].includes(w)) || rs.scope?.mode === 'believe'
+      if (asksBelief && lowWords.includes('where')) {
+        const agentPrem = activePremises.find(p => p.rel === 'sees' || p.rel === 'told' || p.scope?.agent)
+        const agent = rs.scope?.agent || agentPrem?.rawSubject || agentPrem?.scope?.agent || ''
+        const movedPrem = activePremises.find(p => ['moves_to', 'at_loc'].includes(p.rel))
+        if (agent && movedPrem) {
+          const belRs = {...rs, scope: {mode: 'believe', agent, anchor: null}}
+          const solvedBel = solveReasonQuery(
+            belRs,
+            {op: 'rop.belief', rel: 'rel.at_loc', subject: movedPrem.rawSubject || movedPrem.subject},
+            {cs: kb?.commonsense, sessionState: rawSessionState}
+          )
+          emitFromSolved(solvedBel, {kind: 'belief', fallbackRel: 'at_loc', sHint: agent, oHint: movedPrem.rawSubject || movedPrem.subject})
+        }
+      } else if (lowWords[0] === 'where') {
+        for (const cl of extractReadingClauses(partReading)) {
+          const targetNominal =
+            (cl.subjectNP && !WH_WORDS.has(normKey(cl.subjectNP.rawText)) ? cl.subjectNP.rawText : '') ||
+            cl.complements.find(c => !WH_WORDS.has(normKey(c.text)))?.text ||
+            ''
+          const cleanT = stripLeadingArticles(targetNominal)
+          if (cleanT) {
+            const solvedLoc = solveReasonQuery(
+              rs,
+              {op: 'rop.temporal', rel: 'rel.at_loc', subject: cleanT},
+              {cs: kb?.commonsense, knowledgeFacts: solverFacts, isWhQuestion: true, sessionState: rawSessionState}
+            )
+            if (emitFromSolved(solvedLoc, {kind: 'location', fallbackRel: 'at_loc', sHint: cleanT})) break
+          }
+        }
+      }
+    }
+
+    // 3d. Polar deductive & non-universal quantifier checks (`is_a`, `has_prop`, `capable_of`, `has_part`, `at_loc`, `made_of`, `used_for`)
+    if (conclusions.length === 0 && (retrieved.facts?.length || activePremises.length)) {
+      for (const rows of Array.isArray(partReading) ? partReading : []) {
+        const order = rows?.sourceOrder ?? []
+        const chunks = rows?.chunks ?? []
+        const qVerb = chunks.find(c => c.kind === 'verb' && c.form === 'interrogative')
+        if (!qVerb) continue
+        const subjC = chunks.find(c => c.kind === 'nominal' && c.verb === qVerb.id && c.role === 'subject')
+        const compC = chunks.find(
+          c =>
+            (c.kind === 'nominal' && c.verb === qVerb.id && c.role !== 'subject') ||
+            (c.kind === 'modifier' && c.verb === qVerb.id)
+        )
+        const sText = subjC
+          ? (subjC.parts ?? []).map(i => order[i]?.value ?? '').join(' ').replace(/^(?:the|a|an)\s+/i, '').trim()
+          : ''
+        const vWords = (qVerb.parts ?? []).map(i => normKey(order[i]?.value)).filter(Boolean)
+        const vHead = lemmaOf(vWords.at(-1) || '')
+        const hasAuxCan = lowWords[0] === 'can' || chunks.some(c => c.kind === 'auxiliary' && c.verb === qVerb.id && normKey(order[c.parts?.[0]]?.value) === 'can')
+        let oText = compC
+          ? (compC.parts ?? []).map(i => order[i]?.value ?? '').join(' ').replace(/^(?:the|a|an)\s+/i, '').trim()
+          : hasAuxCan && vHead && vHead !== 'be'
+            ? vHead
+            : ''
+        if (!sText || !oText || CLOSED_CLASS_WORDS.has(normKey(sText))) continue
+
+        const nonUniv = (retrieved.facts ?? []).find(
+          f => NON_UNIVERSAL_QUANTS.has(f.quantifier) && normKey(f.value) === normKey(oText)
+        )
+        if (nonUniv) {
+          const pText = `${nonUniv.quantifier} ${nonUniv.subject} ${nonUniv.relation} ${nonUniv.value}`
+          addConc({
+            id: `wm.c${conclusions.length + 1}`,
+            kind: 'quantifier-guard',
+            verdict: 'unknown',
+            subjects: [sText, oText],
+            subject: sText,
+            rel: nonUniv.relation || 'has_prop',
+            object: oText,
+            answer: 'unknown',
+            scope: nonUniv.origin === 'told' ? 'told' : 'public',
+            summary: `${sText} ${nonUniv.relation || 'has_prop'} ${oText} unknown ${nonUniv.quantifier}`,
+            explanation: `I don't know — the premise only says ${nonUniv.quantifier} ${nonUniv.subject}, not all.`,
+            sources: [nonUniv.origin || 'session'],
+            premises: [pText]
+          })
+          break
+        }
+
+        const candidateRels = hasAuxCan
+          ? ['rel.capable_of']
+          : compC?.marker === 'in' || compC?.marker === 'at' || compC?.marker === 'on'
+            ? ['rel.at_loc']
+            : vHead === 'have'
+              ? ['rel.has_part', 'rel.has_prop']
+              : compC?.kind === 'modifier'
+                ? ['rel.has_prop', 'rel.is_a']
+                : ['rel.is_a', 'rel.has_prop']
+
+        let matched = false
+        for (const relTry of candidateRels) {
+          const solved = solveReasonQuery(
+            rs,
+            {op: relTry === 'rel.at_loc' ? 'rop.temporal' : 'rop.check', rel: relTry, subject: sText, object: oText},
+            {cs: kb?.commonsense, knowledgeFacts: solverFacts, sessionState: rawSessionState}
+          )
+          if (emitFromSolved(solved, {kind: 'deductive', fallbackRel: relTry.slice(4), sHint: sText, oHint: oText})) {
+            matched = true
+            break
+          }
+        }
+        if (matched) break
       }
     }
   }
@@ -1184,7 +1647,7 @@ export async function buildWorkingMemory({
   kb = null,
   enableDeduction = true
 } = {}) {
-  const sessionCtx = retrieveFromSession(sessionState, history, partReading)
+  const sessionCtx = retrieveFromSession(sessionState, history, partReading, kb)
   let wm = await retrieveFacts(sessionCtx, kb, partReading)
   let round = 0
   const unresolved = []
@@ -1209,12 +1672,23 @@ export async function buildWorkingMemory({
   const orderedOffers = deterministicSortAndAssignIds(wm.offers ?? [], 'wm.offer', offerSemanticKey, partSalt)
   const orderedFacts = deterministicSortAndAssignIds(wm.facts ?? [], 'wm.f', factSemanticKey, partSalt)
 
+  // Explicit bidirectional mapping between temporary per-part `@wm.offer*` refs and stable `sessionState` `offerId`s (Astra §2)
+  const offerIdByWmRef = {}
+  const wmRefByOfferId = {}
+  for (const off of orderedOffers) {
+    const stableId = off.offerId || off.id
+    offerIdByWmRef[off.id] = stableId
+    wmRefByOfferId[stableId] = off.id
+  }
+
   wm = {
     ...wm,
     conclusions: orderedConclusions,
     nothings: orderedNothings,
     doubts: orderedDoubts,
     offers: orderedOffers,
+    offerIdByWmRef: Object.freeze(offerIdByWmRef),
+    wmRefByOfferId: Object.freeze(wmRefByOfferId),
     facts: orderedFacts
   }
 

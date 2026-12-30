@@ -209,7 +209,8 @@ test('Opus §1.3: VSA encoding is 100% invariant to raw turnIndex and independen
 test('Astra §4 & §5: silent STOP is unanswered (never fake abstention), no bare nothings[0] hijack, 8 calls + 9th STOP, clarification openQuestion, and 16-piece WordPiece sum=1.0', async () => {
   const {config, reader, kb} = await loadRealEnv()
 
-  // 1. Silent STOP returns replyText === "" & replyStatus === "unanswered", and harness grades expectAbstain as FALSE
+  // 1. Empty policy STOP returns non-silent "I'm not sure what you mean." with policyEmptyStop===true & replyStatus==="unanswered",
+  //    and harness grades expectAbstain as FALSE (Opus Review 13 §3.3 + Astra Review 12 §4)
   const silentPolicy = {
     mode: 'vsaLLM',
     untrained: false,
@@ -222,7 +223,8 @@ test('Astra §4 & §5: silent STOP is unanswered (never fake abstention), no bar
     kb,
     config
   })
-  assert.equal(silentRes.replyText, '')
+  assert.equal(silentRes.replyText, "I'm not sure what you mean.")
+  assert.equal(silentRes.exchange.policyEmptyStop, true)
   assert.equal(silentRes.exchange.replyStatus, 'unanswered')
   const grade = gradeTurnOutcome(silentRes.exchange, {expectAbstain: true})
   assert.equal(grade.appropriateAbstention, false, 'Silent STOP must NEVER score as appropriateAbstention')

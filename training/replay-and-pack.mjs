@@ -600,6 +600,7 @@ export async function replayConversation(
           turnIndex
         })
         currentState = stepUpdate.nextState
+        reasonState = currentState.reasonState
         turnPriorValues.push(...stepUpdate.priorValues)
 
         executedCalls.push(bound.call)

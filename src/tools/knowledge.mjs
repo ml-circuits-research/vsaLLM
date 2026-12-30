@@ -2,7 +2,10 @@
 // Executes `tool.knowledge-find` and `tool.knowledge-get` against `knowledgeBase` with
 // genuine `found` / `miss` / `ambiguous` / `pending` outcomes and Explanatory Coverage guard.
 
-import {CLOSED_CLASS_WORDS} from '../kb/grammar.mjs'
+import {CLOSED_CLASS_WORDS, WH_WORDS} from '../kb/grammar.mjs'
+import {extractReadingClauses} from '../cognitive/reading.mjs'
+
+const NO_RELATION_ABSTENTION = "I don't know — I don't have information about that."
 
 function isFunctionWordOnly(term) {
   const parts = String(term ?? '')
@@ -14,7 +17,27 @@ function isFunctionWordOnly(term) {
   return !parts.length || parts.every(p => CLOSED_CLASS_WORDS.has(p))
 }
 
-export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumber, batchStore}) {
+function readingQuestionContext(reading) {
+  const words = []
+  let isQuestion = false
+  for (const rows of Array.isArray(reading) ? reading : []) {
+    for (const o of rows?.sourceOrder ?? []) {
+      if (o?.value) {
+        words.push(String(o.value))
+        if (o.ask || o.value === '?' || WH_WORDS.has(String(o.value).toLowerCase())) isQuestion = true
+      }
+    }
+    if ((rows?.chunks ?? []).some(c => c?.kind === 'verb' && c.form === 'interrogative')) isQuestion = true
+  }
+  const clauses = extractReadingClauses(reading)
+  const isFirstPersonEpisodic =
+    isQuestion &&
+    clauses.length > 0 &&
+    clauses.every(cl => Boolean(cl.subjectNP?.isFirstPerson))
+  return {words, isQuestion, isFirstPersonEpisodic}
+}
+
+export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumber, batchStore, reading = []}) {
   const query = resolveWireText(call.args?.query).trim()
   const source = String(call.args?.source ?? 'knowledge.general')
 
@@ -23,6 +46,24 @@ export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumbe
       status: 'rejected',
       reason: 'empty-or-function-word-query',
       origin: 'tool.knowledge-find'
+    }
+  }
+
+  const qCtx = readingQuestionContext(reading)
+  if (qCtx.isFirstPersonEpisodic) {
+    const batchId = `batch.t${stepNumber}`
+    const stored = {status: 'miss', total: 0, matched: '', records: [], query, source, batchId, episodicBlocked: true}
+    batchStore.set(batchId, stored)
+    batchStore.set(`batch.${stepNumber}`, stored)
+    return {
+      status: 'miss',
+      count: 0,
+      total: 0,
+      batchId,
+      query,
+      source,
+      origin: 'tool.knowledge-find',
+      reply: NO_RELATION_ABSTENTION
     }
   }
 
@@ -69,7 +110,7 @@ export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumbe
   }
 }
 
-export function executeKnowledgeGet(call, {kb, batchStore}) {
+export function executeKnowledgeGet(call, {kb, batchStore, reading = [], sessionState = null}) {
   const batchRef = String(call.args?.batch ?? '')
   const field = String(call.args?.field ?? 'kb.other')
   const direction = String(call.args?.direction ?? 'direction.out')
@@ -94,6 +135,28 @@ export function executeKnowledgeGet(call, {kb, batchStore}) {
     }
   }
 
+  // Relation Guard (Opus §3.7): never answer or report a specific unrelated relation (such as `currency`)
+  // when the question is a 1st-person episodic question ("What did I cook last night?") or no KB relation fits!
+  const qCtx = readingQuestionContext(reading)
+  const focusMatchesField = sessionState?.knowledgeFocus?.field === field
+  const relationMatchesQuestion =
+    !qCtx.words.length ||
+    focusMatchesField ||
+    (kb.questionMatchesKbField ? kb.questionMatchesKbField(field, qCtx.words) : true)
+
+  if (batch.episodicBlocked || qCtx.isFirstPersonEpisodic || (qCtx.isQuestion && !relationMatchesQuestion)) {
+    return {
+      status: 'miss',
+      count: 0,
+      items: [],
+      field,
+      subject: batch.query,
+      reason: 'no-matching-kb-relation',
+      origin: 'tool.knowledge-get',
+      reply: NO_RELATION_ABSTENTION
+    }
+  }
+
   const out = kb.get(batch, field, direction)
   if (out.status === 'ambiguous') {
     return {
@@ -108,6 +171,10 @@ export function executeKnowledgeGet(call, {kb, batchStore}) {
     }
   }
   if (out.status !== 'found' || !out.values?.length) {
+    const cleanReply =
+      field === 'kb.other' || !relationMatchesQuestion
+        ? NO_RELATION_ABSTENTION
+        : `I couldn't find ${field.replace(/^kb\./, '')} for “${batch.query}” in my records.`
     return {
       status: 'miss',
       count: 0,
@@ -115,7 +182,7 @@ export function executeKnowledgeGet(call, {kb, batchStore}) {
       field,
       subject: batch.query,
       origin: 'tool.knowledge-get',
-      reply: `I couldn't find ${field.replace(/^kb\./, '')} for “${batch.query}” in my records.`
+      reply: cleanReply
     }
   }
 

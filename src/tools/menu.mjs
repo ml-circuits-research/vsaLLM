@@ -41,7 +41,7 @@ export const REASON_RELS = Object.freeze([
   'is_a', 'has_prop', 'has_part', 'capable_of', 'at_loc', 'made_of', 'used_for',
   'causes', 'same_as', 'antonym_of', 'implies', 'before', 'after', 'during',
   'until', 'moves_to', 'holds_at', 'sees', 'told', 'requires', 'either_or',
-  'more_than', 'less_than'
+  'more_than', 'less_than', 'connected_to'
 ])
 
 export const REASON_MODALITIES = Object.freeze([
@@ -75,7 +75,10 @@ export const CORRECTION_KINDS = Object.freeze(['swap_recent', 'replace', 'retrac
 export const CONFIRM_DECISIONS = Object.freeze(['accept', 'reject'])
 
 // Conversation-local session fact predicates (zero personality trait axes!).
-const EXTRA_SESSION_FIELDS = ['stay', 'duration', 'schedule', 'event', 'quantity', 'happiness', 'preference', 'location']
+const EXTRA_SESSION_FIELDS = [
+  'stay', 'duration', 'schedule', 'day', 'time', 'event',
+  'quantity', 'money', 'happiness', 'preference', 'location', 'place'
+]
 
 const entryValue = x => (typeof x === 'string' ? x : x.value)
 

@@ -4,8 +4,18 @@
 // Browser-bundleable: zero node: imports, zero diagram/proof-graph logic.
 
 import {canonicalTerm, termForms, normalizeTerm, emptyCommonsense} from '../kb/commonsense.mjs'
-import {parseQuantityPhrase, parseNumberToken, convertQuantity, humanizeQuantity, humanizeNumber} from '../kb/units.mjs'
-import {ANAPHOR_WORDS} from '../kb/grammar.mjs'
+import {
+  parseQuantityPhrase,
+  parseNumberToken,
+  parseClockTime,
+  formatClockMinutes,
+  convertQuantity,
+  humanizeQuantity,
+  humanizeNumber
+} from '../kb/units.mjs'
+import {lookupComparativeAxis} from '../kb/lexicon.mjs'
+import {ANAPHOR_WORDS, WH_WORDS} from '../kb/grammar.mjs'
+import {projectFactsAsPremises} from './session-facts.mjs'
 
 export const WEIGHT_VALUES = Object.freeze({
   all: 1.0,
@@ -35,17 +45,6 @@ const MUTUAL_EXCLUSION_GROUPS = Object.freeze([
   new Set(['full', 'empty']),
   new Set(['red', 'blue', 'green', 'yellow', 'orange', 'purple', 'pink', 'brown', 'black', 'white', 'grey', 'gray'])
 ])
-const COMP_AXES = [
-  ['height', ['tall', 'taller', 'tallest'], ['short', 'shorter', 'shortest']],
-  ['length', ['long', 'longer', 'longest'], ['brief', 'briefer']],
-  ['age', ['old', 'older', 'oldest'], ['young', 'younger', 'youngest']],
-  ['size', ['large', 'larger', 'largest', 'big', 'bigger', 'biggest'], ['small', 'smaller', 'smallest', 'tiny', 'tinier']],
-  ['weight', ['heavy', 'heavier', 'heaviest'], ['light', 'lighter', 'lightest']],
-  ['speed', ['fast', 'faster', 'fastest', 'quick', 'quicker', 'quickest'], ['slow', 'slower', 'slowest']],
-  ['time', ['early', 'earlier', 'earliest'], ['late', 'later', 'latest']],
-  ['temperature', ['hot', 'hotter', 'hottest', 'warm', 'warmer', 'warmest'], ['cold', 'colder', 'coldest', 'cool', 'cooler']],
-  ['cost', ['expensive', 'costly', 'costlier'], ['cheap', 'cheaper', 'cheapest']]
-]
 
 const stripPrefix = (val, prefix) => {
   const s = String(val ?? '')
@@ -114,15 +113,15 @@ function parseWeight(weightArg, rawObj = '') {
 
 function canonicalComparative(rawProp, rel = 'more_than') {
   const clean = normalizeTerm(rawProp ?? '')
-  const isLess = stripPrefix(rel, 'rel.') === 'less_than'
-  if (clean) {
-    for (const [axis, posList, negList] of COMP_AXES) {
-      if (posList.includes(clean)) return {axis, sign: isLess ? -1 : 1, label: clean}
-      if (negList.includes(clean)) return {axis, sign: isLess ? 1 : -1, label: clean}
-    }
-    return {axis: clean.length > 3 && clean.endsWith('er') ? clean.slice(0, -2) : clean, sign: isLess ? -1 : 1, label: clean}
+  const info = lookupComparativeAxis(clean, rel)
+  return {
+    axis: info.primaryAxis,
+    axes: info.axes,
+    sign: info.sign,
+    signByAxis: info.signByAxis,
+    label: info.label || clean,
+    inverse: info.inverse
   }
-  return {axis: 'degree', sign: isLess ? -1 : 1, label: ''}
 }
 
 function premiseKeyOf(p) {
@@ -152,12 +151,17 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
   const rs = ensureReasonState(reasonState)
   const rel = stripPrefix(args.rel, 'rel.')
   const mod = normalizeModality(args.polarity)
-  const rawSubj = String(args.subject ?? '').trim()
+  let rawSubj = String(args.subject ?? '').trim()
   const rawObj = String(args.object ?? '').trim()
   const rawProp = String(args.prop ?? '').trim()
-  const weightInfo = parseWeight(args.weight, rawObj)
-  const subject = canonicalTerm(rawSubj, cs?.terms)
-  const object = canonicalTerm(rawObj, cs?.terms)
+  if (ANAPHOR_WORDS.has(rawSubj.toLowerCase()) && rs.lastSubject) {
+    rawSubj = rs.lastSubject
+  }
+  const cleanSubjDisplay = rawSubj.replace(/^(?:the|a|an)\s+/i, '').trim() || rawSubj
+  const cleanObjDisplay = rawObj.replace(/^(?:the|a|an|to|with)\s+/i, '').trim() || rawObj
+  const weightInfo = parseWeight(args.weight, cleanObjDisplay)
+  const subject = canonicalTerm(cleanSubjDisplay, cs?.terms)
+  const object = canonicalTerm(cleanObjDisplay, cs?.terms)
   if (!subject || !object) return {reason: rs, added: false, duplicate: false}
 
   const comp = rel === 'more_than' || rel === 'less_than' ? canonicalComparative(rawProp, rel) : null
@@ -174,11 +178,17 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
     weight: weightInfo.value,
     weightLabel: weightInfo.label,
     subject,
-    rawSubject: rawSubj,
+    rawSubject: cleanSubjDisplay,
     object,
-    rawObject: rawObj,
+    rawObject: cleanObjDisplay,
     ...(comp
-      ? {prop: comp.label || rawProp, compAxis: comp.axis, compDir: comp.sign}
+      ? {
+          prop: comp.label || rawProp,
+          compAxis: comp.axis,
+          compAxes: comp.axes,
+          compDir: comp.sign,
+          compSignByAxis: comp.signByAxis
+        }
       : rawProp
         ? {prop: canonicalTerm(rawProp, cs?.terms) || rawProp}
         : {}),
@@ -194,12 +204,12 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
     return {reason: rs, added: false, premise, duplicate: true}
   }
   let basePremises = rs.premises
-  if (polarity > 0 && scope.mode === 'world' && (rel === 'made_of' || rel === 'at_loc')) {
+  if (polarity > 0 && scope.mode === 'world' && (rel === 'made_of' || rel === 'at_loc' || rel === 'holds_at')) {
     basePremises = basePremises.filter(
       p => !(p.turn < premise.turn && p.polarity > 0 && p.scope?.mode === 'world' && p.rel === rel && p.subject === subject)
     )
   }
-  const nextSubj = !ANAPHOR_WORDS.has(rawSubj.toLowerCase()) ? rawSubj : rs.lastSubject
+  const nextSubj = !ANAPHOR_WORDS.has(cleanSubjDisplay.toLowerCase()) ? cleanSubjDisplay : rs.lastSubject
   return {
     reason: {
       ...rs,
@@ -285,29 +295,51 @@ function mutuallyExclusive(a, b, cs) {
   return cs.antonymsOf(a).includes(b) || cs.areDisjoint(a, b)
 }
 
+// Preserve told entity casing ("Hugo", "Turku", "Maelle") across solver steps and verdicts!
+function resolveDisplayTerm(canon, rawFallback = '', facts = null, cs = null) {
+  const rawClean = String(rawFallback ?? '').replace(/^(?:the|a|an)\s+/i, '').trim()
+  if (rawClean && /[A-Z]/.test(rawClean) && !WH_WORDS.has(rawClean.toLowerCase())) {
+    return rawClean
+  }
+  for (const e of facts?.sessionFacts ?? []) {
+    if (e.rawSubject && /[A-Z]/.test(e.rawSubject) && sameTerm(e.subject, canon, cs)) {
+      return e.rawSubject.replace(/^(?:the|a|an)\s+/i, '').trim()
+    }
+    if (e.rawObject && /[A-Z]/.test(e.rawObject) && sameTerm(e.object, canon, cs)) {
+      return e.rawObject.replace(/^(?:the|a|an)\s+/i, '').trim()
+    }
+  }
+  return rawClean || canon || ''
+}
+
 function edgeText(f) {
   const neg = f.polarity < 0
   const rel = f.rel
-  const s = f.subject
-  const o = f.object
+  const s = f.rawSubject || f.subject
+  const o = f.rawObject || f.object
   const tag = `[${f.origin === 'commonsense' ? f.source || 'commonsense' : f.origin}]`
   if (f.deontic === 'must') return `${s} must ${o} ${tag}`
   if (f.deontic === 'may') return `${s} may ${o} ${tag}`
   if (f.deontic === 'must_not') return `${s} must not ${o} ${tag}`
   if (rel === 'is_a') {
     if (!neg && NON_UNIVERSAL_WEIGHTS.has(f.weightLabel)) {
-      return `${f.weightLabel} ${f.rawSubject || s} are ${f.rawObject || o} ${tag}`
+      return `${f.weightLabel} ${s} are ${o} ${tag}`
     }
     return neg ? `${s} is not a ${o} ${tag}` : `${s} is a ${o} ${tag}`
   }
   if (rel === 'capable_of') return neg ? `${s} cannot ${o} ${tag}` : `${s} can ${o} ${tag}`
   if (rel === 'has_prop') {
-    if (!neg && NON_UNIVERSAL_WEIGHTS.has(f.weightLabel)) return `${f.weightLabel} ${f.rawSubject || s} are ${o} ${tag}`
+    if (!neg && NON_UNIVERSAL_WEIGHTS.has(f.weightLabel)) return `${f.weightLabel} ${s} are ${o} ${tag}`
     return neg ? `${s} is not ${o} ${tag}` : `${s} is ${o} ${tag}`
   }
   if (rel === 'has_part') return neg ? `${s} lacks ${o} ${tag}` : `${s} has ${o} ${tag}`
   if (rel === 'at_loc') return neg ? `${s} is not in ${o} ${tag}` : `${s} is in ${o} ${tag}`
   if (rel === 'made_of') return neg ? `${s} is not made of ${o} ${tag}` : `${s} is made of ${o} ${tag}`
+  if (rel === 'used_for') return neg ? `${s} is not used for ${o} ${tag}` : `${s} is used for ${o} ${tag}`
+  if (rel === 'connected_to') return neg ? `${s} is not connected to ${o} ${tag}` : `${s} is connected to ${o} ${tag}`
+  if (rel === 'same_as') return `${s} is ${o} ${tag}`
+  if (rel === 'causes') return neg ? `${s} does not cause ${o} ${tag}` : `${s} causes ${o} ${tag}`
+  if (rel === 'requires') return `${s} requires ${o} ${tag}`
   if (rel === 'moves_to') return `${s} moves to ${o} ${tag}`
   if (rel === 'holds_at') return `${s} is at ${o} ${tag}`
   if (rel === 'before') return `${s} is before ${o} ${tag}`
@@ -316,16 +348,28 @@ function edgeText(f) {
     const word = f.prop ? `${f.prop} than` : rel === 'less_than' ? 'less than' : 'more than'
     return neg ? `${s} is not ${word} ${o} ${tag}` : `${s} is ${word} ${o} ${tag}`
   }
-  return `${s} ${neg ? 'not ' : ''}${rel} ${o} ${tag}`
+  return `${s} ${neg ? 'is not related to ' : 'relates to '}${o} ${tag}`
 }
 
 const isUniversalEdge = e =>
   !NON_UNIVERSAL_WEIGHTS.has(e.weightLabel) &&
+  e.alethic !== 'may' &&
+  e.deontic !== 'may' &&
   ((e.weight ?? 1.0) >= 1.0 || (e.origin === 'commonsense' && !e.isDefault && (e.weight ?? 0) >= 0.8))
 
-function collectFacts(reasonState, knowledgeFacts, cs) {
+function collectFacts(reasonState, knowledgeFacts, cs, sessionState = null) {
   const rs = ensureReasonState(reasonState)
-  const sessionFacts = rs.premises
+  const activePremises = rs.premises.filter(p => p && !p.retracted)
+  const projectedSession = sessionState ? projectFactsAsPremises(sessionState) : []
+  const seenKeys = new Set(activePremises.map(p => `${p.rel}|${p.subject}|${p.object}|${p.polarity}`))
+  const mergedSessionFacts = [...activePremises]
+  for (const pf of projectedSession) {
+    const k = `${pf.rel}|${pf.subject}|${pf.object}|${pf.polarity}`
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k)
+      mergedSessionFacts.push(pf)
+    }
+  }
   const kbFacts = [
     ...(Array.isArray(knowledgeFacts) ? knowledgeFacts : []),
     ...rs.kb.flatMap(k => (k.triples ?? []).map(t => ({...t, origin: 'knowledge', scope: {mode: 'world'}})))
@@ -347,7 +391,7 @@ function collectFacts(reasonState, knowledgeFacts, cs) {
     }
     return out
   }
-  return {sessionFacts, kbFacts, csFacts}
+  return {sessionFacts: mergedSessionFacts, kbFacts, csFacts}
 }
 
 function getAncestors(subject, facts, cs, maxDepth = 6) {
@@ -594,26 +638,277 @@ function solveBelief(subject, rel, object, reasonState, facts, cs) {
   }
 }
 
-function solveComparative(subject, rel, object, prop, facts, cs) {
+// Transitive graph connectivity solver (`rel.connected_to` — Opus §3.6).
+function solveConnected(subject, rel, object, facts, cs) {
   const s = canonicalTerm(subject, cs?.terms)
   const o = canonicalTerm(object, cs?.terms)
-  const compEdges = facts.sessionFacts.filter(f => (f.rel === 'more_than' || f.rel === 'less_than') && f.polarity > 0)
-  if (!s || !o || !compEdges.length) return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, steps: [], sources: []}
+  const dispS = resolveDisplayTerm(s, subject, facts, cs)
+  const dispO = resolveDisplayTerm(o, object, facts, cs)
+  const connEdges = facts.sessionFacts.filter(f => f.rel === 'connected_to' && f.scope?.mode !== 'believe')
+
+  if (!s || !o || !connEdges.length) {
+    return {
+      verdict: 'unknown',
+      polarity: 0,
+      op: 'check',
+      rel: 'connected_to',
+      subject: s,
+      object: o,
+      displaySubject: dispS,
+      displayObject: dispO,
+      steps: [],
+      sources: []
+    }
+  }
+
+  const graphNodes = new Set()
+  const certainAdj = new Map()
+  const uncertainAdj = new Map()
+  const blockedDirect = new Set()
+
+  const addAdj = (map, u, v, edge) => {
+    if (!map.has(u)) map.set(u, [])
+    map.get(u).push({to: v, edge})
+  }
+
+  for (const e of connEdges) {
+    graphNodes.add(e.subject)
+    graphNodes.add(e.object)
+    const isDirected = e.prop === 'directed' || e.prop === 'one_way'
+    if (e.polarity < 0) {
+      blockedDirect.add(`${e.subject}|${e.object}`)
+      if (!isDirected) blockedDirect.add(`${e.object}|${e.subject}`)
+      continue
+    }
+    const targetMap = isUniversalEdge(e) ? certainAdj : uncertainAdj
+    addAdj(targetMap, e.subject, e.object, e)
+    if (!isDirected) addAdj(targetMap, e.object, e.subject, e)
+  }
+
+  const bfs = includeUncertain => {
+    const q = [{node: s, nodes: [s], edges: []}]
+    const seen = new Set([s])
+    while (q.length) {
+      const cur = q.shift()
+      if (cur.node === o && cur.edges.length > 0) return cur
+      const neighbors = [
+        ...(certainAdj.get(cur.node) ?? []),
+        ...(includeUncertain ? uncertainAdj.get(cur.node) ?? [] : [])
+      ]
+      for (const {to, edge} of neighbors) {
+        if (blockedDirect.has(`${cur.node}|${to}`)) continue
+        if (!seen.has(to)) {
+          seen.add(to)
+          q.push({node: to, nodes: [...cur.nodes, to], edges: [...cur.edges, edge]})
+        }
+      }
+    }
+    return null
+  }
+
+  if (sameTerm(s, o, cs) && graphNodes.has(s)) {
+    return {
+      verdict: 'yes',
+      polarity: 1,
+      op: 'check',
+      rel: 'connected_to',
+      subject: s,
+      object: o,
+      displaySubject: dispS,
+      displayObject: dispO,
+      pathNodes: [dispS],
+      steps: [],
+      sources: ['session']
+    }
+  }
+
+  const certainPath = bfs(false)
+  if (certainPath) {
+    const pathNodes = certainPath.nodes.map(n => resolveDisplayTerm(n, '', facts, cs))
+    return {
+      verdict: 'yes',
+      polarity: 1,
+      op: 'check',
+      rel: 'connected_to',
+      subject: s,
+      object: o,
+      displaySubject: dispS,
+      displayObject: dispO,
+      pathNodes,
+      steps: certainPath.edges.map(edgeText),
+      sources: ['session']
+    }
+  }
+
+  const maybePath = bfs(true)
+  if (maybePath) {
+    return {
+      verdict: 'unknown',
+      partial: true,
+      polarity: 0,
+      op: 'check',
+      rel: 'connected_to',
+      subject: s,
+      object: o,
+      displaySubject: dispS,
+      displayObject: dispO,
+      steps: maybePath.edges.map(edgeText),
+      sources: ['session']
+    }
+  }
+
+  // If either endpoint was never mentioned in the graph at all, reachability is genuinely unknown!
+  if (!graphNodes.has(s) || !graphNodes.has(o)) {
+    return {
+      verdict: 'unknown',
+      polarity: 0,
+      op: 'check',
+      rel: 'connected_to',
+      subject: s,
+      object: o,
+      displaySubject: dispS,
+      displayObject: dispO,
+      steps: [],
+      sources: ['session']
+    }
+  }
+
+  // Both endpoints are stated nodes in the graph and lie in disconnected components (or are explicitly disconnected)
+  const negStep = connEdges.find(
+    e => e.polarity < 0 && ((e.subject === s && e.object === o) || (e.subject === o && e.object === s))
+  )
+  return {
+    verdict: 'no',
+    polarity: -1,
+    op: 'check',
+    rel: 'connected_to',
+    subject: s,
+    object: o,
+    displaySubject: dispS,
+    displayObject: dispO,
+    steps: negStep ? [edgeText(negStep)] : connEdges.slice(0, 4).map(edgeText),
+    sources: ['session']
+  }
+}
+
+function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = false) {
+  const rawSubjLow = normalizeTerm(subject)
+  const rawObjLow = normalizeTerm(object)
+  const subjIsWh = !rawSubjLow || WH_WORDS.has(rawSubjLow)
+  const objIsWh = !rawObjLow || WH_WORDS.has(rawObjLow)
+  const s = subjIsWh ? '' : canonicalTerm(subject, cs?.terms)
+  const o = objIsWh ? '' : canonicalTerm(object, cs?.terms)
+  const dispS = s ? resolveDisplayTerm(s, subject, facts, cs) : ''
+  const dispO = o ? resolveDisplayTerm(o, object, facts, cs) : ''
+
+  // Include temporal `before`/`after` edges when comparative axis is `time` (`earlier`/`later`/`before`/`after`)
+  const compEdges = facts.sessionFacts.filter(
+    f => (f.rel === 'more_than' || f.rel === 'less_than' || f.rel === 'before' || f.rel === 'after') && f.polarity > 0
+  )
+  if (!compEdges.length) {
+    return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: []}
+  }
+
   let qComp = canonicalComparative(prop, rel)
   if (!prop) {
-    const axes = [...new Set(compEdges.map(e => e.compAxis ?? 'degree'))]
-    if (axes.length === 1) qComp = {...qComp, axis: axes[0]}
+    const axes = [...new Set(compEdges.map(e => e.compAxis ?? (e.rel === 'before' || e.rel === 'after' ? 'time' : 'degree')))]
+    if (axes.length === 1) qComp = {...qComp, axis: axes[0], axes: [axes[0]]}
   }
+
+  // Build directed greater-than graph for any edge whose axis overlaps `qComp.axes`
+  // (`height` and `length` both match polysemous `shorter`!).
   const adj = new Map()
+  const revAdj = new Map()
+  const nodes = new Set()
+  const matchedEdges = []
+
   const addDir = (u, v, edge) => {
+    nodes.add(u)
+    nodes.add(v)
     if (!adj.has(u)) adj.set(u, [])
     adj.get(u).push({to: v, edge})
+    if (!revAdj.has(v)) revAdj.set(v, [])
+    revAdj.get(v).push({from: u, edge})
+    matchedEdges.push(edge)
   }
+
+  let activeAxis = qComp.axis
   for (const e of compEdges) {
-    if ((e.compAxis ?? 'degree') !== qComp.axis) continue
-    if ((e.compDir ?? 1) >= 0) addDir(e.subject, e.object, e)
+    let eAxes = e.compAxes ?? (e.compAxis ? [e.compAxis] : [])
+    let eDir = e.compDir ?? 1
+    if (e.rel === 'before') {
+      eAxes = ['time']
+      eDir = 1 // `earlier`/`before` has sign +1 on `time` axis in `COMPARATIVE_AXIS_DEFS`
+    } else if (e.rel === 'after') {
+      eAxes = ['time']
+      eDir = -1
+    }
+    const sharedAxis = (qComp.axes ?? [qComp.axis]).find(ax => eAxes.includes(ax))
+    if (!sharedAxis) continue
+    activeAxis = sharedAxis
+    const dirOnShared = e.compSignByAxis?.[sharedAxis] ?? eDir
+    if (dirOnShared >= 0) addDir(e.subject, e.object, e)
     else addDir(e.object, e.subject, e)
   }
+
+  const wantSign = qComp.signByAxis?.[activeAxis] ?? qComp.sign
+
+  // Open WH comparative query ("Who is younger?", "Who is shorter?", "Which one is taller?")
+  if ((isWhQuestion && (!s || !o)) || (!s && !o)) {
+    if (nodes.size < 2) {
+      return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: []}
+    }
+    // Check reachability across all nodes to ensure a unique total-order extremum (not two incomparable sinks)
+    const reachableFrom = start => {
+      const seen = new Set([start])
+      const q = [start]
+      while (q.length) {
+        const cur = q.shift()
+        for (const {to} of adj.get(cur) ?? []) {
+          if (!seen.has(to)) {
+            seen.add(to)
+            q.push(to)
+          }
+        }
+      }
+      return seen
+    }
+    const candidates = []
+    for (const n of nodes) {
+      if (wantSign >= 0) {
+        // Unique maximum: reaches every node in the connected component / graph and has 0 incoming greater-than edges
+        if (!(revAdj.get(n)?.length) && reachableFrom(n).size === nodes.size) candidates.push(n)
+      } else {
+        // Unique minimum: every other node reaches `n` and `n` has 0 outgoing greater-than edges
+        const allReachN = [...nodes].every(other => other === n || reachableFrom(other).has(n))
+        if (!(adj.get(n)?.length) && allReachN) candidates.push(n)
+      }
+    }
+    if (candidates.length === 1) {
+      const winDisp = resolveDisplayTerm(candidates[0], '', facts, cs)
+      return {
+        verdict: 'yes',
+        openQuery: true,
+        values: [winDisp],
+        polarity: 1,
+        op: 'check',
+        rel,
+        subject: winDisp,
+        object: winDisp,
+        displaySubject: winDisp,
+        displayObject: winDisp,
+        prop: qComp.label,
+        steps: matchedEdges.map(edgeText),
+        sources: ['session']
+      }
+    }
+    return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: ['session']}
+  }
+
+  if (!s || !o) {
+    return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: []}
+  }
+
   const findPath = (src, dst) => {
     const q = [{node: src, path: []}]
     const seen = new Set([src])
@@ -631,11 +926,17 @@ function solveComparative(subject, rel, object, prop, facts, cs) {
   }
   const greater = findPath(s, o)
   const lesser = findPath(o, s)
-  if (greater && lesser) return {verdict: 'contradiction', polarity: 0, op: 'check', rel, subject: s, object: o, steps: [...greater, ...lesser].map(edgeText), sources: ['session']}
-  const wantGreater = qComp.sign >= 0
-  if (greater) return {verdict: wantGreater ? 'yes' : 'no', polarity: wantGreater ? 1 : -1, op: 'check', rel, subject: s, object: o, prop: qComp.label, steps: greater.map(edgeText), sources: ['session']}
-  if (lesser) return {verdict: wantGreater ? 'no' : 'yes', polarity: wantGreater ? -1 : 1, op: 'check', rel, subject: s, object: o, prop: qComp.label, steps: lesser.map(edgeText), sources: ['session']}
-  return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, steps: [], sources: []}
+  if (greater && lesser) {
+    return {verdict: 'contradiction', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [...greater, ...lesser].map(edgeText), sources: ['session']}
+  }
+  const wantGreater = wantSign >= 0
+  if (greater) {
+    return {verdict: wantGreater ? 'yes' : 'no', polarity: wantGreater ? 1 : -1, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, prop: qComp.label, steps: greater.map(edgeText), sources: ['session']}
+  }
+  if (lesser) {
+    return {verdict: wantGreater ? 'no' : 'yes', polarity: wantGreater ? -1 : 1, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, prop: qComp.label, steps: lesser.map(edgeText), sources: ['session']}
+  }
+  return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, prop: qComp.label, steps: [], sources: []}
 }
 
 function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false) {
@@ -761,52 +1062,84 @@ function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false) {
   return {verdict: 'unknown', polarity: 0, op: 'check', rel, subject: s, object: o, steps: [], sources: []}
 }
 
-export function solveReasonQuery(reasonState, args, {cs = emptyCommonsense(), knowledgeFacts = [], isWhQuestion = false} = {}) {
+export function solveReasonQuery(
+  reasonState,
+  args,
+  {cs = emptyCommonsense(), knowledgeFacts = [], isWhQuestion = false, sessionState = null, readingWords = []} = {}
+) {
   const op = stripPrefixes(args.op ?? 'rop.check')
   const rel = stripPrefixes(args.rel ?? 'rel.is_a')
   const subject = args.subject ?? ''
   const object = args.object ?? ''
   const prop = args.prop ?? ''
-  const facts = collectFacts(reasonState, knowledgeFacts, cs)
+  const facts = collectFacts(reasonState, knowledgeFacts, cs, sessionState)
 
-  if (rel === 'more_than' || rel === 'less_than') return solveComparative(subject, rel, object, prop, facts, cs)
-  if (op === 'temporal') return solveTemporal(subject, rel, object, facts, cs)
-  if (op === 'belief') return solveBelief(subject, rel, object, reasonState, facts, cs)
+  const attachCasing = res => {
+    if (!res) return res
+    const dispS = res.displaySubject || resolveDisplayTerm(res.subject, subject, facts, cs)
+    const dispO = res.displayObject || resolveDisplayTerm(res.object, object, facts, cs)
+    const casedValues = Array.isArray(res.values)
+      ? res.values.map(v => resolveDisplayTerm(canonicalTerm(v, cs?.terms), v, facts, cs))
+      : undefined
+    return {
+      ...res,
+      displaySubject: dispS,
+      displayObject: dispO,
+      ...(casedValues ? {values: casedValues} : {})
+    }
+  }
+
+  if (rel === 'connected_to') return attachCasing(solveConnected(subject, rel, object, facts, cs))
+  if (rel === 'more_than' || rel === 'less_than') {
+    return attachCasing(solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion))
+  }
+  // Opus §3.5: If an open WH comparative question ("Who is younger?") was routed to `has_prop` with `object: "young"/"younger"`
+  // while comparative premises exist on that axis and zero named entities appear in the question, redirect cleanly to `solveComparative`!
+  if (
+    isWhQuestion &&
+    rel === 'has_prop' &&
+    (object || prop) &&
+    facts.sessionFacts.some(f => f.rel === 'more_than' || f.rel === 'less_than')
+  ) {
+    const candComp = lookupComparativeAxis(object || prop)
+    if (
+      candComp &&
+      candComp.primaryAxis !== (object || prop).toLowerCase() &&
+      (!readingWords.length ||
+        !facts.sessionFacts.some(f =>
+          readingWords.some(w => sameTerm(w, f.subject, cs) || sameTerm(w, f.object, cs))
+        ))
+    ) {
+      return attachCasing(solveComparative('', 'more_than', '', object || prop, facts, cs, true))
+    }
+  }
+
+  if (op === 'temporal') return attachCasing(solveTemporal(subject, rel, object, facts, cs))
+  if (op === 'belief') return attachCasing(solveBelief(subject, rel, object, reasonState, facts, cs))
   if (op === 'deontic') {
     const s = canonicalTerm(subject, cs?.terms)
     const o = canonicalTerm(object, cs?.terms)
     const hits = facts.sessionFacts.filter(f => f.deontic && sameTerm(f.subject, s, cs) && (!o || sameTerm(f.object, o, cs)))
-    if (!hits.length) return {verdict: 'unknown', polarity: 0, op: 'deontic', rel, subject: s, object: o, steps: [], sources: []}
+    if (!hits.length) return attachCasing({verdict: 'unknown', polarity: 0, op: 'deontic', rel, subject: s, object: o, steps: [], sources: []})
     const pos = hits.some(h => h.deontic !== 'must_not')
     const neg = hits.some(h => h.deontic === 'must_not')
-    if (pos && neg) return {verdict: 'contradiction', polarity: 0, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']}
-    return {verdict: pos ? 'yes' : 'no', polarity: pos ? 1 : -1, deontic: hits[0].deontic, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']}
+    if (pos && neg) return attachCasing({verdict: 'contradiction', polarity: 0, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']})
+    return attachCasing({verdict: pos ? 'yes' : 'no', polarity: pos ? 1 : -1, deontic: hits[0].deontic, op: 'deontic', rel, subject: s, object: o, steps: hits.map(edgeText), sources: ['session']})
   }
-  return {...solveDeductive(subject, rel, object, facts, cs, isWhQuestion), op}
+  return attachCasing({...solveDeductive(subject, rel, object, facts, cs, isWhQuestion), op})
 }
 
 function parseClockOrDuration(raw) {
   const s = String(raw ?? '').trim().toLowerCase().replace(/^(?:at|from|until|by|for|about|in|after)\s+/, '')
   if (!s) return null
-  const clock = s.match(/^(\d{1,2}):(\d{2})(?:\s*(am|pm))?$/)
+  const clock = parseClockTime(s)
   if (clock) {
-    let h = Number(clock[1])
-    const m = Number(clock[2])
-    if (m >= 60 || h > 23) return null
-    if (clock[3]) {
-      if (h < 1 || h > 12) return null
-      if (clock[3] === 'pm' && h !== 12) h += 12
-      if (clock[3] === 'am' && h === 12) h = 0
+    return {
+      kind: 'clock',
+      minutes: clock.totalMinutes,
+      use12h: clock.use12h,
+      zeroPaddedHour: clock.zeroPaddedHour
     }
-    return {kind: 'clock', minutes: h * 60 + m, use12h: Boolean(clock[3])}
-  }
-  const hourOnly = s.match(/^(\d{1,2})\s*(am|pm)$/)
-  if (hourOnly) {
-    let h = Number(hourOnly[1])
-    if (h < 1 || h > 12) return null
-    if (hourOnly[2] === 'pm' && h !== 12) h += 12
-    if (hourOnly[2] === 'am' && h === 12) h = 0
-    return {kind: 'clock', minutes: h * 60, use12h: true}
   }
   const qty = parseQuantityPhrase(s)
   if (qty && qty.scale === 'duration') {
@@ -816,17 +1149,8 @@ function parseClockOrDuration(raw) {
   return null
 }
 
-function fmtClock(totalMinutes, use12h = false) {
-  const mod = ((Math.round(totalMinutes) % 1440) + 1440) % 1440
-  const h = Math.floor(mod / 60)
-  const m = mod % 60
-  const mm = String(m).padStart(2, '0')
-  if (use12h) {
-    const ap = h >= 12 ? 'pm' : 'am'
-    const h12 = h % 12 === 0 ? 12 : h % 12
-    return `${h12}:${mm} ${ap}`
-  }
-  return `${String(h).padStart(2, '0')}:${mm}`
+function fmtClock(totalMinutes, use12h = false, zeroPaddedHour = false) {
+  return formatClockMinutes(totalMinutes, {use12h, zeroPaddedHour})
 }
 
 function fmtMinutes(mins) {
@@ -849,7 +1173,7 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
     if (diff < 0 && oa.kind === 'clock') diff += 1440
     return {ok: true, op, value: diff, unit: 'minute', text: fmtMinutes(diff)}
   }
-  if (op === 'time_add') {
+  if (op === 'time_add' || (op === 'add' && (parseClockTime(aRaw) || parseClockTime(bRaw)))) {
     let oa = parseClockOrDuration(aRaw)
     let ob = parseClockOrDuration(bRaw)
     // When adding a duration to a clock time and the second operand was bound as a bare number
@@ -863,17 +1187,30 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
     }
     if (oa?.kind === 'clock' && ob?.kind === 'duration') {
       const total = oa.minutes + ob.minutes
-      return {ok: true, op, value: total, unit: 'clock', text: fmtClock(total, oa.use12h)}
+      return {ok: true, op: 'time_add', value: total, unit: 'clock', text: fmtClock(total, oa.use12h, oa.zeroPaddedHour)}
     }
     if (ob?.kind === 'clock' && oa?.kind === 'duration') {
       const total = ob.minutes + oa.minutes
-      return {ok: true, op, value: total, unit: 'clock', text: fmtClock(total, ob.use12h)}
+      return {ok: true, op: 'time_add', value: total, unit: 'clock', text: fmtClock(total, ob.use12h, ob.zeroPaddedHour)}
     }
     if (oa?.kind === 'duration' && ob?.kind === 'duration') {
       const sum = oa.minutes + ob.minutes
-      return {ok: true, op, value: sum, unit: 'minute', text: fmtMinutes(sum)}
+      return {ok: true, op: 'time_add', value: sum, unit: 'minute', text: fmtMinutes(sum)}
     }
     return {ok: false, error: 'invalid-time-add-operands'}
+  }
+  if (op === 'sub' && (parseClockTime(aRaw) || parseClockTime(bRaw))) {
+    const oa = parseClockOrDuration(aRaw)
+    const ob = parseClockOrDuration(bRaw)
+    if (oa?.kind === 'clock' && ob?.kind === 'clock') {
+      let diff = oa.minutes - ob.minutes
+      if (diff < 0) diff += 1440
+      return {ok: true, op: 'time_diff', value: diff, unit: 'minute', text: fmtMinutes(diff)}
+    }
+    if (oa?.kind === 'clock' && ob?.kind === 'duration') {
+      const total = oa.minutes - ob.minutes
+      return {ok: true, op: 'time_sub', value: total, unit: 'clock', text: fmtClock(total, oa.use12h, oa.zeroPaddedHour)}
+    }
   }
 
   const qa = parseQuantityPhrase(aRaw)
@@ -884,6 +1221,7 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
   let va = qa.value
   let vb = qb.value
   let outUnit = qa.unit || qb.unit || ''
+  const outCountNoun = !outUnit ? qa.countNoun || qb.countNoun || '' : ''
   if (qa.unit && qb.unit && qa.unit !== qb.unit) {
     if (qa.scale !== qb.scale) return {ok: false, error: `incompatible-units:${qa.unit}-vs-${qb.unit}`}
     const convB = convertQuantity(qb.value, qb.unit, qa.unit)
@@ -899,13 +1237,23 @@ export function computeReasonCalc(opRaw, aRaw, bRaw) {
     }
   }
 
+  const fmtCountOrUnit = val => {
+    if (outUnit) return humanizeQuantity(val, outUnit)
+    if (outCountNoun) {
+      const singular = outCountNoun.endsWith('s') && outCountNoun.length > 3 ? outCountNoun.slice(0, -1) : outCountNoun
+      const noun = Math.abs(val) === 1 ? singular : outCountNoun
+      return `${humanizeNumber(val)} ${noun}`
+    }
+    return humanizeNumber(val)
+  }
+
   if (op === 'add') {
     const val = va + vb
-    return {ok: true, op, value: val, unit: outUnit, text: outUnit ? humanizeQuantity(val, outUnit) : humanizeNumber(val)}
+    return {ok: true, op, value: val, unit: outUnit || outCountNoun, text: fmtCountOrUnit(val)}
   }
   if (op === 'sub') {
     const val = va - vb
-    return {ok: true, op, value: val, unit: outUnit, text: outUnit ? humanizeQuantity(val, outUnit) : humanizeNumber(val)}
+    return {ok: true, op, value: val, unit: outUnit || outCountNoun, text: fmtCountOrUnit(val)}
   }
   if (op === 'mul') {
     const val = va * vb

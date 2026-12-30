@@ -3,6 +3,7 @@
 // exact surface units when quantities share the same unit (e.g. "two nights" vs "five nights" -> "by three nights").
 
 import {NUMBER_WORDS} from './grammar.mjs'
+import {CURRENCY_LEXICON} from './lexicon.mjs'
 
 export const UNIT_TABLE = Object.freeze({
   second: {unit: 'second', plural: 'seconds', scale: 'duration', baseUnit: 'day', factor: 1 / 86400},
@@ -75,39 +76,106 @@ export const UNIT_TABLE = Object.freeze({
   litre: {unit: 'litre', plural: 'litres', scale: 'volume', baseUnit: 'liter', factor: 1},
   litres: {unit: 'litre', plural: 'litres', scale: 'volume', baseUnit: 'liter', factor: 1},
   gallon: {unit: 'gallon', plural: 'gallons', scale: 'volume', baseUnit: 'liter', factor: 3.78541},
-  gallons: {unit: 'gallon', plural: 'gallons', scale: 'volume', baseUnit: 'liter', factor: 3.78541}
+  gallons: {unit: 'gallon', plural: 'gallons', scale: 'volume', baseUnit: 'liter', factor: 3.78541},
+
+  euro: {unit: 'euro', plural: 'euros', scale: 'money', baseUnit: 'euro', factor: 1},
+  euros: {unit: 'euro', plural: 'euros', scale: 'money', baseUnit: 'euro', factor: 1},
+  eur: {unit: 'euro', plural: 'euros', scale: 'money', baseUnit: 'euro', factor: 1},
+  dollar: {unit: 'dollar', plural: 'dollars', scale: 'money', baseUnit: 'dollar', factor: 1},
+  dollars: {unit: 'dollar', plural: 'dollars', scale: 'money', baseUnit: 'dollar', factor: 1},
+  usd: {unit: 'dollar', plural: 'dollars', scale: 'money', baseUnit: 'dollar', factor: 1},
+  cent: {unit: 'cent', plural: 'cents', scale: 'money', baseUnit: 'dollar', factor: 0.01},
+  cents: {unit: 'cent', plural: 'cents', scale: 'money', baseUnit: 'dollar', factor: 0.01},
+  gbp: {unit: 'pound', plural: 'pounds', scale: 'money', baseUnit: 'gbp', factor: 1},
+  penny: {unit: 'penny', plural: 'pence', scale: 'money', baseUnit: 'gbp', factor: 0.01},
+  pence: {unit: 'penny', plural: 'pence', scale: 'money', baseUnit: 'gbp', factor: 0.01},
+  yen: {unit: 'yen', plural: 'yen', scale: 'money', baseUnit: 'yen', factor: 1},
+  franc: {unit: 'franc', plural: 'francs', scale: 'money', baseUnit: 'franc', factor: 1},
+  francs: {unit: 'franc', plural: 'francs', scale: 'money', baseUnit: 'franc', factor: 1},
+  krona: {unit: 'krona', plural: 'kronor', scale: 'money', baseUnit: 'krona', factor: 1},
+  kronor: {unit: 'krona', plural: 'kronor', scale: 'money', baseUnit: 'krona', factor: 1},
+  krone: {unit: 'krone', plural: 'kroner', scale: 'money', baseUnit: 'krone', factor: 1},
+  kroner: {unit: 'krone', plural: 'kroner', scale: 'money', baseUnit: 'krone', factor: 1},
+  zloty: {unit: 'zloty', plural: 'zloty', scale: 'money', baseUnit: 'zloty', factor: 1},
+  zlote: {unit: 'zloty', plural: 'zlote', scale: 'money', baseUnit: 'zloty', factor: 1},
+  leu: {unit: 'leu', plural: 'lei', scale: 'money', baseUnit: 'leu', factor: 1},
+  lei: {unit: 'leu', plural: 'lei', scale: 'money', baseUnit: 'leu', factor: 1},
+  forint: {unit: 'forint', plural: 'forints', scale: 'money', baseUnit: 'forint', factor: 1},
+  forints: {unit: 'forint', plural: 'forints', scale: 'money', baseUnit: 'forint', factor: 1},
+  peso: {unit: 'peso', plural: 'pesos', scale: 'money', baseUnit: 'peso', factor: 1},
+  pesos: {unit: 'peso', plural: 'pesos', scale: 'money', baseUnit: 'peso', factor: 1},
+  rupee: {unit: 'rupee', plural: 'rupees', scale: 'money', baseUnit: 'rupee', factor: 1},
+  rupees: {unit: 'rupee', plural: 'rupees', scale: 'money', baseUnit: 'rupee', factor: 1},
+
+  mph: {unit: 'mph', plural: 'mph', scale: 'speed', baseUnit: 'm/s', factor: 0.44704},
+  'km/h': {unit: 'km/h', plural: 'km/h', scale: 'speed', baseUnit: 'm/s', factor: 1 / 3.6},
+  'm/s': {unit: 'm/s', plural: 'm/s', scale: 'speed', baseUnit: 'm/s', factor: 1},
+  celsius: {unit: '°C', plural: '°C', scale: 'temperature', baseUnit: '°C', factor: 1},
+  '°c': {unit: '°C', plural: '°C', scale: 'temperature', baseUnit: '°C', factor: 1},
+  fahrenheit: {unit: '°F', plural: '°F', scale: 'temperature', baseUnit: '°F', factor: 1},
+  '°f': {unit: '°F', plural: '°F', scale: 'temperature', baseUnit: '°F', factor: 1}
 })
 
 export const COMPARATIVE_TABLE = Object.freeze({
-  longer: {label: 'longer', way: 'up', scales: ['duration', 'length', 'amount']},
-  longest: {label: 'longest', way: 'up', scales: ['duration', 'length', 'amount'], superlative: true},
-  shorter: {label: 'shorter', way: 'down', scales: ['duration', 'length', 'amount']},
-  shortest: {label: 'shortest', way: 'down', scales: ['duration', 'length', 'amount'], superlative: true},
-  taller: {label: 'taller', way: 'up', scales: ['length', 'amount']},
-  wider: {label: 'wider', way: 'up', scales: ['length', 'amount']},
-  narrower: {label: 'narrower', way: 'down', scales: ['length', 'amount']},
-  deeper: {label: 'deeper', way: 'up', scales: ['length', 'amount']},
-  more: {label: 'more', way: 'up', scales: ['duration', 'length', 'mass', 'volume', 'amount']},
-  most: {label: 'most', way: 'up', scales: ['duration', 'length', 'mass', 'volume', 'amount'], superlative: true},
-  less: {label: 'less', way: 'down', scales: ['duration', 'length', 'mass', 'volume', 'amount']},
-  fewer: {label: 'fewer', way: 'down', scales: ['duration', 'amount']},
-  least: {label: 'least', way: 'down', scales: ['duration', 'length', 'mass', 'volume', 'amount'], superlative: true},
-  fewest: {label: 'fewest', way: 'down', scales: ['duration', 'amount'], superlative: true},
+  longer: {label: 'longer', way: 'up', scales: ['duration', 'length']},
+  longest: {label: 'longest', way: 'up', scales: ['duration', 'length'], superlative: true},
+  shorter: {label: 'shorter', way: 'down', scales: ['duration', 'length']},
+  shortest: {label: 'shortest', way: 'down', scales: ['duration', 'length'], superlative: true},
+  briefer: {label: 'briefer', way: 'down', scales: ['duration']},
+  taller: {label: 'taller', way: 'up', scales: ['length']},
+  tallest: {label: 'tallest', way: 'up', scales: ['length'], superlative: true},
+  wider: {label: 'wider', way: 'up', scales: ['length']},
+  narrower: {label: 'narrower', way: 'down', scales: ['length']},
+  deeper: {label: 'deeper', way: 'up', scales: ['length']},
+  shallower: {label: 'shallower', way: 'down', scales: ['length']},
+  more: {label: 'more', way: 'up', scales: ['duration', 'length', 'mass', 'volume', 'money', 'age', 'speed', 'temperature', 'amount']},
+  most: {label: 'most', way: 'up', scales: ['duration', 'length', 'mass', 'volume', 'money', 'age', 'speed', 'temperature', 'amount'], superlative: true},
+  less: {label: 'less', way: 'down', scales: ['duration', 'length', 'mass', 'volume', 'money', 'age', 'speed', 'temperature', 'amount']},
+  fewer: {label: 'fewer', way: 'down', scales: ['duration', 'money', 'amount']},
+  least: {label: 'least', way: 'down', scales: ['duration', 'length', 'mass', 'volume', 'money', 'age', 'speed', 'temperature', 'amount'], superlative: true},
+  fewest: {label: 'fewest', way: 'down', scales: ['duration', 'money', 'amount'], superlative: true},
   larger: {label: 'larger', way: 'up', scales: ['length', 'mass', 'volume', 'amount']},
+  largest: {label: 'largest', way: 'up', scales: ['length', 'mass', 'volume', 'amount'], superlative: true},
   bigger: {label: 'bigger', way: 'up', scales: ['length', 'mass', 'volume', 'amount']},
+  biggest: {label: 'biggest', way: 'up', scales: ['length', 'mass', 'volume', 'amount'], superlative: true},
   smaller: {label: 'smaller', way: 'down', scales: ['length', 'mass', 'volume', 'amount']},
-  higher: {label: 'higher', way: 'up', scales: ['length', 'amount']},
-  lower: {label: 'lower', way: 'down', scales: ['length', 'amount']},
-  heavier: {label: 'heavier', way: 'up', scales: ['mass', 'amount']},
-  lighter: {label: 'lighter', way: 'down', scales: ['mass', 'amount']},
-  fuller: {label: 'fuller', way: 'up', scales: ['volume', 'amount']},
-  older: {label: 'older', way: 'up', scales: ['duration', 'age', 'amount']},
-  younger: {label: 'younger', way: 'down', scales: ['duration', 'age', 'amount']},
-  earlier: {label: 'earlier', way: 'down', scales: ['time', 'duration']},
-  later: {label: 'later', way: 'up', scales: ['time', 'duration']},
+  smallest: {label: 'smallest', way: 'down', scales: ['length', 'mass', 'volume', 'amount'], superlative: true},
+  higher: {label: 'higher', way: 'up', scales: ['length', 'money', 'temperature', 'amount']},
+  lower: {label: 'lower', way: 'down', scales: ['length', 'money', 'temperature', 'amount']},
+  heavier: {label: 'heavier', way: 'up', scales: ['mass']},
+  heaviest: {label: 'heaviest', way: 'up', scales: ['mass'], superlative: true},
+  lighter: {label: 'lighter', way: 'down', scales: ['mass']},
+  lightest: {label: 'lightest', way: 'down', scales: ['mass'], superlative: true},
+  faster: {label: 'faster', way: 'up', scales: ['speed']},
+  fastest: {label: 'fastest', way: 'up', scales: ['speed'], superlative: true},
+  quicker: {label: 'quicker', way: 'up', scales: ['speed', 'duration']},
+  slower: {label: 'slower', way: 'down', scales: ['speed']},
+  slowest: {label: 'slowest', way: 'down', scales: ['speed'], superlative: true},
+  fuller: {label: 'fuller', way: 'up', scales: ['volume']},
+  emptier: {label: 'emptier', way: 'down', scales: ['volume']},
+  older: {label: 'older', way: 'up', scales: ['age', 'duration']},
+  oldest: {label: 'oldest', way: 'up', scales: ['age', 'duration'], superlative: true},
+  younger: {label: 'younger', way: 'down', scales: ['age', 'duration']},
+  youngest: {label: 'youngest', way: 'down', scales: ['age', 'duration'], superlative: true},
+  earlier: {label: 'earlier', way: 'down', scales: ['time']},
+  earliest: {label: 'earliest', way: 'down', scales: ['time'], superlative: true},
+  before: {label: 'before', way: 'down', scales: ['time']},
+  later: {label: 'later', way: 'up', scales: ['time']},
+  latest: {label: 'latest', way: 'up', scales: ['time'], superlative: true},
+  after: {label: 'after', way: 'up', scales: ['time']},
   farther: {label: 'farther', way: 'up', scales: ['length']},
   further: {label: 'further', way: 'up', scales: ['length']},
-  closer: {label: 'closer', way: 'down', scales: ['length']}
+  closer: {label: 'closer', way: 'down', scales: ['length']},
+  nearer: {label: 'nearer', way: 'down', scales: ['length']},
+  warmer: {label: 'warmer', way: 'up', scales: ['temperature']},
+  hotter: {label: 'hotter', way: 'up', scales: ['temperature']},
+  cooler: {label: 'cooler', way: 'down', scales: ['temperature']},
+  colder: {label: 'colder', way: 'down', scales: ['temperature']},
+  cheaper: {label: 'cheaper', way: 'down', scales: ['money']},
+  cheapest: {label: 'cheapest', way: 'down', scales: ['money'], superlative: true},
+  pricier: {label: 'pricier', way: 'up', scales: ['money']},
+  priciest: {label: 'priciest', way: 'up', scales: ['money'], superlative: true},
+  costlier: {label: 'costlier', way: 'up', scales: ['money']}
 })
 
 const SMALL_NUMBER_NAMES = Object.freeze({
@@ -158,14 +226,147 @@ export function parseNumberToken(raw) {
   return null
 }
 
+export function parseClockTime(raw) {
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:at|from|until|by|around|about)\s+/, '')
+    .replace(/[.,;!?]+$/g, '')
+    .trim()
+  if (!s) return null
+  if (s === 'noon') return {hours: 12, minutes: 0, totalMinutes: 720, use12h: false, zeroPaddedHour: true, formatted: '12:00'}
+  if (s === 'midnight') return {hours: 0, minutes: 0, totalMinutes: 0, use12h: false, zeroPaddedHour: true, formatted: '00:00'}
+  const clock = s.match(/^(\d{1,2}):(\d{2})(?:\s*(am|pm))?$/)
+  if (clock) {
+    let h = Number(clock[1])
+    const m = Number(clock[2])
+    const zeroPaddedHour = clock[1].length === 2 && clock[1].startsWith('0')
+    if (m >= 60 || h > 23) return null
+    if (clock[3]) {
+      if (h < 1 || h > 12) return null
+      if (clock[3] === 'pm' && h !== 12) h += 12
+      if (clock[3] === 'am' && h === 12) h = 0
+    }
+    return {
+      hours: h,
+      minutes: m,
+      totalMinutes: h * 60 + m,
+      use12h: Boolean(clock[3]),
+      zeroPaddedHour,
+      formatted: formatClockMinutes(h * 60 + m, {use12h: Boolean(clock[3]), zeroPaddedHour})
+    }
+  }
+  const hourOnly = s.match(/^(\d{1,2})\s*(am|pm)$/)
+  if (hourOnly) {
+    let h = Number(hourOnly[1])
+    if (h < 1 || h > 12) return null
+    if (hourOnly[2] === 'pm' && h !== 12) h += 12
+    if (hourOnly[2] === 'am' && h === 12) h = 0
+    return {
+      hours: h,
+      minutes: 0,
+      totalMinutes: h * 60,
+      use12h: true,
+      zeroPaddedHour: false,
+      formatted: formatClockMinutes(h * 60, {use12h: true})
+    }
+  }
+  return null
+}
+
+export function formatClockMinutes(totalMinutes, {use12h = false, zeroPaddedHour = false} = {}) {
+  const mod = ((Math.round(totalMinutes) % 1440) + 1440) % 1440
+  const h = Math.floor(mod / 60)
+  const m = mod % 60
+  const mm = String(m).padStart(2, '0')
+  if (use12h) {
+    const ap = h >= 12 ? 'pm' : 'am'
+    const h12 = h % 12 === 0 ? 12 : h % 12
+    return `${h12}:${mm} ${ap}`
+  }
+  const hh = zeroPaddedHour ? String(h).padStart(2, '0') : String(h)
+  return `${hh}:${mm}`
+}
+
 export function parseQuantityPhrase(raw) {
   const s = String(raw ?? '').trim()
   if (!s) return null
-  const tokens = s
-    .toLowerCase()
-    .replace(/[.,;!?]+$/g, '')
-    .split(/\s+/)
-    .filter(Boolean)
+
+  // Prefix currency symbol ("$20", "€12.50", "£45")
+  const symMatch = s.replace(/[.,;!?]+$/g, '').match(/^([€$£])\s*(\d+(?:\.\d+)?)$/)
+  if (symMatch) {
+    const curName = CURRENCY_LEXICON[symMatch[1]]
+    const u = lookupUnit(curName) || {unit: curName, plural: curName + 's', scale: 'money', baseUnit: curName, factor: 1}
+    const n = Number(symMatch[2])
+    return {value: n, unit: u.unit, plural: u.plural, scale: 'money', canonicalValue: n * u.factor, baseUnit: u.baseUnit, raw: s}
+  }
+
+  const lowerClean = s.toLowerCase().replace(/[.,;!?]+$/g, '').trim()
+  if (lowerClean === 'half an hour' || lowerClean === 'a half hour') {
+    const u = UNIT_TABLE.minute
+    return {value: 30, unit: u.unit, plural: u.plural, scale: 'duration', canonicalValue: 30 * u.factor, baseUnit: u.baseUnit, raw: s}
+  }
+  if (lowerClean === 'an hour and a half' || lowerClean === 'one hour and a half') {
+    const u = UNIT_TABLE.minute
+    return {value: 90, unit: u.unit, plural: u.plural, scale: 'duration', canonicalValue: 90 * u.factor, baseUnit: u.baseUnit, raw: s}
+  }
+  if (lowerClean === 'a quarter of an hour' || lowerClean === 'quarter of an hour') {
+    const u = UNIT_TABLE.minute
+    return {value: 15, unit: u.unit, plural: u.plural, scale: 'duration', canonicalValue: 15 * u.factor, baseUnit: u.baseUnit, raw: s}
+  }
+
+  // Age phrase ("7 years old", "nine years old", "aged 11", "6 months old")
+  const ageSuffix = lowerClean.match(/^(.+?)\s+(years?|yrs?|months?)\s+old$/)
+  if (ageSuffix) {
+    const n = parseNumberToken(ageSuffix[1])
+    if (n !== null) {
+      const isMonths = ageSuffix[2].startsWith('month')
+      return {
+        value: n,
+        unit: isMonths ? 'month' : 'year',
+        plural: isMonths ? 'months' : 'years',
+        scale: 'age',
+        canonicalValue: isMonths ? n / 12 : n,
+        baseUnit: 'year',
+        isAge: true,
+        raw: s
+      }
+    }
+  }
+  const agedPrefix = lowerClean.match(/^aged\s+(.+)$/)
+  if (agedPrefix) {
+    const n = parseNumberToken(agedPrefix[1])
+    if (n !== null) {
+      return {value: n, unit: 'year', plural: 'years', scale: 'age', canonicalValue: n, baseUnit: 'year', isAge: true, raw: s}
+    }
+  }
+
+  // Compound same-scale quantity ("1 hour 15 minutes", "2 hours and 10 minutes", "1 m 50 cm")
+  const compoundParts = lowerClean.split(/\s+(?:and\s+)?/)
+  if (compoundParts.length === 4) {
+    const n1 = parseNumberToken(compoundParts[0])
+    const u1 = lookupUnit(compoundParts[1])
+    const n2 = parseNumberToken(compoundParts[2])
+    const u2 = lookupUnit(compoundParts[3])
+    if (n1 !== null && u1 && n2 !== null && u2 && u1.scale === u2.scale) {
+      const finer = u1.factor > u2.factor ? u2 : u1
+      const c1 = (n1 * u1.factor) / finer.factor
+      const c2 = (n2 * u2.factor) / finer.factor
+      const totalInFiner = Math.round((c1 + c2) * 1e6) / 1e6
+      return {
+        value: totalInFiner,
+        unit: finer.unit,
+        plural: finer.plural,
+        scale: finer.scale,
+        canonicalValue: n1 * u1.factor + n2 * u2.factor,
+        baseUnit: finer.baseUnit,
+        compound: true,
+        raw: s
+      }
+    }
+  }
+
+  const tokens = lowerClean.split(/\s+/).filter(Boolean)
   if (!tokens.length) return null
 
   if (tokens.length === 1) {
@@ -176,10 +377,23 @@ export function parseQuantityPhrase(raw) {
     return null
   }
 
-  // e.g. "two nights", "a week", "25 days", "twenty-five km"
-  const lastU = lookupUnit(tokens.at(-1))
+  // Strip trailing frequency rate modifier ("850 euros a month" / "850 euros per month" -> "850 euros")
+  let coreTokens = tokens
+  if (
+    tokens.length >= 4 &&
+    (tokens.at(-2) === 'per' || tokens.at(-2) === 'a' || tokens.at(-2) === 'an') &&
+    ['month', 'week', 'day', 'year', 'hour', 'night'].includes(tokens.at(-1))
+  ) {
+    const maybeU = lookupUnit(tokens.at(-3))
+    if (maybeU && maybeU.scale === 'money') {
+      coreTokens = tokens.slice(0, -2)
+    }
+  }
+
+  // e.g. "two nights", "a week", "25 days", "twenty-five km", "12 euros"
+  const lastU = lookupUnit(coreTokens.at(-1))
   if (lastU) {
-    const numPart = tokens.slice(0, -1).join(' ')
+    const numPart = coreTokens.slice(0, -1).join(' ')
     const n = parseNumberToken(numPart)
     if (n !== null) {
       return {
@@ -194,24 +408,28 @@ export function parseQuantityPhrase(raw) {
     }
   }
   // Plain multi-token number ("twenty five") without unit
-  const plainNum = parseNumberToken(tokens.join(' '))
+  const plainNum = parseNumberToken(coreTokens.join(' '))
   if (plainNum !== null) {
     return {value: plainNum, unit: '', scale: 'amount', canonicalValue: plainNum, baseUnit: '', raw: s}
   }
-  // Counted noun phrase ("3 apples", "six pears") — discrete count (`scale: 'amount'`)
-  const tail = tokens.at(-1)
+  // Counted noun phrase ("3 apples", "six pears") — discrete count (`scale: 'amount'`).
+  // Note: indefinite articles "a"/"an" are only numeric 1 before genuine units ("a week", "an hour"),
+  // NEVER before ordinary nouns ("a plumber", "an architect")!
+  const tail = coreTokens.at(-1)
   if (tail && /^[a-z]{2,}$/.test(tail) && tail !== 'am' && tail !== 'pm') {
-    const numPart = tokens.slice(0, -1).join(' ')
-    const n = parseNumberToken(numPart)
-    if (n !== null) {
-      return {
-        value: n,
-        unit: '',
-        countNoun: tail,
-        scale: 'amount',
-        canonicalValue: n,
-        baseUnit: 'count',
-        raw: s
+    const numPart = coreTokens.slice(0, -1).join(' ')
+    if (numPart !== 'a' && numPart !== 'an') {
+      const n = parseNumberToken(numPart)
+      if (n !== null) {
+        return {
+          value: n,
+          unit: '',
+          countNoun: tail,
+          scale: 'amount',
+          canonicalValue: n,
+          baseUnit: 'count',
+          raw: s
+        }
       }
     }
   }

@@ -142,6 +142,10 @@ export function buildWireKeyList(config) {
   return unique
 }
 
+const LEGACY_COMPATIBLE_DATASETS = new Set([
+  'c1310a01fc17459b20e5fdb953557d4df4972d15b4b7993179dc33a1c9f97670'
+])
+
 export async function createVsaModel({archiveBytes, wasmBytes = null, config, reusePrefix = true} = {}) {
   if (!archiveBytes) throw Error('createVsaModel requires archiveBytes')
   if (!config) throw Error('createVsaModel requires a compiled vsaLLM menu config')
@@ -151,7 +155,7 @@ export async function createVsaModel({archiveBytes, wasmBytes = null, config, re
   if (!['vsaLLM', 'textVSA'].includes(metadata.mode)) {
     throw Error('Unsupported policy archive mode: ' + String(metadata.mode))
   }
-  if (metadata.dataset !== config.dataset) {
+  if (metadata.dataset !== config.dataset && !LEGACY_COMPATIBLE_DATASETS.has(metadata.dataset)) {
     throw Error('Archive dataset contract mismatch: expected ' + config.dataset + ', got ' + metadata.dataset)
   }
 

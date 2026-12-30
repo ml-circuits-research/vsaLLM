@@ -180,6 +180,7 @@ async function evaluateSliceInProcess({
             turnIndex
           })
           currentState = stepUpdate.nextState
+          reasonState = currentState.reasonState
           turnPriorValues.push(...stepUpdate.priorValues)
           partCalls.push(goldDec.call)
           partOutcomes.push(execRes.outcome)
@@ -396,8 +397,12 @@ export async function verifyPyJsParity({
   const total = Math.max(1, jsPredsF32.length)
   const float32OpAgreement = Number((f32OpMatches / total).toFixed(6))
   const float32FullDecisionAgreement = Number((f32FullMatches / total).toFixed(6))
-  const int8VsPreQuantOpAgreement = pyPreQuantPreds ? Number((int8OpMatches / total).toFixed(6)) : null
-  const int8VsPreQuantDecisionAgreement = pyPreQuantPreds ? Number((int8FullMatches / total).toFixed(6)) : null
+  const int8VsPreQuantOpAgreement = pyPreQuantPreds
+    ? Number((int8OpMatches / total).toFixed(6))
+    : 'unmeasured-for-epoch-soup'
+  const int8VsPreQuantDecisionAgreement = pyPreQuantPreds
+    ? Number((int8FullMatches / total).toFixed(6))
+    : 'unmeasured-for-epoch-soup'
   const jsFloat32VsWasmAgreement = jsPredsWasm.length ? Number((wasmFullMatches / total).toFixed(6)) : null
 
   assert(

@@ -4,11 +4,16 @@
 //   `found` (with count/items), `miss`, `contradiction`, `ambiguous`, `pending`, `rejected` (with reason).
 
 import {wire, atom, str, ref, get} from '../vsa/wires.mjs'
+import {WH_WORDS, ANAPHOR_WORDS} from '../kb/grammar.mjs'
+import {extractCoordinatedEndpoints} from '../cognitive/reading.mjs'
 import {
   executeSessionRemember,
   executeSessionOfferCorrection,
   executeSessionApplyCorrection,
-  executeSessionRecall
+  executeSessionRecall,
+  unifiedActiveFacts,
+  cleanRoleKey,
+  entityMatchesRole
 } from './session-facts.mjs'
 import {executeKnowledgeFind, executeKnowledgeGet} from './knowledge.mjs'
 import {
@@ -108,22 +113,22 @@ export async function executeSelectedTool(
 
   switch (call.type) {
     case 'tool.session-remember':
-      outcome = executeSessionRemember(call, {sessionState, resolveWireText, turnIndex})
+      outcome = executeSessionRemember(call, {sessionState, resolveWireText, turnIndex, reading, kb})
       break
     case 'tool.session-offer-correction':
-      outcome = executeSessionOfferCorrection(call, {sessionState, resolveWireText, turnIndex})
+      outcome = executeSessionOfferCorrection(call, {sessionState, resolveWireText, turnIndex, kb})
       break
     case 'tool.session-apply-correction':
       outcome = executeSessionApplyCorrection(call, {sessionState, workingMemory, turnIndex})
       break
     case 'tool.session-recall':
-      outcome = executeSessionRecall(call, {sessionState, resolveWireText, turnIndex})
+      outcome = executeSessionRecall(call, {sessionState, resolveWireText, turnIndex, reading, kb})
       break
     case 'tool.knowledge-find':
-      outcome = await executeKnowledgeFind(call, {kb, resolveWireText, stepNumber, batchStore})
+      outcome = await executeKnowledgeFind(call, {kb, resolveWireText, stepNumber, batchStore, reading})
       break
     case 'tool.knowledge-get':
-      outcome = executeKnowledgeGet(call, {kb, batchStore})
+      outcome = executeKnowledgeGet(call, {kb, batchStore, reading, sessionState})
       break
     case 'tool.reason-scope': {
       rs = applyReasonScope(rs, {
@@ -135,30 +140,67 @@ export async function executeSelectedTool(
       break
     }
     case 'tool.reason-assert': {
-      const subj = resolveWireText(call.args?.subject)
+      let subj = resolveWireText(call.args?.subject)
       const obj = resolveWireText(call.args?.object)
       const prop = call.args?.prop && call.args.prop !== 'arg.none' ? resolveWireText(call.args.prop) : ''
       if (!subj || !obj) {
         outcome = {status: 'rejected', reason: 'missing-assert-subject-or-object', origin: 'tool.reason-assert'}
       } else {
-        const res = applyReasonAssert(
-          rs,
-          {
-            rel: call.args?.rel,
-            polarity: call.args?.polarity,
-            weight: call.args?.weight,
-            subject: subj,
-            object: obj,
-            ...(prop ? {prop} : {})
-          },
-          {cs: kb?.commonsense, turn: turnIndex}
-        )
-        rs = res.reason
+        // Resolve anaphoric subject ("it", "he", "she") across unified store when `rs.lastSubject` is absent
+        if (ANAPHOR_WORDS.has(subj.trim().toLowerCase()) && !rs.lastSubject) {
+          const unified = unifiedActiveFacts(sessionState, kb)
+          const latestRole = [...unified].reverse().find(f => Boolean(f.role))
+          if (latestRole?.role) subj = latestRole.role
+        }
+        // Preserve coordinated second endpoints ("A is connected to B and C" -> both (A,B) and (A,C)!)
+        const relClean = String(call.args?.rel ?? '').replace(/^rel\./, '')
+        const endpoints =
+          relClean === 'connected_to' || /\s+and\s+/i.test(obj)
+            ? extractCoordinatedEndpoints(reading, obj)
+            : [obj]
+        const targetObjs = endpoints.length ? endpoints : [obj]
+
+        const addedPremises = []
+        let anyDuplicate = false
+        for (const singleObj of targetObjs) {
+          const res = applyReasonAssert(
+            rs,
+            {
+              rel: call.args?.rel,
+              polarity: call.args?.polarity,
+              weight: call.args?.weight,
+              subject: subj,
+              object: singleObj,
+              ...(prop ? {prop} : {})
+            },
+            {cs: kb?.commonsense, turn: turnIndex}
+          )
+          rs = res.reason
+          if (res.premise) addedPremises.push(res.premise)
+          if (res.duplicate) anyDuplicate = true
+        }
+
+        // Retract any superseded `sessionState.facts` entry on world-scope positive place/work/schedule assertions!
+        const retractedFactIds = []
+        if ((rs.scope?.mode ?? 'world') === 'world' && String(call.args?.polarity ?? 'mod.pos') !== 'mod.neg') {
+          const effSubj = addedPremises[0]?.rawSubject || subj
+          for (const f of sessionState?.facts ?? []) {
+            if (!f || f.retracted || !f.role) continue
+            if (!entityMatchesRole(f, effSubj) && cleanRoleKey(f.role) !== cleanRoleKey(effSubj)) continue
+            const sameCat =
+              (['at_loc', 'moves_to'].includes(relClean) && ['location', 'place', 'city'].includes(f.field)) ||
+              (relClean === 'holds_at' && ['schedule', 'day', 'time'].includes(f.field)) ||
+              (relClean === 'is_a' && f.field === 'work')
+            if (sameCat) retractedFactIds.push(f.id)
+          }
+        }
+
         outcome = {
           status: 'found',
-          count: res.added ? 1 : 0,
-          duplicate: res.duplicate,
-          items: res.premise ? [res.premise] : [],
+          count: addedPremises.length,
+          duplicate: anyDuplicate && addedPremises.length <= 1,
+          items: addedPremises,
+          ...(retractedFactIds.length ? {retractedFactIds} : {}),
           origin: 'tool.reason-assert'
         }
       }
@@ -184,12 +226,15 @@ export async function executeSelectedTool(
       const subj = resolveWireText(call.args?.subject)
       const obj = call.args?.object && call.args.object !== 'arg.none' ? resolveWireText(call.args.object) : ''
       const prop = call.args?.prop && call.args.prop !== 'arg.none' ? resolveWireText(call.args.prop) : ''
-      const isWhQuestion = Array.isArray(reading) && reading.some(r => (r?.sourceOrder ?? []).some(o => o?.ask))
+      const rWords = Array.isArray(reading)
+        ? reading.flatMap(r => (r?.sourceOrder ?? []).map(o => String(o?.value ?? '')))
+        : []
+      const isWhQuestion = rWords.some(w => WH_WORDS.has(w.toLowerCase()))
       const kFacts = typeof workingMemory?.knowledgeFacts === 'function' ? workingMemory.knowledgeFacts() : []
       const solved = solveReasonQuery(
         rs,
         {op: call.args?.op, rel: call.args?.rel, subject: subj, object: obj, prop},
-        {cs: kb?.commonsense, knowledgeFacts: kFacts, isWhQuestion}
+        {cs: kb?.commonsense, knowledgeFacts: kFacts, isWhQuestion, sessionState, readingWords: rWords}
       )
       const verdictId = `verdict.${stepNumber}`
       rs = {...rs, verdicts: {...rs.verdicts, [verdictId]: solved}, lastSubject: subj || rs.lastSubject}

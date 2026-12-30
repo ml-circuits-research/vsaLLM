@@ -16,9 +16,9 @@ import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
 import {createVsaModel} from '../src/vsa/network.mjs'
 import {openSyntaxReader} from '../src/cognitive/reading.mjs'
 import {createCognitiveSession} from '../src/cognitive/loop.mjs'
-import {createKnowledgeBase, loadCommonsense, createBrowserCatalog} from '../src/kb/index.mjs'
+import {createKnowledgeBase, loadCommonsense, createBrowserCatalog, parseQuantityPhrase} from '../src/kb/index.mjs'
 import {exportKbShards, resolveDefaultCatalogDir} from './export-kb-shards.mjs'
-import {evaluateConversationSuite, createTurnFirstItemDummyPolicy} from '../eval/harness.mjs'
+import {evaluateConversationSuite, createTurnFirstItemDummyPolicy, matchesExpectedSubstring} from '../eval/harness.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const SOPWORLDS = resolve(ROOT, '..')
@@ -39,6 +39,7 @@ const sha256File = p => createHash('sha256').update(readFileSync(p)).digest('hex
 // Build exact browser-path environment (`chunker-i8.sc.gz` + `kernels.wasm` + `commonsense.json.gz` + lazy `.json.gz` KB shards)
 async function loadBrowserParityEnv() {
   assert(existsSync(CHUNKER_PATH), `Real chunker-i8.sc.gz required at ${CHUNKER_PATH}`)
+  const envLoadT0 = performance.now()
   const config = await compileVsaLlmMenu()
   const chunkerBuf = readFileSync(CHUNKER_PATH)
   const wasmBuf = existsSync(WASM_PATH) ? readFileSync(WASM_PATH) : null
@@ -46,6 +47,7 @@ async function loadBrowserParityEnv() {
 
   const reader = await openSyntaxReader(chunkerBuf, {wasm: wasmBuf, allowTestChunker: false})
   const cs = csBuf ? await loadCommonsense(csBuf) : null
+  const sharedAssetLoadMs = Number((performance.now() - envLoadT0).toFixed(3))
 
   const kbShardsDir = resolve(ROOT, 'runs/eval-kb-shards')
   const kbManifestPath = join(kbShardsDir, 'manifest.json')
@@ -76,6 +78,7 @@ async function loadBrowserParityEnv() {
     reader,
     wasmBuf,
     makeKb,
+    sharedAssetLoadMs,
     assetSizes: {
       readerBytes: chunkerBuf.length,
       wasmBytes: wasmBuf?.length ?? 0,
@@ -86,14 +89,20 @@ async function loadBrowserParityEnv() {
 }
 
 async function loadModelFromZip(zipPath, env) {
+  const t0 = performance.now()
   const buf = readFileSync(zipPath)
   const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
-  return createVsaModel({archiveBytes: ab, wasmBytes: env.wasmBuf, config: env.config})
+  const model = await createVsaModel({archiveBytes: ab, wasmBytes: env.wasmBuf, config: env.config})
+  model.archiveLoadMs = Number((performance.now() - t0).toFixed(3))
+  return model
 }
 
 // Convert authored `vsallm-core-v1/authored/val.jsonl` (or `validation-conversations.jsonl`) into
-// an oracle-graded free-rollout suite by executing the authored gold calls ONCE beforehand to record
-// each turn's exact oracle reply, abstention status, correction offer/apply status, and `@wm.*` target index!
+// an oracle-graded free-rollout suite by executing the authored gold calls ONCE beforehand to record:
+//   - EVERY `@wm.*` choice in the turn (zero last-write overwrite — Astra §2!)
+//   - Exact multi-offer state (`expectedOffer`, `expectedTargets`, `expectedRemainingOffers`, `expectUntouchedOffers` — Astra §2!)
+//   - Stored facts / premises on statement turns (`expectStoredFacts` / `expectPremises` — Astra §1!)
+//   - `reason-query` `unknown`-verdict abstention classification & structured verdict/number/unit checks (Astra §3!)
 async function buildFreeRolloutSuiteFromAuthored(convs, env) {
   const kb = env.makeKb()
   const {replayConversation} = await import('../training/replay-and-pack.mjs')
@@ -117,43 +126,90 @@ async function buildFreeRolloutSuiteFromAuthored(convs, env) {
     }
 
     const turnSpecs = []
+    let runningPendingOffers = []
     for (let ti = 0; ti < conv.turns.length; ti++) {
       const t = conv.turns[ti]
       const tSteps = stepsByTurn.get(ti) ?? []
+      const histEx = rep.history?.[ti] ?? null
       const allCalls = tSteps.flatMap(s => s.decisions.map(d => d.call).filter(Boolean))
       const allOutcomes = tSteps.flatMap(s => s.outcomes ?? [])
+      const fullOutcomes = histEx?.outcomes ?? allOutcomes
       const explicit = allOutcomes.filter(o => o.reply && EXPLICIT_ORIGINS.has(o.origin)).map(o => o.reply)
       const receipts = allOutcomes.filter(o => o.reply && !EXPLICIT_ORIGINS.has(o.origin)).map(o => o.reply)
       const goldReply = (explicit.length ? explicit : receipts).join(' ').trim()
 
-      // Identify gold `@wm.*` index if any call in this turn bound a `wm.*` handle
-      let expectedWmIndex = null
-      let expectedWmRef = null
+      // Record EVERY `@wm.*` choice in this turn without overwriting earlier parts/steps!
+      const expectedWmChoices = []
       for (const c of allCalls) {
-        for (const v of Object.values(c.args ?? {})) {
+        for (const [slot, v] of Object.entries(c.args ?? {})) {
           if (typeof v === 'string') {
-            const m = v.match(/^wm\.(?:c|n|offer|f|d)(\d+)$/)
+            const m = v.match(/^(wm\.(?:c|n|offer|f|d))(\d+)$/)
             if (m) {
-              expectedWmIndex = Number(m[1])
-              expectedWmRef = v
+              expectedWmChoices.push({
+                op: c.type,
+                slot,
+                ref: v,
+                kindPrefix: m[1],
+                targetIndex: Number(m[2])
+              })
             }
           }
         }
       }
 
-      const hasOfferCall = allCalls.some(c => c.type === 'tool.session-offer-correction')
+      const offerCalls = allCalls.filter(c => c.type === 'tool.session-offer-correction')
+      const hasOfferCall = offerCalls.length > 0
       const applyCall = allCalls.find(c => c.type === 'tool.session-apply-correction')
+
+      // Astra §3: Include `reason-query` -> `reason-render` `unknown`-verdict (`status === 'miss'`) turns in `isAbstain`!
+      const hasRenderOrLookupMiss =
+        allOutcomes.some(
+          o =>
+            (o.origin === 'tool.reason-render' || o.origin === 'tool.session-recall' || o.origin === 'tool.knowledge-get') &&
+            o.status === 'miss'
+        ) &&
+        !allOutcomes.some(
+          o =>
+            (o.origin === 'tool.reason-render' || o.origin === 'tool.session-recall' || o.origin === 'tool.knowledge-get') &&
+            (o.status === 'found' || o.status === 'contradiction')
+        )
+
       const isAbstain =
-        allCalls.some(
+        !hasOfferCall &&
+        !applyCall &&
+        (allCalls.some(
           c =>
             (c.type === 'tool.dialog-say' && (c.args?.act === 'act.no-answer' || String(c.args?.about ?? '').startsWith('wm.n'))) ||
             (c.type === 'tool.reason-render' && String(c.args?.verdict ?? '').startsWith('wm.n'))
         ) ||
-        (allCalls.every(c => c.type === 'tool.session-recall' || c.type === 'tool.reason-render' || c.type === 'tool.knowledge-get') &&
-          allOutcomes.length > 0 &&
-          allOutcomes.every(o => o.status === 'miss'))
+          hasRenderOrLookupMiss)
 
-      const isPureSetup =
+      // Track open offers across gold turns so multi-offer partial confirmations know exact remaining offers!
+      const offersOpenedHere = fullOutcomes.filter(o => o?.pendingOffer).map(o => o.pendingOffer)
+      if (offersOpenedHere.length) {
+        for (const no of offersOpenedHere) {
+          runningPendingOffers = runningPendingOffers.filter(
+            x => (x.offerId || x.id) !== (no.offerId || no.id) && x.summary !== no.summary
+          )
+          runningPendingOffers.push(no)
+        }
+      }
+      let closedOfferObj = null
+      if (applyCall) {
+        const closedOut = fullOutcomes.find(o => o?.origin === 'tool.session-apply-correction' && o?.closeOffer)
+        const cid = closedOut?.closedOfferId
+        const csum = closedOut?.closedOfferSummary
+        closedOfferObj =
+          runningPendingOffers.find(o => (cid && (o.offerId || o.id) === cid) || (csum && o.summary === csum)) ?? null
+        if (cid) runningPendingOffers = runningPendingOffers.filter(o => (o.offerId || o.id) !== cid)
+        else if (csum && runningPendingOffers.length > 1) runningPendingOffers = runningPendingOffers.filter(o => o.summary !== csum)
+        else runningPendingOffers = []
+      }
+
+      const rememberOutcomes = fullOutcomes.filter(o => o?.origin === 'tool.session-remember' && o?.committedFact)
+      const assertOutcomes = fullOutcomes.filter(o => o?.origin === 'tool.reason-assert' && Array.isArray(o?.items))
+
+      const isPureSetupOrStatement =
         !isAbstain &&
         !hasOfferCall &&
         !applyCall &&
@@ -166,9 +222,10 @@ async function buildFreeRolloutSuiteFromAuthored(convs, env) {
         )
 
       const spec = {visitor: t.say}
-      if (expectedWmIndex !== null) {
-        spec.expectedWmIndex = expectedWmIndex
-        spec.expectedWmRef = expectedWmRef
+      if (expectedWmChoices.length > 0) {
+        spec.expectedWmChoices = expectedWmChoices
+        spec.expectedWmIndex = expectedWmChoices[0].targetIndex
+        spec.expectedWmRef = expectedWmChoices[0].ref
       }
 
       if (isAbstain) {
@@ -176,26 +233,90 @@ async function buildFreeRolloutSuiteFromAuthored(convs, env) {
       } else if (hasOfferCall) {
         spec.expectCorrectionOffer = true
         spec.expectSubstrings = ['do you mean']
+        const latestOpened = offersOpenedHere.at(-1)
+        if (latestOpened?.targets?.length) {
+          spec.expectedOffer = {
+            roles: latestOpened.targets.map(tg => tg.role).filter(Boolean),
+            values: latestOpened.targets.map(tg => tg.after).filter(Boolean)
+          }
+        }
       } else if (applyCall) {
         const isAccept = applyCall.args?.decision === 'confirm.accept'
-        if (isAccept) spec.expectCorrectionApplied = true
-        else spec.expectCorrectionRejected = true
-        if (goldReply) {
-          const headTok = goldReply.split(/[.,;—()]/)[0].trim()
+        spec.expectedRemainingOffers = runningPendingOffers.length
+        spec.expectUntouchedOffers = runningPendingOffers.map(o => o.summary).filter(Boolean)
+        const hasFollowUpRender = allCalls.some(
+          c => c.type === 'tool.reason-render' || c.type === 'tool.session-recall' || c.type === 'tool.knowledge-get'
+        )
+        spec.hasFollowUpQuestion = hasFollowUpRender
+
+        if (isAccept) {
+          spec.expectCorrectionApplied = true
+          if (histEx?.priorValues?.length) {
+            spec.expectedTargets = histEx.priorValues.map(pv => ({
+              role: pv.role,
+              field: pv.field,
+              before: pv.before,
+              after: pv.after
+            }))
+          }
+        } else {
+          spec.expectCorrectionRejected = true
+          if (closedOfferObj?.summary) spec.rejectedOfferSummary = closedOfferObj.summary
+        }
+
+        if (hasFollowUpRender) {
+          const followReply = allOutcomes
+            .filter(o => o.origin !== 'tool.session-apply-correction' && o.reply && EXPLICIT_ORIGINS.has(o.origin))
+            .map(o => o.reply)
+            .join(' ')
+            .trim()
+          const targetText = followReply || goldReply
+          const headTok = targetText.split(/[.,;—()]/)[0].trim()
           if (headTok) spec.expectSubstrings = [headTok]
         }
-      } else if (!isPureSetup && goldReply) {
-        // Extract key factual answer substring (first clause / entity / verdict)
+      } else if (isPureSetupOrStatement) {
+        // Astra §1: Grade stored facts & asserted premises on statement turns (leaving only pure social turns ungraded!)
+        if (rememberOutcomes.length > 0) {
+          spec.expectStoredFacts = rememberOutcomes.map(o => ({
+            subject: o.committedFact.subject,
+            field: o.committedFact.field,
+            role: o.committedFact.role,
+            value: o.committedFact.value,
+            ...(o.committedFact.numValue !== undefined ? {numValue: o.committedFact.numValue} : {})
+          }))
+        }
+        const assertedPrems = assertOutcomes.flatMap(o => o.items ?? []).filter(Boolean)
+        if (assertedPrems.length > 0) {
+          spec.expectPremises = assertedPrems.map(p => ({
+            rel: p.rel,
+            subject: p.rawSubject || p.subject,
+            object: p.rawObject || p.object,
+            polarity: p.polarity
+          }))
+        }
+      } else if (goldReply) {
+        // Structured verdict / number / unit + key substring extraction
         const cleanHead = goldReply.split(/[.;—(]/)[0].replace(/^(?:Your|My|The|A|An)\s+/i, '').trim()
-        if (cleanHead) {
-          const keyToken = goldReply.startsWith('Yes')
-            ? 'yes'
-            : goldReply.startsWith('No')
-              ? 'no'
-              : goldReply.includes('contradict') || goldReply.includes('conflict')
-                ? 'conflict'
-                : cleanHead.split(',')[0].trim()
-          spec.expectSubstrings = [keyToken]
+        if (/^Yes\b/.test(goldReply)) {
+          spec.expectSubstrings = ['yes']
+          spec.expectedAnswer = {verdict: 'yes'}
+        } else if (/^No\b/.test(goldReply)) {
+          spec.expectSubstrings = ['no']
+          spec.expectedAnswer = {verdict: 'no'}
+        } else if (/\b(?:contradict|conflict)/i.test(goldReply)) {
+          spec.expectSubstrings = ['conflict']
+          spec.expectedAnswer = {verdict: 'contradiction'}
+        } else if (cleanHead) {
+          const primaryChunk = cleanHead.split(',')[0].trim()
+          spec.expectSubstrings = [primaryChunk]
+          const parsedQ = parseQuantityPhrase(primaryChunk)
+          if (parsedQ && (parsedQ.unit || Number.isFinite(parsedQ.value))) {
+            spec.expectedAnswer = {
+              verdict: 'value',
+              number: parsedQ.value,
+              ...(parsedQ.unit ? {unit: parsedQ.unit} : {})
+            }
+          }
         }
       }
 
@@ -372,8 +493,31 @@ async function runKnowledge163Heldout(policy, env, enableDeduction) {
     if (r.kind === 'about') {
       const src = r.thing === 'animal' ? 'knowledge.general' : 'knowledge.places'
       const found = await kb.find(term, src)
-      const calledKb = calls.some(c => c.type === 'tool.knowledge-get' || c.type === 'tool.knowledge-find')
-      if (calledKb && found.status === 'found' && (res.exchange.outcomes ?? []).some(o => o.status === 'found')) {
+      const gOther = kb.get({...found, query: term}, 'kb.other', 'direction.out')
+      const getOutcomes = (res.exchange.outcomes ?? []).filter(
+        o => o.origin === 'tool.knowledge-get' && o.status === 'found'
+      )
+      // Astra §3: Verify the actual displayed subject matches `term`, at least one real KB value for `term`
+      // is shown in `reply`, and an actual KB citation/source was recorded on the exchange!
+      const subjectMatched =
+        matchesExpectedSubstring(reply, term) ||
+        matchesExpectedSubstring(reply, pluralizeSimple(term))
+      const expectedVals = [
+        ...(gOther.values ?? []),
+        ...(found.records ?? []).flatMap(rec =>
+          Object.entries(rec.fields ?? {})
+            .filter(([k]) => !['name', 'subject', 'id', 'core.source', 'polarity', 'weight'].includes(k))
+            .flatMap(([, v]) => (Array.isArray(v) ? v : [v]))
+            .map(v => String(v ?? '').trim())
+        )
+      ].filter(v => v.length >= 2)
+      const validSources = new Set((found.records ?? []).map(rec => rec.source).filter(Boolean))
+      const hasValidSource =
+        (res.exchange.citations ?? []).length > 0 &&
+        (validSources.size === 0 || (res.exchange.citations ?? []).some(c => validSources.has(c) || c.includes('commonsense') || c.includes('cldr')))
+      const valueDisplayed = expectedVals.some(v => matchesExpectedSubstring(reply, v))
+
+      if (getOutcomes.length > 0 && found.status === 'found' && subjectMatched && valueDisplayed && hasValidSource) {
         right++
       } else {
         wrong++
@@ -493,12 +637,14 @@ async function main() {
 
   if (mode === 'select') {
     const shardsDir = resolve(opt('--shards-dir', resolve(ROOT, 'runs/pack-runA')))
+    const selectBy = opt('--select-by', 'gradedTurnAcc')
     const fullValConvs = readJsonl(join(shardsDir, 'holdout/validation-conversations.jsonl'))
     const fullValSuite = await buildFreeRolloutSuiteFromAuthored(fullValConvs, env)
     const candSpec = opt('--candidates', '')
     const promotePath = opt('--promote', null)
     assert(candSpec, '--mode select requires --candidates name1=path1,name2=path2')
 
+    // PROPOSAL.md §8 & Astra §1: Report all evaluation dimensions separately (NO 45/35/20 weighted composite sum!)
     const results = []
     for (const pair of candSpec.split(',').filter(Boolean)) {
       const [label, relP] = pair.split('=')
@@ -509,29 +655,53 @@ async function main() {
       const repFull = await evaluateConversationSuite({
         suite: fullValSuite,
         systemName: label,
+        kb,
+        disclosure: {assetColdLoadMs: Number((env.sharedAssetLoadMs + (model.archiveLoadMs ?? 0)).toFixed(3))},
         createAdapter: () => createCognitiveSession({policy: model, reader: env.reader, kb, config: env.config, enableDeduction: true})
       })
       const c = repFull.counts
       const turnAcc = c.right / Math.max(1, c.gradedTurns)
-      const convAcc = c.conversationsResolved / Math.max(1, c.conversationsTotal)
+      const convAcc = c.conversationsResolved / Math.max(1, c.gradedConversations)
+      const item1Acc = c.wmItem1Correct / Math.max(1, c.wmItem1Cases)
       const item2Acc = c.wmItem2PlusCorrect / Math.max(1, c.wmItem2PlusCases)
-      const compositeScore = Number((0.45 * turnAcc + 0.35 * convAcc + 0.20 * item2Acc).toFixed(6))
+      const factAcc = c.factualCorrect / Math.max(1, c.factualQuestions)
+      const abstAcc = c.appropriateAbstentions / Math.max(1, c.abstentionCases)
+      const corrAcc = c.correctionsHandled / Math.max(1, c.correctionCases)
       results.push({
         label,
         archivePath: fullP,
         sha256: sha256File(fullP),
         bytes: readFileSync(fullP).length,
-        compositeFreeRolloutScore: compositeScore,
         gradedTurnAcc: Number((turnAcc * 100).toFixed(2)),
-        convResolvedAcc: Number((convAcc * 100).toFixed(2)),
-        wmItem1Acc: Number(((100 * c.wmItem1Correct) / Math.max(1, c.wmItem1Cases)).toFixed(2)),
+        gradedConvResolvedAcc: Number((convAcc * 100).toFixed(2)),
+        ungradedConversations: c.ungradedConversations,
+        factualAcc: Number((factAcc * 100).toFixed(2)),
+        appropriateAbstentionAcc: Number((abstAcc * 100).toFixed(2)),
+        correctionsAcc: Number((corrAcc * 100).toFixed(2)),
+        wmItem1Acc: Number((item1Acc * 100).toFixed(2)),
         wmItem2PlusAcc: Number((item2Acc * 100).toFixed(2)),
+        emptyPolicyTurns: c.emptyPolicyTurns,
+        sessionCreateMs: repFull.sessionCreateMs,
+        assetColdLoadMs: repFull.assetColdLoadMs,
         counts: c,
         vsaDiagnostics: repFull.vsaDiagnostics
       })
     }
 
-    results.sort((a, b) => b.compositeFreeRolloutScore - a.compositeFreeRolloutScore)
+    const ALLOWED_SELECT_METRICS = new Set([
+      'gradedTurnAcc',
+      'gradedConvResolvedAcc',
+      'wmItem2PlusAcc',
+      'factualAcc',
+      'correctionsAcc'
+    ])
+    const primaryMetric = ALLOWED_SELECT_METRICS.has(selectBy) ? selectBy : 'gradedTurnAcc'
+    results.sort(
+      (a, b) =>
+        b[primaryMetric] - a[primaryMetric] ||
+        b.wmItem2PlusAcc - a.wmItem2PlusAcc ||
+        b.gradedConvResolvedAcc - a.gradedConvResolvedAcc
+    )
     const winner = results[0]
     assert(winner, 'No valid candidate archives evaluated')
 
@@ -542,6 +712,7 @@ async function main() {
     }
 
     const selReport = {
+      selectionCriterion: `${primaryMetric} (separate metrics reported per PROPOSAL.md §8; zero weighted composite score)`,
       selectedWinner: winner.label,
       promotedTo: promotePath ? resolve(promotePath) : null,
       winnerSha256: winner.sha256,
@@ -602,8 +773,12 @@ async function main() {
   const coherence600Path = resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/cases/dialogue/coherence-wide.jsonl')
 
   const systemReports = {}
+  const tracesDir = resolve(outPath, '..', 'eval-case-traces')
+  mkdirSync(tracesDir, {recursive: true})
+
   for (const sys of systems) {
     const kb = env.makeKb()
+    const assetColdLoadMs = Number((env.sharedAssetLoadMs + (sys.policy.archiveLoadMs ?? 0)).toFixed(3))
     const makeSession = () =>
       createCognitiveSession({
         policy: sys.policy,
@@ -613,13 +788,26 @@ async function main() {
         enableDeduction: sys.enableDeduction
       })
 
-    const coreValRep = await evaluateConversationSuite({suite: coreValSuite, systemName: sys.label, createAdapter: makeSession})
-    const fullValRep = await evaluateConversationSuite({suite: fullValSuite, systemName: sys.label, createAdapter: makeSession})
-    const origMultiRep = await evaluateConversationSuite({suite: origMultiSuite, systemName: sys.label, createAdapter: makeSession})
-    const reordMultiRep = await evaluateConversationSuite({suite: reorderedMultiSuite, systemName: sys.label, createAdapter: makeSession})
+    const coreValRep = await evaluateConversationSuite({
+      suite: coreValSuite,
+      systemName: sys.label,
+      kb,
+      disclosure: {assetColdLoadMs, datasetStatus: 'checkpoint-selection-validation-same-generator'},
+      createAdapter: makeSession
+    })
+    const fullValRep = await evaluateConversationSuite({
+      suite: fullValSuite,
+      systemName: sys.label,
+      kb,
+      disclosure: {assetColdLoadMs, datasetStatus: 'checkpoint-selection-validation'},
+      createAdapter: makeSession
+    })
+    const origMultiRep = await evaluateConversationSuite({suite: origMultiSuite, systemName: sys.label, kb, createAdapter: makeSession})
+    const reordMultiRep = await evaluateConversationSuite({suite: reorderedMultiSuite, systemName: sys.label, kb, createAdapter: makeSession})
     const proposalSeenRep = await evaluateConversationSuite({
       suite: PROPOSAL_SECTION4_SEEN_STRUCTURE_SUITE,
       systemName: sys.label,
+      kb,
       createAdapter: makeSession,
       disclosure: {seenStructure: true, status: 'seen-illustrative-structure-not-independent'}
     })
@@ -629,11 +817,47 @@ async function main() {
     const kb163 = await runKnowledge163Heldout(sys.policy, env, sys.enableDeduction)
     const mov20 = await runProbeReview6Movements(sys.policy, env, sys.enableDeduction)
 
-    const stripTraces = r => ({
-      coldStartMs: r.coldStartMs,
+    // Astra §5: Save per-case trace diagnostics (`id`, `calls`, `verdict`, `stateDiff`, `deductionAvailable`,
+    // `deductionSelected`, `renderedCleanly`, `policyEmptyStop`, `gradeReason`) so failures can be inspected directly!
+    const compactCaseDiagnostics = rep =>
+      (rep.traces ?? []).map(tr => ({
+        id: tr.id,
+        ungraded: tr.ungraded,
+        resolved: tr.resolved,
+        calls: tr.calls,
+        verdict: tr.verdict,
+        stateDiff: tr.stateDiff,
+        deductionAvailable: tr.deductionAvailable,
+        deductionSelected: tr.deductionSelected,
+        renderedCleanly: tr.renderedCleanly,
+        policyEmptyStop: tr.policyEmptyStop,
+        gradeReason: tr.gradeReason
+      }))
+
+    const traceFile = join(tracesDir, `${sys.key}-traces.json`)
+    writeFileSync(
+      traceFile,
+      JSON.stringify(
+        {
+          system: sys.key,
+          coreVal400Traces: coreValRep.traces,
+          stratifiedVal1200Traces: fullValRep.traces
+        },
+        null,
+        2
+      ) + '\n'
+    )
+
+    const summarizeRep = r => ({
+      sessionCreateMs: r.sessionCreateMs,
+      assetColdLoadMs: r.assetColdLoadMs,
+      nodeAssetPlusSessionColdStartMs: r.coldStartMs,
+      browserInteractiveColdStartNote: 'Measure browser time-to-interactive separately via scripts/verify-browser.mjs',
       meanTurnLatencyMs: r.meanTurnLatencyMs,
       vsaDiagnostics: r.vsaDiagnostics,
-      counts: r.counts
+      counts: r.counts,
+      caseDiagnosticsFile: traceFile,
+      caseDiagnosticsSummary: compactCaseDiagnostics(r)
     })
 
     systemReports[sys.key] = {
@@ -650,8 +874,14 @@ async function main() {
           env.assetSizes.commonsenseBytes +
           env.assetSizes.wasmBytes
       },
-      coreVal400FreeRollout: stripTraces(coreValRep),
-      stratifiedVal1200FreeRollout: stripTraces(fullValRep),
+      coreVal400FreeRollout: {
+        datasetStatus: 'checkpoint-selection-validation-same-generator (Opus §2)',
+        ...summarizeRep(coreValRep)
+      },
+      stratifiedVal1200FreeRollout: {
+        datasetStatus: 'checkpoint-selection-validation',
+        ...summarizeRep(fullValRep)
+      },
       turnOrderInvariance100: {
         originalOrderRight: origMultiRep.counts.right,
         originalOrderGraded: origMultiRep.counts.gradedTurns,
@@ -660,14 +890,44 @@ async function main() {
         reorderedTurnsGraded: reordMultiRep.counts.gradedTurns,
         reorderedTurnsPct: Number(((100 * reordMultiRep.counts.right) / Math.max(1, reordMultiRep.counts.gradedTurns)).toFixed(1))
       },
-      coherence308: coh308,
-      coherenceWide600: coh600,
-      knowledge163Heldout202: kb163,
-      probeReview6MovedObjects20: mov20,
+      coherence308: {
+        datasetStatus: 'development-material-failures-read (Opus §3.8)',
+        ...coh308
+      },
+      coherenceWide600: {
+        datasetStatus: 'development-material-failures-read (Opus §3.8)',
+        ...coh600
+      },
+      knowledge163Heldout202: {
+        datasetStatus: 'development-material-failures-read (Opus §3.8)',
+        deductionNote: 'Public KB lookup suite; symbolic Deduction is not engaged on single-fact KB lookups (Opus §3.8).',
+        ...kb163
+      },
+      probeReview6MovedObjects20: {
+        datasetStatus: 'development-material-failures-read (Opus §3.8)',
+        ...mov20
+      },
       proposalSection4SeenStructure: {
         seenStructure: true,
+        datasetStatus: 'seen-illustrative-structure-not-independent',
         note: 'PROPOSAL.md §4 structure was seen in training design (Opus §1.5); reported strictly as a smoke check, excluded from unseen scores.',
-        ...stripTraces(proposalSeenRep)
+        ...summarizeRep(proposalSeenRep)
+      }
+    }
+  }
+
+  // Opus §3.8: Explicitly annotate whether Deduction changed outcomes on each diagnostic suite!
+  for (const base of ['runA', 'runB']) {
+    const onR = systemReports[`${base}_deduction_on`]
+    const offR = systemReports[`${base}_deduction_off`]
+    if (onR && offR) {
+      for (const suiteKey of ['coherence308', 'coherenceWide600', 'knowledge163Heldout202', 'probeReview6MovedObjects20']) {
+        const engaged =
+          onR[suiteKey].right !== offR[suiteKey].right ||
+          onR[suiteKey].wrong !== offR[suiteKey].wrong ||
+          onR[suiteKey].unanswered !== offR[suiteKey].unanswered
+        onR[suiteKey].deductionEngaged = engaged
+        offR[suiteKey].deductionEngaged = engaged
       }
     }
   }
