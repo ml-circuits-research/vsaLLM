@@ -50,7 +50,9 @@ function buildRuntimeHelpersJs(usedOps, instrumented) {
   const needsAsArr = true
 
   if (needsAsArr) {
-    lines.push(`const __arr = v => (Array.isArray(v) ? v : typeof v === 'string' ? [...v] : []);`)
+    lines.push(
+      `const __arr = v => { if (Array.isArray(v)) return v; if (typeof v === 'string') return [...v]; throw new TypeError('expected_list'); };`
+    )
   }
   if (needsEq) {
     lines.push(
@@ -153,7 +155,7 @@ export function exportProgramToJavaScript(
     // whenever `fn` contains `op.branch_if` / `op.logic_and` / `op.logic_or` (guaranteeing 100% lazy branch semantics
     // AND exact DAG memoization without ever duplicating side-computations!), or clean `const vK = <expr>;` when straight-line!
     const hasLazyOp = fnNodes.some(n => ['op.branch_if', 'op.logic_and', 'op.logic_or'].includes(n.op))
-    const varIdent = nid => `${nid.startsWith('native.') ? 'nat' : 'v'}${nid.split('.')[1]}`
+    const varIdent = nid => `${nid.startsWith('native.') ? '__nat' : '__n'}${nid.split('.')[1]}`
 
     const refExpr = handle => {
       if (!handle || handle === 'arg.none') return 'undefined'
@@ -279,8 +281,8 @@ function emitNodeExpr(node, refExpr, instrumented) {
     }
     case 'op.select_slice':
       return hasC
-        ? `(${A()}).slice(Math.trunc(Number(${B()})), Math.trunc(Number(${C()})))`
-        : `(${A()}).slice(Math.trunc(Number(${B()})))`
+        ? `(s => Array.isArray(s) || typeof s === 'string' ? s.slice(Math.trunc(Number(${B()})), Math.trunc(Number(${C()}))) : [])(${A()})`
+        : `(s => Array.isArray(s) || typeof s === 'string' ? s.slice(Math.trunc(Number(${B()}))) : [])(${A()})`
     case 'op.select_step':
       return `__step(${A()}, ${B()})`
     case 'op.select_field': {

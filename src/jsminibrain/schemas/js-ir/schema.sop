@@ -36,7 +36,7 @@
 @js-ir.param.hint_name core.slot of=js-ir.param key=hint_name kind=string
 
 @js-ir.const_prim core.type of=js-ir.const_prim extends=js-ir.value closed=true content=cname
-@js-ir.const_prim.cname core.slot of=js-ir.const_prim key=cname kind=atom required=true present=true
+@js-ir.const_prim.cname core.slot of=js-ir.const_prim key=cname kind=atom kind=integer kind=decimal required=true present=true
 @js-ir.const_prim.ptype core.slot of=js-ir.const_prim key=ptype kind=atom required=true present=true
 
 @js-ir.literal core.type of=js-ir.literal extends=js-ir.value closed=true content=raw

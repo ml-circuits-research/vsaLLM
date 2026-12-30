@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>jsMiniBrain · Typed SOPLang Program Synthesis &amp; Execution-Feedback Workspace</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>jsMiniBrain</h1>
+      <span class="subtitle">Standalone VSA Program Synthesis · Typed SOPLang IR · Preview &amp; Native JS Repair</span>
+    </div>
+    <div class="badges">
+      <span id="status-badge" class="badge pending">Initializing Worker…</span>
+      <span id="asset-badge" class="badge neutral">Policy: —</span>
+      <button id="reset-btn" type="button" class="btn secondary">Reset Project</button>
+    </div>
+  </header>
+
+  <main class="workspace-grid">
+    <!-- Left column: Request Conversation + Structured Examples Editor -->
+    <section class="panel col-left">
+      <div class="panel-header">
+        <h2>1. Request &amp; Multi-Turn Conversation</h2>
+      </div>
+      <div id="chat-log" class="chat-log" aria-live="polite">
+        <div class="empty-hint">
+          Describe a JavaScript function or revision in ordinary wording. Supply optional visible examples below so
+          <code>run-checks</code> can inspect intermediate expression values and repair mistakes.
+        </div>
+      </div>
+      <form id="request-form" class="request-form">
+        <label for="request-input" class="sr-only">Programming request</label>
+        <textarea
+          id="request-input"
+          rows="3"
+          placeholder="Example: Write a function returning the second largest distinct number in a list, or null when fewer than two exist."
+          required
+        ></textarea>
+        <div class="form-actions">
+          <button id="send-btn" type="submit" class="btn primary">Run Policy Turn</button>
+        </div>
+      </form>
+
+      <div class="panel-subheader">
+        <h3>Visible Examples Editor (<code>@ex.*</code>)</h3>
+        <button id="add-example-btn" type="button" class="btn small">+ Add Example</button>
+      </div>
+      <div id="examples-list" class="examples-list"></div>
+    </section>
+
+    <!-- Center column: Live Project Files, Exported JavaScript & SOPLang js-ir Circuit -->
+    <section class="panel col-center">
+      <div class="panel-header">
+        <h2>2. Project Source &amp; SOPLang <code>js-ir</code> Circuit</h2>
+        <div class="tab-group">
+          <button id="tab-js-btn" type="button" class="tab active">JavaScript (<code>src/solution.mjs</code>)</button>
+          <button id="tab-sop-btn" type="button" class="tab">SOPLang <code>js-ir</code> (<code>.sop</code>)</button>
+          <button id="download-js-btn" type="button" class="btn small">Download .mjs</button>
+        </div>
+      </div>
+      <pre id="code-view" class="code-view">// Generated JavaScript export appears here as the policy edits the typed graph.</pre>
+
+      <div class="panel-subheader">
+        <h3>3. Expression Preview &amp; Isolated Native JS Checks</h3>
+        <span id="parity-badge" class="badge neutral">Preview ↔ Native: —</span>
+      </div>
+      <div id="checks-view" class="checks-view">
+        <div class="empty-hint">No checks executed yet.</div>
+      </div>
+    </section>
+
+    <!-- Right column: "How did you get that?" Decision & Evidence Inspector -->
+    <section class="panel col-right">
+      <div class="panel-header">
+        <h2>4. How Did You Get That?</h2>
+      </div>
+      <div class="inspector-section">
+        <h3>Policy Decisions (<code>Reading → Retrieval ↔ Deduction → Decision</code>)</h3>
+        <ol id="decisions-list" class="decisions-list"></ol>
+      </div>
+      <div class="inspector-section">
+        <h3>Selected Step, Spans &amp; Sourced <code>k-js</code> Evidence</h3>
+        <pre id="evidence-detail" class="evidence-detail">Select a decision step to inspect its typed handles, request code spans, sourced k-js records, and deductions.</pre>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

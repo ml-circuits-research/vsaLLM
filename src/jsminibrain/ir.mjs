@@ -939,6 +939,7 @@ export function parseProgramFromSop(sopText) {
   let maxLit = 0
   let maxNode = 0
   let maxNative = 0
+  const pendingReturns = []
 
   for (const rawLine of String(sopText ?? '').split('\n')) {
     const line = rawLine.trim()
@@ -1096,17 +1097,21 @@ export function parseProgramFromSop(sopText) {
         deleted: false
       })
     } else if (type === 'js-ir.return') {
-      maxNode++
-      prog.nodes.push({
-        id: `node.${maxNode}`,
-        fnId: String(slots.fn),
-        op: 'op.return',
-        family: 'compute',
-        outType: 'type.any',
-        args: {a: String(slots.value), b: 'arg.none', c: 'arg.none'},
-        deleted: false
-      })
+      pendingReturns.push({fnId: String(slots.fn), value: String(slots.value)})
     }
+  }
+
+  for (const ret of pendingReturns) {
+    maxNode++
+    prog.nodes.push({
+      id: `node.${maxNode}`,
+      fnId: ret.fnId,
+      op: 'op.return',
+      family: 'compute',
+      outType: 'type.any',
+      args: {a: ret.value, b: 'arg.none', c: 'arg.none'},
+      deleted: false
+    })
   }
 
   prog.nextFnSeq = maxFn + 1

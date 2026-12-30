@@ -1,0 +1,758 @@
+// Steps 1–6 · Unified Cognitive Architecture Loop for jsMiniBrain (`src/jsminibrain/loop.mjs`) — jsMiniBrain.md §2, §4, §5.
+// Browser-safe ES module (zero `node:` imports, zero open-class word lists, zero WebMeet/vsaLLM dialogue weights).
+//
+// Shared identically by:
+//   - Browser Web Worker (`web-jsminibrain/worker.mjs`)
+//   - Training Episode Replayer & Binary Shard Packer (`training/replay-jsminibrain.mjs`)
+//   - Python <-> JS Float32 Parity Verifier (`scripts/verify-jsminibrain-parity.mjs`)
+//
+// Six-step path per request turn:
+//   1. Reading (`readProgrammingRequest` via `syntacticChunker`)
+//   2. Retrieval <-> 3. Deduction (`buildJsMiniBrainWorkingMemory` over `sessionState`, `history`, `k-js` + `knowledgeBase`)
+//   4. Decision (`jsMiniBrain` standalone VSA policy with successive argument conditioning)
+//   5. Execution (`executeJsMiniBrainTool`: structural graph edit or `run-checks` returning real intermediate traces & mismatches)
+//   6. Update (commit valid edits/checks to `sessionState`, append exchange to `history`, refresh `workingMemory` wires)
+
+import {encodeCircuit} from '../vsa/encoder.mjs'
+import {wire, str, atom, ref} from '../vsa/wires.mjs'
+import {readProgrammingRequest} from './reading.mjs'
+import {
+  createEmptyProgramGraph,
+  cloneProgramGraph,
+  registerReadingLiterals,
+  applyProgramEdit,
+  buildProgramStateWires,
+  serializeProgramToSop,
+  findUnfilledHoles
+} from './ir.mjs'
+import {exportProgramToJavaScript} from './exporter.mjs'
+import {runProgramChecks} from './runner.mjs'
+import {createCodeKnowledgeBase} from './kb-code.mjs'
+
+export function createEmptyJsSessionState({modulePath = 'src/solution.mjs', exportName = 'solve'} = {}) {
+  return {
+    turnIndex: 0,
+    program: createEmptyProgramGraph({modulePath, exportName}),
+    examples: [],
+    openQuestion: null,
+    submittedFnId: null,
+    submittedCode: '',
+    submittedSop: ''
+  }
+}
+
+export function createEmptyJsHistory() {
+  return []
+}
+
+export async function buildJsMiniBrainWorkingMemory({
+  sessionState,
+  reading,
+  codeKb = null,
+  enableDeduction = true
+}) {
+  const prog = sessionState?.program ?? createEmptyProgramGraph()
+  const activeExamples =
+    (reading?.examples?.length ?? 0) > 0 ? reading.examples : sessionState?.examples ?? []
+
+  let kbResult = {retrievedRecords: [], deductions: [], ambiguities: [], kbWires: []}
+  if (codeKb) {
+    kbResult = await codeKb.retrieveAndDeduceForRequest(reading)
+    if (!enableDeduction) {
+      kbResult = {
+        ...kbResult,
+        deductions: [],
+        ambiguities: [],
+        kbWires: kbResult.kbWires.filter(w => w.type === 'kb.js.record')
+      }
+    }
+  }
+
+  const holes = findUnfilledHoles(prog)
+  const checkStatus = prog.lastCheck?.status || 'unchecked'
+  const hasUnitMismatch = kbResult.deductions.some(d => d.kind === 'unit_mismatch')
+  const hasAmbiguity = kbResult.ambiguities.length > 0
+
+  const summaryWire = wire(
+    'wm.summary',
+    'wm.js.summary',
+    atom('hasProgram', prog.functions.length > 0 ? 'true' : 'false'),
+    atom('fnCount', String(prog.functions.length)),
+    atom('holeCount', String(holes.length)),
+    atom('exampleCount', String(activeExamples.length)),
+    atom('checkStatus', checkStatus),
+    atom('hasAmbiguity', hasAmbiguity ? 'true' : 'false'),
+    atom('hasUnitMismatch', hasUnitMismatch ? 'true' : 'false')
+  )
+
+  return {
+    activeExamples,
+    holes,
+    retrievedRecords: kbResult.retrievedRecords,
+    deductions: kbResult.deductions,
+    ambiguities: kbResult.ambiguities,
+    summaryWires: [summaryWire],
+    selectableWires: kbResult.kbWires
+  }
+}
+
+export function encodeTurnStateForDecision(config, sessionState, reading, workingMemory) {
+  const publicIds = new Set((config?.public ?? []).map(w => w.id))
+  const readingIds = new Set((reading?.wires ?? []).map(w => w.id))
+  const stateWires = buildProgramStateWires(sessionState.program, {
+    knownIds: new Set([...publicIds])
+  })
+  const registerWires = stateWires.filter(w => w.type === 'vm.value')
+  const summaryWires = workingMemory?.summaryWires ?? []
+  const selectableWmWires = workingMemory?.selectableWires ?? []
+
+  // Ensure no wire ID collides between `stateWires` and `reading.wires`
+  const stateIdSet = new Set([...publicIds, ...stateWires.map(w => w.id)])
+  const cleanReadingWires = (reading?.wires ?? []).filter(w => !stateIdSet.has(w.id))
+  const cleanSummaryWires = summaryWires.filter(w => !stateIdSet.has(w.id) && !readingIds.has(w.id))
+  const cleanSelectableWires = selectableWmWires.filter(
+    w => !stateIdSet.has(w.id) && !readingIds.has(w.id)
+  )
+
+  const inputWires = [...cleanReadingWires, ...cleanSummaryWires, ...cleanSelectableWires]
+  const enc = encodeCircuit(config, stateWires, inputWires)
+  enc.message = {
+    wires: [...registerWires, ...inputWires],
+    words: reading?.words ?? [],
+    pauses: reading?.pauses ?? [],
+    summary: cleanSummaryWires
+  }
+
+  return {
+    enc,
+    stateWires,
+    inputWires,
+    summaryWires: cleanSummaryWires,
+    selectableWmWires: cleanSelectableWires,
+    allVisibleWires: [...stateWires, ...inputWires]
+  }
+}
+
+export function appendJsStepResultWires(encoded, stepWires) {
+  if (!encoded || !Array.isArray(stepWires) || stepWires.length === 0) return encoded
+  const existingIds = new Set(encoded.enc.handles.filter(Boolean))
+  const fresh = stepWires.filter(w => w?.id && !existingIds.has(w.id))
+  if (fresh.length === 0) {
+    // Always advance a decision cell if tool produced an outcome wire
+    return encoded
+  }
+  encoded.enc.add(fresh)
+  if (Array.isArray(encoded.enc.message?.wires)) {
+    encoded.enc.message.wires.push(...fresh)
+  }
+  if (Array.isArray(encoded.allVisibleWires)) {
+    encoded.allVisibleWires.push(...fresh)
+  }
+  return encoded
+}
+
+const EDIT_TOOLS = new Set([
+  'tool.js-fn-def',
+  'tool.js-param-add',
+  'tool.js-literal-add',
+  'tool.js-node-add',
+  'tool.js-bind-arg',
+  'tool.js-replace-arg',
+  'tool.js-replace-op',
+  'tool.js-wrap-branch',
+  'tool.js-delete-node'
+])
+
+// Step 5 · Execute the single policy-selected tool (`jsMiniBrain.md §2, §3, §4`).
+export async function executeJsMiniBrainTool(
+  call,
+  {
+    stepNumber = 1,
+    sessionState,
+    reading = null,
+    workingMemory = null,
+    codeKb = null,
+    knownCircuitIds = new Set()
+  }
+) {
+  const tool = call?.type ?? ''
+  const args = call?.args ?? {}
+  const prog = sessionState.program
+  const stepTag = `s${stepNumber}`
+
+  if (EDIT_TOOLS.has(tool)) {
+    const res = applyProgramEdit(prog, call)
+    if (!res.ok) {
+      const rejWire = wire(
+        `rej.${stepTag}`,
+        'host.rejection',
+        str('op', tool),
+        atom('status', 'rejected'),
+        str('reason', res.reason || 'invalid_edit')
+      )
+      return {
+        nextSessionState: sessionState,
+        wires: [rejWire],
+        outcome: {
+          status: 'rejected',
+          tool,
+          reason: res.reason || 'invalid_edit'
+        }
+      }
+    }
+
+    const nextProg = res.prog
+    const emitWires = []
+    let subjectWireId = res.createdId || res.editedId || 'arg.none'
+
+    if (res.createdId) {
+      if (tool === 'tool.js-fn-def') {
+        const fn = nextProg.functions.find(f => f.id === res.createdId)
+        emitWires.push(
+          wire(
+            fn.id,
+            'js.fn',
+            atom('kind', fn.kind),
+            atom('returnType', fn.returnType),
+            atom('isFocus', 'true'),
+            atom('hasReturn', 'false')
+          )
+        )
+      } else if (tool === 'tool.js-param-add') {
+        const p = nextProg.params.find(x => x.id === res.createdId)
+        emitWires.push(
+          wire(
+            p.id,
+            'js.param',
+            ref('fn', p.fnId),
+            atom('index', String(p.index + 1)),
+            atom('ptype', p.ptype)
+          )
+        )
+      } else if (tool === 'tool.js-literal-add') {
+        const lit = nextProg.literals[res.createdId]
+        const valWireId = `litval.${stepTag}.${lit.id}`
+        emitWires.push(
+          wire(valWireId, 'vm.value', str('text', String(lit.raw ?? lit.value).slice(0, 64)), str('register', 'literal'))
+        )
+        emitWires.push(
+          wire(
+            lit.id,
+            'js.literal',
+            atom('ptype', lit.ptype || 'type.any'),
+            atom('encoding', lit.encoding || 'json'),
+            ref('value', valWireId)
+          )
+        )
+      } else if (tool === 'tool.js-node-add' || tool === 'tool.js-wrap-branch') {
+        const n = nextProg.nodes.find(x => x.id === res.createdId)
+        const safe = h => (h && h !== 'arg.none' && (knownCircuitIds.has(h) || h === res.createdId) ? h : 'arg.none')
+        emitWires.push(
+          wire(
+            n.id,
+            'js.node',
+            ref('fn', n.fnId),
+            ref('op', n.op),
+            atom('family', n.family),
+            atom('outType', n.outType),
+            atom('hasHole', findUnfilledHoles(nextProg, n.fnId).some(h => h.nodeId === n.id) ? 'true' : 'false'),
+            ref('a', safe(n.args.a)),
+            ref('b', safe(n.args.b)),
+            ref('c', safe(n.args.c))
+          )
+        )
+      }
+    }
+
+    const resWireId = `res.${stepTag}`
+    const byTarget =
+      subjectWireId !== 'arg.none' &&
+      (knownCircuitIds.has(subjectWireId) || emitWires.some(w => w.id === subjectWireId))
+        ? subjectWireId
+        : 'arg.none'
+    emitWires.push(
+      wire(
+        resWireId,
+        'vm.result',
+        ref('by', byTarget),
+        atom('status', 'ok'),
+        atom('count', String(nextProg.revision))
+      )
+    )
+
+    return {
+      nextSessionState: {
+        ...sessionState,
+        program: nextProg,
+        submittedFnId: null
+      },
+      wires: emitWires,
+      outcome: {
+        status: 'ok',
+        tool,
+        createdId: res.createdId ?? null,
+        editedId: res.editedId ?? null,
+        summary: res.summary
+      }
+    }
+  }
+
+  if (tool === 'tool.js-knowledge-find') {
+    const qId = String(args.query ?? '')
+    const dom = String(args.domain ?? 'kbdom.all')
+    let queryText = qId
+    const spanHit = reading?.codeSpans?.find(s => s.spanId === qId)
+    if (spanHit) queryText = spanHit.kind === 'inline' ? spanHit.content : spanHit.raw
+    else {
+      const valWire = reading?.wires?.find(w => w.id === qId && w.type === 'vm.value')
+      if (valWire) queryText = String(valWire.slots.find(([k]) => k === 'text')?.[2] ?? qId)
+    }
+    const found = codeKb ? await codeKb.findRecords(queryText, dom) : {status: 'miss', records: []}
+    const outWires = []
+    for (const rec of (found.records ?? []).slice(0, 6)) {
+      const recWireId = `kb.${stepTag}.${rec.id}`
+      if (!knownCircuitIds.has(recWireId)) {
+        outWires.push(
+          wire(
+            recWireId,
+            'kb.js.record',
+            atom('recType', rec.type),
+            atom('domain', String(rec.fields.domain || rec.fields.owner_type || 'general')),
+            atom('mutates', String(rec.fields.mutates ?? 'false')),
+            str('name', String(rec.fields.name || rec.fields.api || rec.id))
+          )
+        )
+      }
+    }
+    outWires.push(
+      wire(
+        `res.${stepTag}`,
+        'vm.result',
+        ref('by', knownCircuitIds.has(qId) ? qId : 'arg.none'),
+        atom('status', found.status),
+        atom('count', String(found.records?.length ?? 0))
+      )
+    )
+    return {
+      nextSessionState: sessionState,
+      wires: outWires,
+      outcome: {
+        status: 'ok',
+        tool,
+        queryText,
+        foundCount: found.records?.length ?? 0,
+        origin: 'policy_lookup'
+      }
+    }
+  }
+
+  if (tool === 'tool.js-knowledge-get') {
+    const recHandle = String(args.record ?? '')
+    const rawId = recHandle.replace(/^kb\.(?:s\d+\.)?/, '')
+    const rec = codeKb ? codeKb.getRecord(rawId) : null
+    const resWire = wire(
+      `res.${stepTag}`,
+      'vm.result',
+      ref('by', knownCircuitIds.has(recHandle) ? recHandle : 'arg.none'),
+      atom('status', rec ? 'found' : 'miss'),
+      atom('count', rec ? '1' : '0')
+    )
+    return {
+      nextSessionState: sessionState,
+      wires: [resWire],
+      outcome: {
+        status: rec ? 'ok' : 'miss',
+        tool,
+        recordId: rawId,
+        record: rec,
+        origin: 'policy_lookup'
+      }
+    }
+  }
+
+  if (tool === 'tool.js-run-checks') {
+    const fnId = String(args.fn || 'fn.1').replace(/^@/, '')
+    const examples = workingMemory?.activeExamples ?? sessionState.examples ?? []
+    const chk = runProgramChecks(prog, examples, {entryFnId: fnId})
+    const nextProg = cloneProgramGraph(prog)
+    nextProg.lastCheck = chk
+
+    const stepWires = []
+    const chkWireId = `chk.${stepTag}`
+    stepWires.push(
+      wire(
+        chkWireId,
+        'js.check',
+        atom('status', chk.status),
+        atom('passed', String(chk.passedCount ?? 0)),
+        atom('failed', String(chk.failedCount ?? 0)),
+        atom('parity', chk.previewNativeParity ? 'match' : 'diverged')
+      )
+    )
+
+    for (const [ti, tr] of (chk.traces ?? []).slice(0, 8).entries()) {
+      if (!knownCircuitIds.has(tr.nodeId)) continue
+      const obsValId = `obsval.${stepTag}.${ti + 1}`
+      const obsId = `obs.${stepTag}.${ti + 1}`
+      stepWires.push(
+        wire(obsValId, 'vm.value', str('text', String(tr.observedPreview).slice(0, 48)), str('register', 'trace'))
+      )
+      stepWires.push(
+        wire(
+          obsId,
+          'js.trace',
+          ref('node', tr.nodeId),
+          atom('vtype', tr.valueType),
+          atom('relationToExpected', tr.relationToExpected || 'intermediate'),
+          ref('observed', obsValId)
+        )
+      )
+    }
+
+    for (const [mi, mis] of (chk.mismatches ?? []).slice(0, 4).entries()) {
+      const nRef = knownCircuitIds.has(mis.returnNodeId) ? mis.returnNodeId : 'arg.none'
+      stepWires.push(
+        wire(
+          `mis.${stepTag}.${mi + 1}`,
+          'js.mismatch',
+          ref('node', nRef),
+          atom('kind', mis.kind),
+          atom('actualSign', mis.actualSign || 'none'),
+          atom('orderHint', mis.orderHint || 'none')
+        )
+      )
+    }
+
+    return {
+      nextSessionState: {
+        ...sessionState,
+        program: nextProg,
+        examples
+      },
+      wires: stepWires,
+      outcome: {
+        status: 'ok',
+        tool,
+        checkStatus: chk.status,
+        passedCount: chk.passedCount,
+        failedCount: chk.failedCount,
+        previewNativeParity: chk.previewNativeParity,
+        traces: chk.traces,
+        mismatches: chk.mismatches
+      }
+    }
+  }
+
+  if (tool === 'tool.js-ask') {
+    const qKind = String(args.kind || 'qkind.missing_example')
+    const about = String(args.about || 'arg.none')
+    const questionText = renderClarificationQuestion(qKind)
+    const resWire = wire(
+      `res.${stepTag}`,
+      'vm.result',
+      ref('by', knownCircuitIds.has(about) ? about : 'arg.none'),
+      atom('status', 'asked'),
+      atom('count', '1')
+    )
+    return {
+      nextSessionState: {
+        ...sessionState,
+        openQuestion: {kind: qKind, about, text: questionText}
+      },
+      wires: [resWire],
+      outcome: {
+        status: 'ok',
+        tool,
+        questionKind: qKind,
+        reply: questionText
+      }
+    }
+  }
+
+  if (tool === 'tool.js-submit') {
+    const fnId = String(args.fn || 'fn.1').replace(/^@/, '')
+    const holes = findUnfilledHoles(prog)
+    if (holes.length > 0 || !prog.functions.some(f => f.id === fnId)) {
+      const reason = holes.length > 0 ? `unfinished_holes:${holes.length}` : `unknown_fn:${fnId}`
+      const rejWire = wire(
+        `rej.${stepTag}`,
+        'host.rejection',
+        str('op', tool),
+        atom('status', 'rejected'),
+        str('reason', reason)
+      )
+      return {
+        nextSessionState: sessionState,
+        wires: [rejWire],
+        outcome: {
+          status: 'rejected',
+          tool,
+          reason
+        }
+      }
+    }
+    const exported = exportProgramToJavaScript(prog, {esModule: true, instrumented: false})
+    const sopText = serializeProgramToSop(prog, {reading})
+    const resWire = wire(
+      `res.${stepTag}`,
+      'vm.result',
+      ref('by', knownCircuitIds.has(fnId) ? fnId : 'arg.none'),
+      atom('status', 'submitted'),
+      atom('count', String(prog.nodes.filter(n => !n.deleted).length))
+    )
+    const checkSummary = prog.lastCheck
+      ? prog.lastCheck.untested
+        ? 'Program exported (untested: no visitor examples supplied).'
+        : `Program exported (${prog.lastCheck.passedCount}/${prog.lastCheck.passedCount + prog.lastCheck.failedCount} visible checks passed).`
+      : 'Program exported (not yet tested on visible examples).'
+
+    return {
+      nextSessionState: {
+        ...sessionState,
+        submittedFnId: fnId,
+        submittedCode: exported.code,
+        submittedSop: sopText,
+        openQuestion: null
+      },
+      wires: [resWire],
+      outcome: {
+        status: 'ok',
+        tool,
+        submittedFnId: fnId,
+        exportedCode: exported.code,
+        sopCircuit: sopText,
+        reply: checkSummary
+      }
+    }
+  }
+
+  const rejWire = wire(
+    `rej.${stepTag}`,
+    'host.rejection',
+    str('op', tool),
+    atom('status', 'rejected'),
+    str('reason', 'unknown_tool')
+  )
+  return {
+    nextSessionState: sessionState,
+    wires: [rejWire],
+    outcome: {status: 'rejected', tool, reason: 'unknown_tool'}
+  }
+}
+
+function renderClarificationQuestion(qKind) {
+  switch (qKind) {
+    case 'qkind.ambiguous_order':
+      return 'Several orderings fit your request (for example length versus alphabetical order). Which ordering do you want?'
+    case 'qkind.duplicate_policy':
+      return 'How should duplicate values be handled? Please share an example with repeated values.'
+    case 'qkind.input_shape':
+      return 'What fields or types do the input values have in your data?'
+    case 'qkind.conflict_example':
+      return 'The earlier examples conflict with this change. What outputs do you expect now?'
+    default:
+      return 'Could you share an input/output example to pin down the behavior?'
+  }
+}
+
+// Execute one complete visitor turn using the learned `jsMiniBrain` policy (`jsMiniBrain.md §2 & §5`).
+export async function runJsMiniBrainTurn({
+  text,
+  examples = [],
+  sessionState,
+  history = [],
+  policy,
+  reader,
+  codeKb = null,
+  config,
+  enableDeduction = true,
+  maxDecisions = 64
+}) {
+  const t0 = performance.now()
+  const reading = readProgrammingRequest(text, reader, {examples})
+  let currentState = {
+    ...sessionState,
+    program: registerReadingLiterals(sessionState.program, reading),
+    examples: reading.examples.length > 0 ? reading.examples : sessionState.examples
+  }
+
+  const wm = await buildJsMiniBrainWorkingMemory({
+    sessionState: currentState,
+    reading,
+    codeKb,
+    enableDeduction
+  })
+
+  const encoded = encodeTurnStateForDecision(config, currentState, reading, wm)
+  const stepper = policy.begin({
+    inputWires: encoded.allVisibleWires,
+    workingMemory: wm
+  })
+
+  const decisions = []
+  const outcomes = []
+  let firstCompleteCode = null
+  let stopReason = 'host_limit'
+  let consecutiveRejections = 0
+
+  for (let step = 1; step <= maxDecisions; step++) {
+    const dec = stepper(encoded.enc)
+    if (dec.stop) {
+      decisions.push({step, call: null, stop: true, metrics: dec.metrics, latencyMs: dec.latencyMs})
+      stopReason = 'policy_stop'
+      break
+    }
+    if (dec.missingSlot || !dec.call) {
+      decisions.push({
+        step,
+        call: null,
+        stop: false,
+        missingSlot: dec.missingSlot,
+        metrics: dec.metrics,
+        latencyMs: dec.latencyMs
+      })
+      stopReason = 'missing_slot'
+      break
+    }
+
+    const knownCircuitIds = new Set(encoded.enc.handles.filter(Boolean))
+    const execRes = await executeJsMiniBrainTool(dec.call, {
+      stepNumber: step,
+      sessionState: currentState,
+      reading,
+      workingMemory: wm,
+      codeKb,
+      knownCircuitIds
+    })
+
+    decisions.push({
+      step,
+      call: dec.call,
+      stop: false,
+      metrics: dec.metrics,
+      latencyMs: dec.latencyMs
+    })
+    outcomes.push(execRes.outcome)
+    currentState = execRes.nextSessionState
+    appendJsStepResultWires(encoded, execRes.wires)
+
+    if (!firstCompleteCode && findUnfilledHoles(currentState.program).length === 0 && currentState.program.functions.length > 0) {
+      const exp = exportProgramToJavaScript(currentState.program)
+      if (exp.ok) firstCompleteCode = exp.code
+    }
+
+    if (execRes.outcome.status === 'rejected') {
+      consecutiveRejections++
+      if (consecutiveRejections >= 3) {
+        stopReason = 'repeated_rejection'
+        break
+      }
+    } else {
+      consecutiveRejections = 0
+    }
+  }
+
+  const finalExport = exportProgramToJavaScript(currentState.program)
+  const finalSop = serializeProgramToSop(currentState.program, {reading})
+  const replyOutput =
+    outcomes.findLast(o => o.reply)?.reply ||
+    (finalExport.ok
+      ? 'Draft program constructed (policy stopped prior to explicit submit).'
+      : 'Program remains incomplete.')
+
+  const nextState = {
+    ...currentState,
+    turnIndex: (sessionState.turnIndex ?? 0) + 1
+  }
+  const exchange = {
+    turnIndex: sessionState.turnIndex ?? 0,
+    reading,
+    workingMemory: {
+      retrievedRecords: wm.retrievedRecords,
+      deductions: wm.deductions,
+      ambiguities: wm.ambiguities
+    },
+    decisions,
+    outcomes,
+    stopReason,
+    firstCompleteCode,
+    finalCode: currentState.submittedCode || (finalExport.ok ? finalExport.code : ''),
+    sopCircuit: currentState.submittedSop || finalSop,
+    lastCheck: currentState.program.lastCheck,
+    replyText: replyOutput,
+    elapsedMs: Number((performance.now() - t0).toFixed(2))
+  }
+
+  return {
+    replyText: replyOutput,
+    sessionState: nextState,
+    history: [...history, exchange],
+    exchange
+  }
+}
+
+export function createJsMiniBrainSession({
+  policy,
+  reader,
+  codeKb = null,
+  sopText = '',
+  config,
+  enableDeduction = true
+}) {
+  const activeCodeKb = codeKb ?? createCodeKnowledgeBase({sopText})
+  let sessionState = createEmptyJsSessionState()
+  let history = createEmptyJsHistory()
+
+  return {
+    getState: () => sessionState,
+    getHistory: () => history,
+    getAssetReport: () => ({
+      application: 'jsMiniBrain',
+      mode: policy.mode,
+      contractVersion: config.contractVersion,
+      datasetHash: config.dataset,
+      argConditioning: policy.manifest?.argConditioning ?? 'none',
+      untrained: policy.untrained,
+      parameterCount: policy.parameterCount,
+      vocabSize: policy.vocabSize,
+      policyBytes: policy.archiveByteLength,
+      readerName: reader.readerName,
+      readerBytes: reader.readerByteLength,
+      kbRecords: activeCodeKb.recordCount
+    }),
+    async send(text, {examples = []} = {}) {
+      const res = await runJsMiniBrainTurn({
+        text,
+        examples,
+        sessionState,
+        history,
+        policy,
+        reader,
+        codeKb: activeCodeKb,
+        config,
+        enableDeduction
+      })
+      sessionState = res.sessionState
+      history = res.history
+      return res
+    },
+    setExamples(examples) {
+      sessionState = {
+        ...sessionState,
+        examples: Array.isArray(examples) ? examples : []
+      }
+      if (sessionState.program.functions.length > 0) {
+        const chk = runProgramChecks(sessionState.program, sessionState.examples)
+        const nextProg = cloneProgramGraph(sessionState.program)
+        nextProg.lastCheck = chk
+        sessionState = {...sessionState, program: nextProg}
+        return chk
+      }
+      return null
+    },
+    reset() {
+      sessionState = createEmptyJsSessionState()
+      history = createEmptyJsHistory()
+    }
+  }
+}
