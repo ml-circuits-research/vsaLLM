@@ -472,6 +472,8 @@ export async function executeSelectedTool(
               ...(resolvedAssert.targetEntity ? {targetEntity: resolvedAssert.targetEntity} : {}),
               ...(resolvedAssert.fromGender ? {fromGender: resolvedAssert.fromGender} : {}),
               ...(resolvedAssert.toGender ? {toGender: resolvedAssert.toGender} : {}),
+              ...(resolvedAssert.ruleQuantifier ? {ruleQuantifier: resolvedAssert.ruleQuantifier} : {}),
+              ...(resolvedAssert.existentialObj ? {existentialObj: true} : {}),
               ...(resolvedAssert.binaryRel
                 ? {
                     binaryRel: resolvedAssert.binaryRel,
@@ -573,7 +575,14 @@ export async function executeSelectedTool(
         activeDeclaredEntities(sessionState, proj.declaredEntities)
       const solved = solveReasonQuery(
         rs,
-        {op: resolvedQuery.op, rel: resolvedQuery.rel, subject: subj, object: obj, prop},
+        {
+          op: resolvedQuery.op,
+          rel: resolvedQuery.rel,
+          subject: subj,
+          object: obj,
+          prop,
+          ...(resolvedQuery.binaryQueryRel ? {binaryQueryRel: resolvedQuery.binaryQueryRel} : {})
+        },
         {
           cs: kb?.commonsense,
           knowledgeFacts: kFacts,

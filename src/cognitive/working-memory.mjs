@@ -46,6 +46,7 @@ import {
   readUnifiedToldFacts,
   projectPremisesFromToldFacts
 } from './state.mjs'
+import {getActiveDeductionEngine, projectPremisesToTypedAtoms} from './deduction-strategy.mjs'
 import {
   deduceStoryArithmetic,
   deduceNarrativeEventOrder,
@@ -430,12 +431,13 @@ export async function retrieveFromSession(sessionState, history, partReading, kb
 export async function retrieveFacts(sessionCtx, kb, partReading, history = []) {
   const facts = [...sessionCtx.facts]
   const referents = [...sessionCtx.referents]
+  const doubts = [...(sessionCtx.doubts ?? [])]
   const nothings = []
   let fIdx = facts.length
   let rIdx = referents.length
 
   if (!kb) {
-    return {...sessionCtx, facts, referents, nothings, conclusions: []}
+    return {...sessionCtx, facts, referents, doubts, nothings, conclusions: []}
   }
 
   // Collect active told third-party proper names so lowercase ConceptNet common-noun homographs
@@ -513,6 +515,59 @@ export async function retrieveFacts(sessionCtx, kb, partReading, history = []) {
         origin: 'commonsense',
         source: t.source || 'commonsense'
       })
+    }
+    // Surface multi-holder KB ambiguity (`biography` distinct historical figures across periods)
+    if (m.isProper && clean.includes(' ') && typeof kb.find === 'function') {
+      const dispName = stripLeadingArticles(m.text) || clean
+      const bioRes = await kb.find(clean, 'knowledge.biography')
+      const exactBio = (bioRes?.records ?? []).filter(
+        r => r.type === 'k.biographies.person' && normKey(r.fields?.name) === clean
+      )
+      if (exactBio.length > 1) {
+        const dispBioName = String(exactBio[0]?.fields?.name || dispName).trim()
+        const holderDescs = []
+        for (const r of exactBio) {
+          const occ = String(r.fields?.occupation || '').toLowerCase()
+          const byr = String(r.fields?.birth_year || '').trim()
+          const bpl = String(r.fields?.birthplace || '').trim()
+          const desc = [occ, byr ? `b. ${byr}` : '', bpl].filter(Boolean).join(', ')
+          if (desc && !holderDescs.includes(desc)) holderDescs.push(desc)
+          if (bpl) {
+            facts.push({
+              id: `wm.f${++fIdx}`,
+              owner: dispBioName,
+              field: 'birthplace',
+              aliases: [],
+              unit: '',
+              subject: dispBioName,
+              relation: 'birthplace',
+              value: byr ? `${bpl} (${byr})` : bpl,
+              summary: `${dispBioName} birthplace ${bpl} ${byr}`.trim(),
+              polarity: 'pos',
+              quantifier: 'all',
+              origin: 'public',
+              source: r.source || 'knowledge.biography'
+            })
+          }
+        }
+        if (holderDescs.length > 1) {
+          doubts.push({
+            id: `wm.d${doubts.length + 1}`,
+            kind: 'multi_holder',
+            spanLabel: dispBioName,
+            candidates: holderDescs,
+            holders: exactBio.map(r => ({
+              id: r.id,
+              name: r.fields?.name || dispBioName,
+              birth_year: r.fields?.birth_year || '',
+              birthplace: r.fields?.birthplace || '',
+              occupation: String(r.fields?.occupation || '').toLowerCase(),
+              source: r.source || 'knowledge.biography'
+            })),
+            reply: `Multiple historical figures match ${dispBioName}: ${holderDescs.join('; ')}.`
+          })
+        }
+      }
     }
   }
 
@@ -624,7 +679,7 @@ export async function retrieveFacts(sessionCtx, kb, partReading, history = []) {
     }
   }
 
-  return {...sessionCtx, facts, referents, nothings, oddOneOutCandidate, choiceConclusion, cycleConclusion, hasChoiceOptions, conclusions: []}
+  return {...sessionCtx, facts, referents, doubts, nothings, oddOneOutCandidate, choiceConclusion, cycleConclusion, hasChoiceOptions, conclusions: []}
 }
 
 // Match quantities mentioned in `proj.contentWords` (returning matched items with their earliest token position).
@@ -1438,7 +1493,17 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
     const partClausesAll = extractReadingClauses(partReading)
     const hasFormalRuleContext =
       Boolean(partEmbeddedClaim?.isTruthFrame) ||
-      rs.premises.some(p => Array.isArray(p?.antecedents) && p.antecedents.length >= 1) ||
+      rs.premises.some(
+        p =>
+          (Array.isArray(p?.antecedents) && p.antecedents.length >= 1) ||
+          Boolean(p?.binaryRel) ||
+          (Array.isArray(p?.relativeClauses) && p.relativeClauses.length >= 1)
+      ) ||
+      partClausesAll.some(
+        c =>
+          (Array.isArray(c.relativeClauses) && c.relativeClauses.length >= 1) ||
+          /^(?:all|every|each|any|no)\s+/i.test(String(c.subjectNP?.rawText ?? ''))
+      ) ||
       extractConjunctiveRulesFromReading(partReading, {isGenericHeadFn: kb?.peekIsGenericTopNoun}).length > 0
 
     for (const cl of partClausesAll) {
@@ -1662,7 +1727,8 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
       if (vLem === 'be' && cl.complements.length === 1 && !cl.subjectNP.conjunctiveModifiers?.length) {
         const c0 = cl.complements[0]
         if (!c0.marker && !parseClockTime(c0.text) && !parseQuantityPhrase(c0.text)) {
-          const cleanS = sRaw.replace(/^(?:all|every|each)\s+/i, '').trim()
+          const isAllQ = /^(?:all|every|each|any)\s+/i.test(sRaw)
+          const cleanS = sRaw.replace(/^(?:all|every|each|any)\s+/i, '').trim()
           const isNegQ = /^no\s+/i.test(sRaw)
           const effS = isNegQ ? sRaw.replace(/^no\s+/i, '').trim() : cleanS
           const effPol = isNegQ ? 'mod.neg' : pol
@@ -1670,29 +1736,41 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
           const effRel = c0.kind === 'modifier' ? 'rel.has_prop' : /^(?:a|an)\s+/i.test(c0.text) ? 'rel.is_a' : 'rel.has_prop'
           rs = applyReasonAssert(
             rs,
-            {rel: effRel, polarity: effPol, weight: effWt, subject: effS, object: c0.text},
+            {
+              rel: effRel,
+              polarity: effPol,
+              weight: effWt,
+              subject: effS,
+              object: c0.text,
+              ...(isNegQ ? {ruleQuantifier: 'no'} : isAllQ ? {ruleQuantifier: 'all'} : {})
+            },
             {cs: kb?.commonsense}
           ).reason
         }
         continue
       }
 
-      // Inline transitive relational fact in formal rule deduction ("The bald eagle chases the rabbit.", "The lion does not see the dog.")
+      // Inline transitive relational fact or binary Horn rule in formal rule deduction ("Every cat that chases a mouse sees a dog.", "Tom chases Jerry.")
       if (hasFormalRuleContext && vLem && !['be', 'have'].includes(vLem) && cl.complements.length >= 1 && !cl.complements[0].marker) {
-        const c0Clean = stripLeadingArticles(cl.complements[0].text)
+        const c0Raw = String(cl.complements[0].text ?? '').trim()
+        const c0Clean = stripLeadingArticles(c0Raw)
         if (c0Clean && !parseClockTime(c0Clean) && !parseQuantityPhrase(c0Clean)) {
-          const cleanS = sRaw.replace(/^(?:all|every|each|the|a|an)\s+/i, '').trim()
+          const isNegQ = /^no\s+/i.test(sRaw)
+          const isAllQ = /^(?:all|every|each|any)\s+/i.test(sRaw)
+          const cleanS = sRaw.replace(/^(?:all|every|each|any|no|the|a|an)\s+/i, '').trim()
           rs = applyReasonAssert(
             rs,
             {
               rel: 'rel.has_prop',
-              polarity: pol,
-              weight: 'wt.all',
+              polarity: isNegQ ? 'mod.neg' : pol,
+              weight: isNegQ ? 'wt.never' : 'wt.all',
               subject: cleanS,
               object: `${vLem} ${c0Clean}`,
               binaryRel: vLem,
               binarySubj: cleanS,
               binaryObj: c0Clean,
+              ...(isNegQ ? {ruleQuantifier: 'no'} : isAllQ ? {ruleQuantifier: 'all'} : {}),
+              ...(/^(?:a|an)\s+/i.test(c0Raw) ? {existentialObj: true} : {}),
               ...(cl.relativeClauses?.length ? {relativeClauses: cl.relativeClauses} : {})
             },
             {cs: kb?.commonsense}
@@ -1724,20 +1802,89 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
       const dispO = solved.displayObject || oHint || solved.object || ''
       const scope = (solved.sources ?? []).includes('session') ? 'told' : 'public'
       if (solved.openQuery && solved.values?.length) {
-        const valAns = solved.values[0]
+        const isMulti = Boolean(solved.multiHolder && solved.values.length > 1)
+        const valAns = isMulti ? solved.values.join('; ') : solved.values[0]
+        if (isMulti) {
+          addDoubt({
+            id: `wm.d${doubts.length + 1}`,
+            kind: 'multi_holder',
+            spanLabel: dispS || valAns,
+            relation: solved.rel || fallbackRel,
+            candidates: solved.values,
+            reply: `Multiple valid records found for ${dispS || 'that'}: ${solved.values.join('; ')}.`
+          })
+        }
         addConc({
           id: `wm.c${conclusions.length + 1}`,
           kind,
           verdict: 'value',
-          subjects: [dispS, valAns].filter(Boolean),
-          subject: dispS || valAns,
+          ...(isMulti ? {multiHolder: true, values: solved.values} : {}),
+          subjects: [dispS, ...solved.values].filter(Boolean),
+          subject: dispS || solved.values[0],
           rel: solved.rel || fallbackRel,
           object: valAns,
           answer: valAns,
           scope,
           summary: `${dispS} ${solved.rel || fallbackRel} ${valAns}`.trim(),
-          shortAnswer: `${valAns}.`,
+          shortAnswer: isMulti ? `Multiple valid records found: ${valAns}.` : `${valAns}.`,
           explanation: solved.steps?.length ? `${valAns} (${solved.steps.map(s => s.replace(/\s*\[[^\]]+\]$/, '')).join('; ')}).` : `${valAns}.`,
+          sources: solved.sources ?? ['session'],
+          premises: solved.steps ?? []
+        })
+        return true
+      }
+      if (solved.twoReadings && Array.isArray(solved.viaNodes) && solved.viaNodes.length > 0) {
+        const twoReply = solved.renderedReply || `Not directly; through ${solved.viaNodes.join(' → ')}, yes.`
+        const cleanSteps = (solved.steps ?? []).map(s => s.replace(/\s*\[[^\]]+\]$/, '')).join('; ')
+        addDoubt({
+          id: `wm.d${doubts.length + 1}`,
+          kind: 'two_readings',
+          spanLabel: `${dispS} ↔ ${dispO}`,
+          subject: dispS,
+          object: dispO,
+          directTruth: 'false',
+          reachableTruth: 'true',
+          via: solved.viaNodes,
+          path: solved.pathNodes ?? [dispS, ...solved.viaNodes, dispO],
+          candidates: ['direct connection (no)', `path through ${solved.viaNodes.join(' → ')} (yes)`],
+          reply: twoReply,
+          explanation: cleanSteps ? `${twoReply.replace(/\.$/, '')} (${cleanSteps}).` : twoReply
+        })
+        addConc({
+          id: `wm.c${conclusions.length + 1}`,
+          kind: 'graph-connectivity',
+          verdict: 'yes',
+          truth: 'true',
+          twoReadings: true,
+          viaNodes: solved.viaNodes,
+          subjects: [dispS, dispO].filter(Boolean),
+          subject: dispS,
+          rel: 'reachable',
+          object: dispO,
+          answer: twoReply,
+          scope,
+          summary: `${dispS} reachable ${dispO} through ${solved.viaNodes.join(' ')}`.trim(),
+          shortAnswer: twoReply,
+          explanation: cleanSteps ? `${twoReply.replace(/\.$/, '')} (${cleanSteps}).` : twoReply,
+          sources: solved.sources ?? ['session'],
+          premises: solved.steps ?? []
+        })
+        addConc({
+          id: `wm.c${conclusions.length + 1}`,
+          kind: 'graph-connectivity',
+          verdict: 'no',
+          truth: 'false',
+          twoReadings: true,
+          viaNodes: solved.viaNodes,
+          subjects: [dispS, dispO].filter(Boolean),
+          subject: dispS,
+          rel: 'connected_to',
+          object: dispO,
+          answer: twoReply,
+          scope,
+          summary: `${dispS} connected_to ${dispO} not directly`.trim(),
+          shortAnswer: twoReply,
+          explanation: cleanSteps ? `${twoReply.replace(/\.$/, '')} (${cleanSteps}).` : twoReply,
           sources: solved.sources ?? ['session'],
           premises: solved.steps ?? []
         })
@@ -1971,13 +2118,23 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
         )
         if (nodeM?.cleanText) src = nodeM.cleanText
       }
+      let qHasMotionVerb = false
+      for (const cl of qClauses) {
+        const vp = cl.verbLemma && kb?.verbSemanticProfile ? await kb.verbSemanticProfile(cl.verbLemma) : null
+        if (vp?.isScheduleOrMotion) {
+          qHasMotionVerb = true
+          break
+        }
+      }
       const inferredObj = asksSingleNodeDegree
         ? 'neighbor_degree'
         : qSent?.howDegree === 'many' || qSent?.isWhQuestion
           ? (proj.contentLemmas.includes('weight') || proj.contentLemmas.includes('cost') ? 'min_weight' : 'min_hops')
           : proj.contentLemmas.includes('adjacent') || proj.contentLemmas.includes('directly')
             ? 'direct_edge'
-            : 'reachable_path'
+            : qHasMotionVerb || proj.contentLemmas.includes('path') || proj.contentLemmas.includes('route')
+              ? 'reachable_path'
+              : ''
       const explicitSteps = inferredObj === 'min_hops' && proj.contentLemmas.includes('step') && !proj.contentLemmas.includes('path')
 
       if (src && (dst || inferredObj === 'neighbor_degree')) {
@@ -2381,6 +2538,85 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
           break
         }
 
+        const isBinRelQuery =
+          qCl.predicate?.kind === 'binary_rel' &&
+          qCl.predicate.rel !== 'connected_to' &&
+          vHead &&
+          vHead !== 'be' &&
+          vHead !== 'have' &&
+          activePremises.some(p => p.binaryRel === qCl.predicate.rel)
+
+        // Iterative `Retrieval ↔ Deduction` fixed-point loop (`Opus §4`):
+        // When `Deduction` needs additional KB taxonomy/lexical edges (`dRes.needs`), retrieve them from `kb`
+        // as typed `origin: 'kb'` atoms without ever passing `kb` or `partProjection` into `Deduction`!
+        let iterKbFacts = [...solverFacts]
+        if (kb?.hypernymChain) {
+          const fulfilledNeeds = []
+          const seenKbEdge = new Set(iterKbFacts.map(f => `${f.rel}|${f.subject}|${f.object}`))
+          for (let roundIdx = 0; roundIdx < 3; roundIdx++) {
+            const typedIn = projectPremisesToTypedAtoms({
+              premises: activePremises,
+              kbFacts: iterKbFacts,
+              declaredEntities: retrieved.declaredNodes ?? []
+            })
+            const qPredTry = isBinRelQuery ? qCl.predicate.rel : (compC?.kind === 'modifier' ? 'has_prop' : 'is_a')
+            const dProbe = getActiveDeductionEngine().deriveConclusions({
+              ...typedIn,
+              needs: fulfilledNeeds,
+              query: {
+                pred: qPredTry,
+                args: [normKey(sText), normKey(oText)],
+                displayArgs: [sText, oText],
+                negated: false
+              }
+            })
+            if (!dProbe.unknown || !dProbe.needs.length) break
+            let addedNeed = false
+            for (const nd of dProbe.needs) {
+              const nk = `${nd.pred}:${nd.term}`
+              if (fulfilledNeeds.includes(nk)) continue
+              fulfilledNeeds.push(nk)
+              if (nd.pred === 'is_a') {
+                const chain = await kb.hypernymChain(nd.term, 6)
+                for (let ci = 0; ci + 1 < chain.length; ci++) {
+                  const child = normKey(chain[ci])
+                  const parent = normKey(chain[ci + 1])
+                  const ek = `is_a|${child}|${parent}`
+                  if (child && parent && child !== parent && !seenKbEdge.has(ek)) {
+                    seenKbEdge.add(ek)
+                    iterKbFacts.push({
+                      subject: child,
+                      rawSubject: chain[ci],
+                      rel: 'is_a',
+                      object: parent,
+                      rawObject: chain[ci + 1],
+                      polarity: 1,
+                      weight: 1.0,
+                      weightLabel: 'all',
+                      origin: 'knowledge',
+                      source: 'wordnet 3.1'
+                    })
+                    addedNeed = true
+                  }
+                }
+              }
+            }
+            if (!addedNeed) break
+          }
+        }
+
+        if (isBinRelQuery) {
+          const solvedBin = solveReasonQuery(
+            rs,
+            {op: 'rop.check', rel: 'rel.has_prop', subject: sText, object: oText, binaryQueryRel: qCl.predicate.rel},
+            {cs: kb?.commonsense, knowledgeFacts: iterKbFacts, sessionState: rawSessionState}
+          )
+          if (emitFromSolved(solvedBin, {kind: 'deductive', fallbackRel: qCl.predicate.rel, sHint: sText, oHint: oText})) {
+            break
+          }
+          continue
+        }
+
         const candidateRels = hasAuxCan
           ? ['rel.capable_of']
           : compC?.marker === 'in' || compC?.marker === 'at' || compC?.marker === 'on'
@@ -2396,7 +2632,7 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
           const solved = solveReasonQuery(
             rs,
             {op: relTry === 'rel.at_loc' ? 'rop.temporal' : 'rop.check', rel: relTry, subject: sText, object: oText},
-            {cs: kb?.commonsense, knowledgeFacts: solverFacts, sessionState: rawSessionState}
+            {cs: kb?.commonsense, knowledgeFacts: iterKbFacts, sessionState: rawSessionState}
           )
           if (emitFromSolved(solved, {kind: 'deductive', fallbackRel: relTry.slice(4), sHint: sText, oHint: oText})) {
             matched = true

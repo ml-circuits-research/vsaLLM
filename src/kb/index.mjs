@@ -1230,16 +1230,19 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
 
     const candidateKeys = KB_FIELD_MAP[normField] ?? [normField.slice(3)]
     const values = []
+    const holders = []
     const citations = new Set()
 
     for (const rec of batchResult.records) {
       const f = rec.fields ?? {}
+      const recVals = []
       for (const k of candidateKeys) {
         if (f[k] !== undefined && f[k] !== '' && f[k] !== null) {
           const arr = Array.isArray(f[k]) ? f[k] : [f[k]]
           for (const v of arr) {
             const sv = String(v).trim()
             if (sv && !values.includes(sv)) values.push(sv)
+            if (sv && !recVals.includes(sv)) recVals.push(sv)
           }
           if (rec.source) citations.add(rec.source)
         }
@@ -1247,11 +1250,20 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
       if (f.rel && f.object && (f.polarity === undefined || Number(f.polarity) > 0)) {
         if (candidateKeys.includes(f.rel) || (normField === 'kb.habitat' && f.rel === 'at_loc')) {
           const sv = String(f.object).trim()
-          if (sv && !values.includes(sv)) {
-            values.push(sv)
-            if (rec.source) citations.add(rec.source)
-          }
+          if (sv && !values.includes(sv)) values.push(sv)
+          if (sv && !recVals.includes(sv)) recVals.push(sv)
+          if (rec.source) citations.add(rec.source)
         }
+      }
+      if (recVals.length > 0 && rec.id && !holders.some(h => h.id === rec.id)) {
+        const periodOrCtx = String(f.birth_year || f.period || f.country || f.birthplace || '').trim()
+        holders.push({
+          id: rec.id,
+          name: String(f.name || queryTerm || '').trim(),
+          values: recVals,
+          ...(periodOrCtx ? {qualifier: periodOrCtx} : {}),
+          source: rec.source || ''
+        })
       }
     }
 
@@ -1259,6 +1271,9 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
       return {status: 'miss', field: normField, values: [], citations: [], body: ''}
     }
 
+    const isMultiEntityHolder =
+      holders.length > 1 &&
+      new Set(holders.map(h => `${h.values[0]}|${h.qualifier || ''}`)).size > 1
     const subj = queryTerm ? queryTerm[0].toUpperCase() + queryTerm.slice(1) : 'It'
     const articleSubj = formatSubjectWithArticle(queryTerm, {cs, looksPluralFn: looksPlural, isMassFn})
     const joined =
@@ -1268,7 +1283,15 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
           ? `${values[0]} and ${values[1]}`
           : `${values.slice(0, -1).join(', ')} and ${values.at(-1)}`
     let body = `${subj}: ${joined}.`
-    if (normField === 'kb.capital') body = `The capital of ${subj} is ${joined}.`
+    if (isMultiEntityHolder && (normField === 'kb.other' || normField === 'kb.population' || normField === 'kb.country')) {
+      const desc = holders.map(h => {
+        const v0 = normField === 'kb.population' && Number.isFinite(Number(h.values[0]))
+          ? Number(h.values[0]).toLocaleString('en-US')
+          : h.values.slice(0, 2).join(', ')
+        return h.qualifier && !v0.includes(h.qualifier) ? `${v0} (${h.qualifier})` : v0
+      })
+      body = `Multiple records match ${subj}: ${desc.join('; ')}.`
+    } else if (normField === 'kb.capital') body = `The capital of ${subj} is ${joined}.`
     else if (normField === 'kb.country') body = `${subj} is in ${joined}.`
     else if (normField === 'kb.population') body = `The population of ${subj} is ${Number(values[0]).toLocaleString('en-US')}.`
     else if (normField === 'kb.habitat') body = `${articleSubj} ${looksPlural(queryTerm) ? 'live' : 'lives'} in ${joined}.`
@@ -1306,6 +1329,7 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
       field: normField,
       subject: queryTerm,
       values,
+      ...(isMultiEntityHolder ? {multiHolder: true, holders} : {}),
       ...(quantity ? {quantity} : {}),
       citations: [...citations],
       body

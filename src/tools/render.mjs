@@ -153,6 +153,43 @@ export function executeReasonRender(call, {reasonState, workingMemory, resolveWi
     }
     const doubt = (workingMemory?.doubts ?? []).find(d => d.id === targetId)
     if (doubt) {
+      if (doubt.kind === 'two_readings') {
+        const reply = format === 'explain' && doubt.explanation ? doubt.explanation : doubt.reply || `Not directly; through ${(doubt.via ?? []).join(' → ')}, yes.`
+        return {
+          status: 'found',
+          count: 2,
+          items: [doubt],
+          selectedRef: targetId,
+          sources: ['session'],
+          origin: 'tool.reason-render',
+          reply
+        }
+      }
+      if (doubt.kind === 'multi_holder') {
+        const opts = doubt.candidates ?? []
+        const reply = doubt.reply || `Multiple valid records found: ${opts.join('; ')}.`
+        return {
+          status: 'found',
+          count: opts.length,
+          items: opts,
+          selectedRef: targetId,
+          sources: ['knowledge'],
+          origin: 'tool.reason-render',
+          reply
+        }
+      }
+      if (doubt.kind === 'unused_quantity') {
+        const reply = doubt.reply || doubt.reason || "I don't have enough information to combine all of those quantities cleanly."
+        return {
+          status: 'miss',
+          count: 0,
+          items: [doubt],
+          selectedRef: targetId,
+          sources: ['workingMemory.doubt'],
+          origin: 'tool.reason-render',
+          reply
+        }
+      }
       const opts = doubt.candidates ?? []
       const cands = opts.join(' or ')
       const reply = cands
@@ -392,18 +429,20 @@ function renderSolverVerdict(v, targetId, format, focus) {
   }
 
   if (v.openQuery && v.values?.length) {
-    const ans = v.values.join(', ')
+    const ans = v.multiHolder && v.values.length > 1 ? v.values.join('; ') : v.values.join(', ')
     const isProperSubj = /^[A-Z]/.test(subj)
     const base =
-      v.rel === 'at_loc' || v.op === 'temporal'
-        ? isProperSubj
-          ? `${subj} is in ${/^[A-Z]/.test(ans) ? ans : 'the ' + ans}.`
-          : `The ${subj} is in ${/^[A-Z]/.test(ans) ? ans : 'the ' + ans}.`
-        : v.rel === 'used_for'
-          ? `${formatSubjectWithArticle(subj, {isProper: isProperSubj})} is used for ${ans}.`
-          : v.rel === 'made_of'
-            ? `${formatSubjectWithArticle(subj, {isProper: isProperSubj})} is composed of ${ans}.`
-            : `${capFirst(ans)}.`
+      v.multiHolder && v.values.length > 1
+        ? `Multiple valid records found${subj ? ` for ${subj}` : ''}: ${ans}.`
+        : v.rel === 'at_loc' || v.op === 'temporal'
+          ? isProperSubj
+            ? `${subj} is in ${/^[A-Z]/.test(ans) ? ans : 'the ' + ans}.`
+            : `The ${subj} is in ${/^[A-Z]/.test(ans) ? ans : 'the ' + ans}.`
+          : v.rel === 'used_for'
+            ? `${formatSubjectWithArticle(subj, {isProper: isProperSubj})} is used for ${ans}.`
+            : v.rel === 'made_of'
+              ? `${formatSubjectWithArticle(subj, {isProper: isProperSubj})} is composed of ${ans}.`
+              : `${capFirst(ans)}.`
     const reply =
       format === 'explain' && stepsText
         ? appendCleanParenthetical(base, `${stepsText}${srcPhrase ? ', ' + srcPhrase : ''}`)
@@ -414,6 +453,21 @@ function renderSolverVerdict(v, targetId, format, focus) {
       items: v.values,
       selectedRef: targetId,
       sources: v.sources ?? [],
+      focus: focus || subj,
+      origin: 'tool.reason-render',
+      reply
+    }
+  }
+
+  if (v.twoReadings && Array.isArray(v.viaNodes) && v.viaNodes.length > 0 && v.graphMode !== 'direct_edge' && v.graphMode !== 'reachable_path') {
+    const lead = v.renderedReply || `Not directly; through ${v.viaNodes.join(' → ')}, yes.`
+    const reply = format === 'explain' && stepsText ? appendCleanParenthetical(lead, stepsText) : lead
+    return {
+      status: 'found',
+      count: 2,
+      items: [v],
+      selectedRef: targetId,
+      sources: v.sources ?? ['session'],
       focus: focus || subj,
       origin: 'tool.reason-render',
       reply

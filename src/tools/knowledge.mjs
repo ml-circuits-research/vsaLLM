@@ -175,6 +175,7 @@ export function executeKnowledgeGet(call, {kb, batchStore, reading = [], session
     status: 'found',
     count: out.values.length,
     items: out.values,
+    ...(out.multiHolder ? {multiHolder: true, holders: out.holders} : {}),
     citations: out.citations ?? [],
     ...(out.quantity ? {quantity: out.quantity} : {}),
     field,
