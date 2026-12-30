@@ -8,26 +8,30 @@
 - **Review #15 Fixes (`Commit 1.5A` + `Commit 1.5B`):**
   - Removed `STOP` auto-commit bypass; restricted `session-remember` replacement to visitor-owned facts or explicit correction acts (preventing ownerless remarks from overwriting stored visitor facts); directional spatial retraction with stable assertion IDs (`{ rel, args, direction, polarity, author, turn }`) and projected `reasonState.premises`; multi-sentence `"No"` negation preservation; negated action-event location protection; `connected_to` and `binary_rel` preservation; `"towns Kessel"` framing strip; possession-query antonym block; removal of implicit color mutual exclusion and unstated `1.5` overtime multiplier; retryable `'unavailable'` browser shard state.
   - Eliminated 100% of downstream token-window re-parsing (`sourceOrder`, `.words`, `lowWords`, `readingWords`, `qLow`, `qCoreLow`, `extractBookingFrameCandidates`, downstream `parseSpatialComplement`), removed `graphQuery`/`graphObjective` decision logic from `Reading`, replaced the `> 16` string-array heuristic with a **size-independent catalog-backed lexical audit** against `52,491` WordNet 3.1 open-class lemmas + per-constant `grammar.mjs` allowlist, and added the **Placeholder-Token Parity Test** + **Swapped-Label Proof Isomorphism Test**.
-- **Pure Typed-Atom Replaceable `Deduction` Strategy + Datalog Engine (`Commit 2A` + `Commit 2B`):**
+- **Pure Typed-Atom Replaceable `Deduction` Strategy + Datalog Engine (`Commit 2A`, `Commit 2B`, `Commit 2C`):**
   - Implemented `deriveConclusions({ facts, rules, declaredEntities, query, needs, options }) -> { conclusions, doubts, unknown, needs, trace }` (`src/cognitive/deduction-strategy.mjs`) with runtime enforcement banning `kb` and `partProjection` handles inside `Deduction`, plus `needs`-driven iterative `Retrieval ↔ Deduction` fixed-point lookup.
   - Implemented compact zero-dependency browser-safe `src/cognitive/datalog-strategy.mjs` (`<= 450` lines): universal & binary relational Horn clauses (`chases`/`sees`), symmetric disjointness & Modus Tollens contrapositives (`No X is a Y`), symmetric non-transitive `connected_to` vs transitive `reachable` (`min_hops` vs `min_weight` separation, `neighbor_count` over explicit `declaredEntities`), `two_readings` (`"Not directly; through Dorsk, yes."`), and multi-holder KB ambiguity surfacing.
   - **Shared `Deduction ON` vs `Deduction OFF` contract:** Both automatic Step-3 `workingMemory` Deduction (`buildWorkingMemory`) and Step-5 policy-selected `tool.reason-query` invoke the same `DeductionEngine`. Setting `enableDeduction: false` (`Deduction OFF`) disables automatic Step-3 `workingMemory` conclusion derivation (`wm.conclusions = []`) while keeping Step-5 policy-selected `tool.reason-query` active on the same engine.
-  - Added multi-clause sequential calculation chains (`12 + 7 - 5 = 14`, `4 × 8 - 3 = 29`, `30 - 0.5 × 30 = 15`, unit-converting `40m + 1h = 100 minutes`, spoken clock + duration `"starts at seven and lasts three hours"` -> `10:00`), mandatory `unused_quantity` `wm.doubt` abstention, conversational focus anaphora (`sessionState.knowledgeFocus`: `"Plovdiv -> Bulgaria -> that country -> Sofia"`), `kb.nextInCycle`, and chunk-role homograph guarding (`40/40` on `fact-reading-40.jsonl`, `"Okay great."` extra candidate cleared).
+  - Added multi-clause sequential calculation chains (`12 + 7 - 5 = 14`, `4 × 8 - 3 = 29`, `30 - 0.5 × 30 = 15`, unit-converting `40m + 1h = 100 minutes`, spoken clock + duration `"starts at seven and lasts three hours"` -> `10:00`), mandatory `unused_quantity` `wm.doubt` abstention, conversational focus anaphora (`sessionState.knowledgeFocus`: `"Plovdiv -> Bulgaria -> that country -> Sofia"`), `kb.nextInCycle`, chunk-role homograph guarding (`40/40` on `fact-reading-40.jsonl`, `"Okay great."` extra candidate cleared), KB-grounded `kb.questionMatchesKbField` relation guard (`0` word lists), unambiguous `"I don't know — ..."` abstention phrasing, and coordinated-adjective / negated-complement conditional rule projection (`"Smart, cold people are red."`, `"If something is white and not young then it is round."`).
 
-### Stage-2 `V4` Zero-Retrain `vsallm-dev` Measurement (`weights/vsallm-runA.zip`, SHA-256 `83835a12…`)
+### Stage-2C `V4` Zero-Retrain `vsallm-dev` Measurement (`weights/vsallm-runA.zip`, SHA-256 `83835a12…`)
 
-| Configuration | Right | Wrong | No Answer | Warm Turn Median | Final Turn Median | Conv Total Median |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Stage 1 (`4375344`) — Deduction ON | 26.6% (`161/605`) | — | — | 39.16 ms | — | 166.28 ms |
-| Stage 1 (`4375344`) — Deduction OFF | 19.0% (`115/605`) | — | — | — | — | — |
-| **Stage 2 (Datalog + Review #15 fixes) — Deduction ON** | **25.6% (`155/605`)** | **57.4% (`347/605`)** | **17.0% (`103/605`)** | **39.32 ms** | **41.71 ms** | **165.82 ms** |
-| **Stage 2 (Datalog + Review #15 fixes) — Deduction OFF** | **19.5% (`118/605`)** | **64.1% (`388/605`)** | **16.4% (`99/605`)** | **38.76 ms** | **40.51 ms** | **163.32 ms** |
+| Configuration | Right | Wrong | No Answer | Empty | Warm Turn Median | Final Turn Median | Conv Total Median |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `R1 · Run A` (`728619f4…`) — Deduction ON / OFF | 7.6% (`46/605`) | — | — | — | — | — | — |
+| Pre-Purge `V4` (`83835a12…`, Review #14) — ON / OFF | 28.3% (`171`) / 19.8% (`120`) | — | — | — | — | — | — |
+| Stage 1 (`4375344`) — Deduction ON | 26.6% (`161/605`) | 46.3% (`280/605`) | 27.1% (`164/605`) | 0.0% | 39.16 ms | 41.03 ms | 166.28 ms |
+| Stage 1 (`4375344`) — Deduction OFF | 19.0% (`115/605`) | 52.2% (`316/605`) | 28.8% (`174/605`) | 0.0% | 35.57 ms | 36.97 ms | 156.33 ms |
+| **Stage 2C (Datalog + Review #15 fixes) — Deduction ON** | **26.1% (`158/605`)** | **16.4% (`99/605`)** | **57.5% (`348/605`)** | **0.0%** | **36.61 ms** | **39.19 ms** | **161.49 ms** |
+| **Stage 2C (Datalog + Review #15 fixes) — Deduction OFF** | **20.2% (`122/605`)** | **18.8% (`114/605`)** | **61.0% (`369/605`)** | **0.0%** | **37.66 ms** | **40.10 ms** | **155.60 ms** |
 
-- **Notable zero-retrain slice movements (`Deduction ON`):**
-  - `told_facts_persona`: `47.3%` (`26/55`) → **`56.4%` (`31/55`, `wrong = 12.7%`)** (`+9.1` pp from the ownerless-remark overwrite fix + WordNet 3.1 + VerbNet 3.4).
-  - `verbal_lexicon`: `60.0%` (`33/55`) → **`63.6%` (`35/55`)** (`+3.6` pp from WordNet 3.1 `language-1` adjectives/antonyms).
-  - `Deduction OFF` overall: `19.0%` (`115/605`) → **`19.5%` (`118/605`)** (`+0.5` pp).
-  - The `-1.0` pp (`-6` cases) shift on `Deduction ON` reflects (1) deleting the `commitPartReadingEntitiesAndStory` `STOP` auto-commit bypass (`Astra §6`, exposing `176` `setup_explicit_stop_before_call` chains where `V4` predicted `STOP` on story/spatial setup turns), (2) `two_readings` rendering `"Not directly; through <Node>, yes."` on `2` unqualified indirect connectivity dev cases labeled bare `"Yes"`, and (3) `unused_quantity` / stricter open-world abstention.
+- **Notable zero-retrain slice movements (`Stage 1 → Stage 2C`, `Deduction ON`):**
+  - **`wrong%` dropped `-29.9` pp (`46.3%` → `16.4%`, `280 → 99`)** while `Deduction OFF` `right%` rose **`+1.2` pp (`19.0%` → `20.2%`, `115 → 122`)** and `warmTurnMedianMs` improved to **`36.61 ms`**.
+  - `told_facts_persona`: `47.3%` (`26/55`) → **`60.0%` (`33/55`, `wrong = 9.1%`)** (`+12.7` pp from ownerless-remark overwrite fix + WordNet 3.1 + VerbNet 3.4).
+  - `time_and_comparisons`: `21.8%` (`12/55`) → **`29.1%` (`16/55`, `wrong = 27.3%`)** (`+7.3` pp from spoken clock + duration & multi-clause unit chaining).
+  - `rules_deduction`: `10.9%` (`6/55`, `wrong = 47.3%`) → **`12.7%` (`7/55`, `wrong = 7.3%`)** (`+1.8` pp right, `-40.0` pp wrong from Datalog contrapositives, coordinated-adjective universals & open-world `unknown` abstention).
+  - `public_after_told_facts`: `wrong` cut from `36.4%` (`20/55`) → **`3.6%` (`2/55`)** via KB-grounded `kb.questionMatchesKbField`.
+  - The `-0.5` pp (`-3` cases) net difference on `Deduction ON` `right%` (`161 → 158`) reflects deleting the `commitPartReadingEntitiesAndStory` `STOP` auto-commit bypass (`Astra §6`, exposing `172` `setup_explicit_stop_before_call` chains where un-retrained `V4` predicted `STOP` on story/spatial setup turns) and `two_readings` honestly rendering `"Not directly; through <Node>, yes."` on `2` unqualified indirect connectivity dev cases labeled bare `"Yes"`.
 
 ---
 

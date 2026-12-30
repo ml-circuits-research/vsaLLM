@@ -2260,7 +2260,7 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
             answer: 'unknown',
             scope: 'told',
             summary: `${src} connected_to ${dst} unknown`,
-            explanation: `I don't have enough evidence to tell whether there is a path between ${solvedConn.displaySubject || src} and ${solvedConn.displayObject || dst}.`,
+            explanation: `I don't know — I don't have enough evidence to tell whether there is a path between ${solvedConn.displaySubject || src} and ${solvedConn.displayObject || dst}.`,
             sources: ['session'],
             premises: []
           })
@@ -2591,7 +2591,7 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
             scope: 'told',
             summary: `${sText} ${candidateRels[0].slice(4)} ${oText} unknown`,
             shortAnswer: 'Unknown.',
-            explanation: `I don't have enough evidence to tell whether ${sText} is ${qNeg ? 'not ' : ''}${oText}.`,
+            explanation: `I don't know — I don't have enough evidence to tell whether ${sText} is ${qNeg ? 'not ' : ''}${oText}.`,
             sources: ['session'],
             premises: []
           })

@@ -20,6 +20,7 @@ function isFunctionWordOnly(term) {
 function readingQuestionContext(reading) {
   const proj = projectPartReading(reading)
   return {
+    proj,
     isQuestion: Boolean(proj.isQuestion),
     isFirstPersonEpisodic: Boolean(proj.isFirstPersonEpisodicQuestion)
   }
@@ -123,7 +124,7 @@ export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumbe
       query,
       source,
       origin: 'tool.knowledge-find',
-      reply: `I don't have a public record for “${query}” in ${source.replace(/^knowledge\./, '')}.`
+      reply: `I don't know — I don't have a public record for “${query}” in ${source.replace(/^knowledge\./, '')}.`
     }
   }
   return {
@@ -142,7 +143,7 @@ export async function executeKnowledgeFind(call, {kb, resolveWireText, stepNumbe
   }
 }
 
-export function executeKnowledgeGet(call, {kb, batchStore, reading = [], sessionState = null}) {
+export async function executeKnowledgeGet(call, {kb, batchStore, reading = [], sessionState = null}) {
   const rawBatchRef = String(call.args?.batch ?? '')
   const batchRef = rawBatchRef.startsWith('@') ? rawBatchRef.slice(1) : rawBatchRef
   const field = String(call.args?.field ?? 'kb.other')
@@ -168,10 +169,16 @@ export function executeKnowledgeGet(call, {kb, batchStore, reading = [], session
     }
   }
 
-  // Relation Guard (Opus §3.7): never answer or report a specific unrelated relation (such as `currency`)
-  // when the question is a 1st-person episodic question ("What did I cook last night?")!
+  // Relation Guard (`Opus §3.7`): never answer or report an unrelated KB relation (such as `currency` or `habitat`)
+  // when the question is a 1st-person episodic question or its KB-grounded concepts do not match `field`!
   const qCtx = readingQuestionContext(reading)
-  if (batch.episodicBlocked || qCtx.isFirstPersonEpisodic) {
+  const focusMatchesField = sessionState?.knowledgeFocus?.field === field && !(qCtx.proj?.contentLemmas?.length > 0)
+  const relationMatchesQuestion =
+    !qCtx.proj ||
+    focusMatchesField ||
+    (typeof kb?.questionMatchesKbField === 'function' ? await kb.questionMatchesKbField(field, qCtx.proj) : true)
+
+  if (batch.episodicBlocked || qCtx.isFirstPersonEpisodic || (qCtx.isQuestion && !relationMatchesQuestion)) {
     return {
       status: 'miss',
       count: 0,
@@ -198,10 +205,11 @@ export function executeKnowledgeGet(call, {kb, batchStore, reading = [], session
     }
   }
   if (out.status !== 'found' || !out.values?.length) {
+    const fieldLabel = field.replace(/^kb\./, '')
     const cleanReply =
-      field === 'kb.other'
+      field === 'kb.other' || !relationMatchesQuestion
         ? NO_RELATION_ABSTENTION
-        : `I couldn't find ${field.replace(/^kb\./, '')} for “${batch.query}” in my records.`
+        : `I don't know — I have no record of ${fieldLabel} for “${batch.query}”.`
     return {
       status: 'miss',
       count: 0,

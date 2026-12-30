@@ -2173,6 +2173,95 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     return null
   }
 
+  // KB-grounded `knowledge-get` field guard (`Opus §3.7`):
+  // Verifies that the question's typed content/verb concepts match the requested `KB_FIELD_MAP` schema field
+  // strictly via `knowledgeBase` (`k.words.sense` synonyms, 1–2 hop `is_a`/`kind_of`, `k.verbnet`/`k.actions` predicates — ZERO word lists!).
+  async function questionMatchesKbField(fieldId, proj = null) {
+    const normField = fieldId.startsWith('kb.') ? fieldId : 'kb.' + fieldId
+    if (normField === 'kb.other') return true
+    const targetKeys = KB_FIELD_MAP[normField]
+    if (!targetKeys || !proj) return true
+
+    const qLemmas = [...new Set((proj.contentLemmas ?? []).map(normalizeTerm).filter(Boolean))]
+    const vLemmas = [...new Set((proj.verbMentions ?? []).map(v => normalizeTerm(v.lemma)).filter(Boolean))]
+    const allLemmas = [...new Set([...qLemmas, ...vLemmas])]
+    if (!allLemmas.length) return true
+
+    const targetSet = new Set()
+    for (const rawKey of targetKeys) {
+      const nk = normalizeTerm(rawKey)
+      if (!nk) continue
+      targetSet.add(nk)
+      for (const bf of baseForms(nk)) targetSet.add(normalizeTerm(bf))
+      const lem = normalizeTerm(lemmatiseWord(nk, 'NOUN') || lemmatiseWord(nk, 'VERB') || nk)
+      if (lem) targetSet.add(lem)
+    }
+    const sents = proj.sentences ?? []
+    const whWords = sents.map(s => s.whWord).filter(Boolean)
+    const howDegrees = sents.map(s => s.howDegree).filter(Boolean)
+    const hasTemporalSeqPrep = sents.some(s => Boolean(s.hasAfterPrep || s.hasBeforePrep))
+
+    if (normField === 'kb.next' && hasTemporalSeqPrep) return true
+
+    // 1. Direct `relationConceptOf` & 1–2 hop WordNet 3.1 `k.words.sense` (`synonym`, `is_a`, `kind_of`) against `targetSet`
+    for (const lem of allLemmas) {
+      if (targetSet.has(lem)) return true
+      const rc = await relationConceptOf(lem)
+      if (rc?.kbField === normField) return true
+
+      if (normField === 'kb.currency') {
+        if (Object.hasOwn(CURRENCY_LEXICON, lem) || cs.lookupCurrency?.(lem, 'direction.in')) return true
+        const shared = await commonHypernymOf([lem, 'currency'])
+        if (shared && shared.depth >= 4) return true
+      }
+
+      const senses = await lookupWordNetSenses(lem)
+      for (const s of senses.slice(0, 3)) {
+        const hop1 = [
+          ...(Array.isArray(s.fields?.synonym) ? s.fields.synonym : s.fields?.synonym ? [s.fields.synonym] : []),
+          ...(Array.isArray(s.fields?.is_a) ? s.fields.is_a : s.fields?.is_a ? [s.fields.is_a] : []),
+          ...(Array.isArray(s.fields?.kind_of) ? s.fields.kind_of : s.fields?.kind_of ? [s.fields.kind_of] : [])
+        ].map(normalizeTerm).filter(Boolean)
+        if (hop1.some(h => targetSet.has(h))) return true
+        for (const p of hop1.slice(0, 2)) {
+          const pSenses = await lookupWordNetSenses(p)
+          for (const ps of pSenses.slice(0, 1)) {
+            const hop2 = [
+              ...(Array.isArray(ps.fields?.synonym) ? ps.fields.synonym : ps.fields?.synonym ? [ps.fields.synonym] : []),
+              ...(Array.isArray(ps.fields?.is_a) ? ps.fields.is_a : ps.fields?.is_a ? [ps.fields.is_a] : [])
+            ].map(normalizeTerm).filter(Boolean)
+            if (hop2.some(h => targetSet.has(h))) return true
+          }
+        }
+      }
+    }
+
+    // 2. VerbNet 3.4 (`k.verbnet.member`) + SOPLang `isKindOf` structural equivalences
+    // Exclude copula `'be'` from VerbNet location/consumption matching (`'be'` carries `has_location` in VerbNet 3.4)
+    const nonCopulaVerbs = vLemmas.filter(v => v !== 'be')
+    const nonCopulaProfiles = await Promise.all(nonCopulaVerbs.map(v => verbSemanticProfile(v)))
+    if (normField === 'kb.eats') {
+      if (nonCopulaProfiles.some(vp => vp.isConsumptionOrDining)) return true
+      for (const lem of qLemmas) {
+        if (await isKindOf(lem, 'food_or_beverage')) return true
+      }
+    } else if (normField === 'kb.habitat') {
+      if (nonCopulaProfiles.some(vp => vp.isResidenceOrLocation) && (whWords.includes('where') || qLemmas.length >= 1)) {
+        return true
+      }
+    } else if (normField === 'kb.population') {
+      if (howDegrees.includes('many') && nonCopulaProfiles.some(vp => vp.isResidenceOrLocation)) {
+        return true
+      }
+    } else if (normField === 'kb.country') {
+      if (whWords.includes('where') && !whWords.includes('when') && nonCopulaVerbs.every((_, idx) => nonCopulaProfiles[idx]?.isResidenceOrLocation)) {
+        return true
+      }
+    }
+
+    return false
+  }
+
   return {
     commonsense: cs,
     catalog: cat,
@@ -2189,6 +2278,7 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     isDemonymOrOrigin,
     verbSemanticProfile,
     relationConceptOf,
+    questionMatchesKbField,
     isGenericTopNoun,
     peekIsGenericTopNoun,
     isMetaOrRelationalNoun,

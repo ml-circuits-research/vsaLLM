@@ -387,6 +387,9 @@ export function projectPremisesToTypedAtoms({premises = [], kbFacts = [], declar
     }
   }
 
+  const binaryPreds = new Set(
+    premises.filter(p => p && !p.retracted && !p.superseded && p.binaryRel).map(p => normAtomId(p.binaryRel))
+  )
   let ruleSeq = 0
   for (let i = 0; i < premises.length; i++) {
     const p = premises[i]
@@ -430,16 +433,36 @@ export function projectPremisesToTypedAtoms({premises = [], kbFacts = [], declar
     // 2. Conjunctive / conditional rule (`antecedents` -> `consequent`)
     if (Array.isArray(p.antecedents) && p.antecedents.length >= 1) {
       const outPred = p.rel === 'implies' ? 'has_prop' : normAtomId(p.rel || 'has_prop')
-      const cons = normAtomId(p.object)
-      recordDisp(cons, p.rawObject || p.object)
-      const boundEnt = p.targetEntity ? normAtomId(p.targetEntity) : '?X'
-      if (p.targetEntity) recordDisp(boundEnt, p.rawTargetEntity || p.targetEntity)
+      const rawCons = normAtomId(p.object)
+      recordDisp(rawCons, p.rawObject || p.object)
+      const cleanTarget = p.targetEntity ? normAtomId(String(p.targetEntity).replace(/^(?:the|a|an)\s+/i, '')) : ''
+      const headEnt = cleanTarget || '?X'
+      const bodyEnt = p.antecedentFreeVar && cleanTarget ? '?Y' : headEnt
+      if (cleanTarget) recordDisp(cleanTarget, String(p.rawTargetEntity || p.targetEntity).replace(/^(?:the|a|an)\s+/i, ''))
+
+      const splitBin = strVal => {
+        const sp = strVal.indexOf(' ')
+        if (sp <= 0) return null
+        const vHead = strVal.slice(0, sp).trim()
+        const vTail = strVal.slice(sp + 1).replace(/^(?:the|a|an)\s+/i, '').trim()
+        return vHead && vTail && binaryPreds.has(vHead) ? {pred: vHead, obj: vTail} : null
+      }
+
       const body = p.antecedents.map(ant => {
         const isNegAnt = String(ant).startsWith('!not:')
         const cleanAnt = normAtomId(isNegAnt ? String(ant).slice(5) : ant)
+        const binAnt = splitBin(cleanAnt)
+        if (binAnt) {
+          recordDisp(binAnt.obj, binAnt.obj)
+          return {pred: binAnt.pred, args: [bodyEnt, binAnt.obj], negated: isNegAnt}
+        }
         recordDisp(cleanAnt, cleanAnt)
-        return {pred: 'has_prop', args: [boundEnt, cleanAnt], negated: isNegAnt}
+        return {pred: 'has_prop', args: [bodyEnt, cleanAnt], negated: isNegAnt}
       })
+      const binCons = splitBin(rawCons)
+      const head = binCons
+        ? {pred: binCons.pred, args: [headEnt, binCons.obj], negated}
+        : {pred: outPred, args: [headEnt, rawCons], negated}
       rules.push({
         id: `r.${pid}.${++ruleSeq}`,
         kind: 'conjunctive',
@@ -448,8 +471,24 @@ export function projectPremisesToTypedAtoms({premises = [], kbFacts = [], declar
         source: p.source || 'session',
         turn: p.turn ?? 0,
         body,
-        head: {pred: outPred, args: [boundEnt, cons], negated}
+        head
       })
+      // Also allow `is_a(?X, ant)` to satisfy `has_prop(?X, ant)` on noun+modifier antecedents ("Round, cold people -> smart")
+      if (body.some(b => b.pred === 'has_prop') && classTerms.size > 0) {
+        const altBody = body.map(b => (b.pred === 'has_prop' && classTerms.has(b.args[1]) ? {...b, pred: 'is_a'} : b))
+        if (altBody.some((b, bi) => b.pred !== body[bi].pred)) {
+          rules.push({
+            id: `r.${pid}.${++ruleSeq}c`,
+            kind: 'conjunctive',
+            quantifier: quant,
+            origin: 'said',
+            source: p.source || 'session',
+            turn: p.turn ?? 0,
+            body: altBody,
+            head
+          })
+        }
+      }
       continue
     }
 

@@ -213,7 +213,12 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
     antecedents = [
       ...new Set(
         args.antecedents
-          .map(a => canonicalTerm(String(a ?? '').trim(), cs?.terms))
+          .map(a => {
+            const rawA = String(a ?? '').trim()
+            const isNegA = rawA.startsWith('!not:')
+            const cleanA = canonicalTerm(isNegA ? rawA.slice(5).trim() : rawA, cs?.terms)
+            return cleanA ? (isNegA ? `!not:${cleanA}` : cleanA) : ''
+          })
           .filter(Boolean)
       )
     ]
@@ -274,6 +279,7 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
     ...(args.fromGender ? {fromGender: args.fromGender} : {}),
     ...(args.toGender ? {toGender: args.toGender} : {}),
     ...(antecedents?.length ? {antecedents} : {}),
+    ...(args.antecedentFreeVar ? {antecedentFreeVar: true} : {}),
     ...(targetEntity ? {targetEntity, rawTargetEntity: String(args.targetEntity).trim()} : {}),
     ...(comp
       ? {
@@ -2254,6 +2260,7 @@ export async function resolveReasonAssertFromClause({
   let resolvedObject = String(object ?? '').trim()
   let resolvedProp = String(prop ?? '').trim()
   let antecedents = null
+  let antecedentFreeVar = false
   let targetEntity = null
   let fromGender = null
   let toGender = null
@@ -2275,6 +2282,7 @@ export async function resolveReasonAssertFromClause({
       object: resolvedObject,
       prop: resolvedProp,
       antecedents,
+      antecedentFreeVar,
       targetEntity,
       fromGender,
       toGender,
@@ -2328,7 +2336,18 @@ export async function resolveReasonAssertFromClause({
     ) || null
     if (matchedRule && (matchedRule.kind === 'conditional' || matchedRule.antecedents?.length >= 2) && matchedRule.antecedents?.length >= 1) {
       antecedents = [...matchedRule.antecedents]
+      antecedentFreeVar = Boolean(matchedRule.antecedentFreeVar)
       targetEntity = matchedRule.targetEntity || null
+      const wantRuleRel = 'rel.' + (matchedRule.rel || 'has_prop')
+      if (resolvedRel !== wantRuleRel) {
+        resolutions.push({
+          slot: 'rel',
+          from: resolvedRel,
+          to: wantRuleRel,
+          evidence: 'strong:conjunctive-rule-rel'
+        })
+        resolvedRel = wantRuleRel
+      }
       const joinedAnt = matchedRule.antecedents.join(', ')
       const cleanSubj = stripGenericRuleSubject(resolvedSubject, kb).toLowerCase()
       if (!cleanSubj || cleanSubj !== joinedAnt.toLowerCase()) {
@@ -2482,9 +2501,13 @@ export async function resolveReasonAssertFromClause({
 
   // 3a-clause. Clause-grounded relation, negative quantifier ("No X is a Y"), `connected_to` restoration,
   // negated action event guard ("Ana did not pick up the key"), and Review 79 sibling premise fallback!
+  const condSentSet = new Set((proj.sentences ?? []).filter(s => s.startsConditional).map(s => s.sentIdx))
+  const nonCondDeclClauses = allReadingClauses.filter(cl => !condSentSet.has(cl.sentIdx ?? 0))
+  const groundDeclPool = nonCondDeclClauses.length > 0 ? nonCondDeclClauses : allReadingClauses
+
   const objectAppearsInAnotherClause = Boolean(
     resolvedObject &&
-      allReadingClauses.some(cl =>
+      groundDeclPool.some(cl =>
         cl.complements.some(c => {
           const cClean = cleanConnObj(c.expandedText || c.text)
           return Boolean(cClean && sameTerm(cClean, cleanConnObj(resolvedObject), cs))
@@ -2501,14 +2524,14 @@ export async function resolveReasonAssertFromClause({
     }
 
     const matchedDeclClause =
-      allReadingClauses.find(cl => {
+      groundDeclPool.find(cl => {
         const csClean = cleanQuantSubj(cl.subjectNP.rawText)
         const tc = clauseTargetComp(cl)
         const coClean = tc ? cleanConnObj(tc.expandedText || tc.text) : ''
         return sameTerm(csClean, resolvedSubject, cs) && Boolean(coClean && resolvedObject && sameTerm(coClean, cleanConnObj(resolvedObject), cs))
       }) ||
-      (!objectAppearsInAnotherClause && allReadingClauses.filter(cl => sameTerm(cleanQuantSubj(cl.subjectNP.rawText), resolvedSubject, cs)).length === 1
-        ? allReadingClauses.find(cl => sameTerm(cleanQuantSubj(cl.subjectNP.rawText), resolvedSubject, cs))
+      (!objectAppearsInAnotherClause && groundDeclPool.filter(cl => sameTerm(cleanQuantSubj(cl.subjectNP.rawText), resolvedSubject, cs)).length === 1
+        ? groundDeclPool.find(cl => sameTerm(cleanQuantSubj(cl.subjectNP.rawText), resolvedSubject, cs))
         : null)
 
     if (matchedDeclClause) {
@@ -2519,7 +2542,8 @@ export async function resolveReasonAssertFromClause({
       else if (isAllQuant) ruleQuantifier = 'all'
       const clauseIsNeg = Boolean(matchedDeclClause.negated || isNoQuant || matchedDeclClause.predicate?.polarity === 'neg')
 
-      // Restore negative quantifier / clause negation ("No grelp is a vonn." -> mod.neg + wt.never)
+      // Restore negative quantifier / clause negation ("No grelp is a vonn." -> mod.neg + wt.never),
+      // and restore positive polarity when matched clause is affirmative ("Harry is not big. Harry is white." -> mod.pos on "white")
       if (clauseIsNeg && stripPrefix(resolvedPolarity, 'mod.') !== 'neg') {
         resolutions.push({
           slot: 'polarity',
@@ -2531,6 +2555,17 @@ export async function resolveReasonAssertFromClause({
         if (isNoQuant && resolvedWeight !== 'wt.never') {
           resolutions.push({slot: 'weight', from: resolvedWeight, to: 'wt.never', evidence: 'strong:clause-negative-quantifier-no'})
           resolvedWeight = 'wt.never'
+        }
+      } else if (!clauseIsNeg && stripPrefix(resolvedPolarity, 'mod.') === 'neg') {
+        resolutions.push({
+          slot: 'polarity',
+          from: resolvedPolarity,
+          to: 'mod.pos',
+          evidence: 'strong:clause-affirmative-copula'
+        })
+        resolvedPolarity = 'mod.pos'
+        if (resolvedWeight === 'wt.never') {
+          resolvedWeight = 'wt.all'
         }
       }
       const strippedS = cleanQuantSubj(rawS)
@@ -2603,20 +2638,63 @@ export async function resolveReasonAssertFromClause({
     }
 
     // Review 79 rest-of-request sibling premise fallback inside policy-selected `tool.reason-assert`
-    // for multi-sentence universal/taxonomic/named-graph premise turns ("No grelp is a vonn. Every tusk is a grelp.",
-    // "Kessel is connected to Dorsk. Dorsk is connected to Ostrow.")
-    if (matchedDeclClause && allReadingClauses.length > 1) {
+    // for multi-sentence universal/conditional/taxonomic/named-graph premise turns ("No grelp is a vonn. Every tusk is a grelp.",
+    // "Smart, cold people are red. If someone is round then they are cold.", "Kessel is connected to Dorsk. Dorsk is connected to Ostrow.")
+    for (const cr of conjRules) {
+      if (!cr.antecedents?.length || !cr.consequent) continue
+      if (antecedents && sameTerm(cr.consequent, resolvedObject, cs) && JSON.stringify(cr.antecedents) === JSON.stringify(antecedents)) {
+        continue
+      }
+      siblingAssertions.push({
+        rel: 'rel.' + (cr.rel || 'has_prop'),
+        polarity: cr.polarity === 'neg' ? 'mod.neg' : 'mod.pos',
+        weight: cr.quantifier === 'never' ? 'wt.never' : 'wt.all',
+        subject: cr.antecedents.join(', '),
+        object: cr.consequent,
+        antecedents: cr.antecedents,
+        ...(cr.antecedentFreeVar ? {antecedentFreeVar: true} : {}),
+        ...(cr.targetEntity ? {targetEntity: cr.targetEntity} : {}),
+        ruleQuantifier: cr.quantifier === 'never' ? 'no' : 'all'
+      })
+      resolutions.push({
+        slot: 'sibling_rule',
+        from: '',
+        to: `${cr.antecedents.join('&')} -> ${cr.consequent}`,
+        evidence: 'fallback:rest-of-request-sibling-rule'
+      })
+    }
+
+    if (allReadingClauses.length > 1) {
       for (const sib of allReadingClauses) {
         if (sib === matchedDeclClause) continue
+        if (condSentSet.has(sib.sentIdx ?? 0)) continue
         if (sib.subjectNP.isFirstPerson || sib.subjectNP.isSecondPerson || sib.subjectNP.isExpletive) continue
+        if (sib.subjectNP.conjunctiveModifiers?.length >= 2) continue
         const sibRawS = sib.subjectNP.rawText || ''
+        const sibHead = sib.subjectNP.rawTokens?.at(-1) || ''
+        const sibIsPluralGeneric =
+          Boolean(sib.subjectNP.isPlural) &&
+          sib.verbText?.toLowerCase() === 'are' &&
+          !/^[A-Z]/.test(sibHead)
         const sibIsNo = /^no\s+/i.test(sibRawS)
-        const sibIsUniv = /^(?:all|every|each|any)\s+/i.test(sibRawS) || sibIsNo
+        const sibIsUniv = /^(?:all|every|each|any)\s+/i.test(sibRawS) || sibIsNo || sibIsPluralGeneric
         const sibIsConn = sib.predicate?.rel === 'connected_to' && !/\d/.test(sibRawS)
-        if (!sibIsUniv && !sibIsConn) {
+        let sibSubj = cleanQuantSubj(sibRawS)
+        if (sibIsPluralGeneric && sib.subjectNP.rawTokens?.length >= 2 && Boolean(kb?.peekIsGenericTopNoun?.(sibHead.toLowerCase()))) {
+          sibSubj = sib.subjectNP.rawTokens.slice(0, -1).join(' ').trim()
+        }
+        const sibIsGroundProperCopula =
+          !sibIsUniv &&
+          !sibIsConn &&
+          sib.verbLemma === 'be' &&
+          !sib.spatialPredicate &&
+          /^[A-Z][\p{L}'-]+$/u.test(sibSubj) &&
+          sib.complements.length === 1 &&
+          !sib.complements[0].marker &&
+          !/\d/.test(sib.complements[0].text || '')
+        if (!sibIsUniv && !sibIsConn && !sibIsGroundProperCopula) {
           continue
         }
-        const sibSubj = cleanQuantSubj(sibRawS)
         if (!sibSubj) continue
         if (sibIsConn) {
           const toC = sib.complements.find(c => c.marker === 'to' || c.marker === 'with') || sib.complements.at(-1)
@@ -2636,6 +2714,9 @@ export async function resolveReasonAssertFromClause({
         } else if (sib.complements[0]) {
           const c0 = sib.complements[0]
           const sibObj = cleanQuantSubj(c0.text)
+          if (sibIsGroundProperCopula && sameTerm(sibSubj, resolvedSubject, cs) && sameTerm(sibObj, resolvedObject, cs)) {
+            continue
+          }
           const sibRel = c0.kind === 'modifier' ? 'rel.has_prop' : 'rel.is_a'
           const sibPol = sib.negated || sibIsNo ? 'mod.neg' : 'mod.pos'
           if (sibObj) {
@@ -2645,7 +2726,7 @@ export async function resolveReasonAssertFromClause({
               weight: sibIsNo ? 'wt.never' : 'wt.all',
               subject: sibSubj,
               object: sibObj,
-              ruleQuantifier: sibIsNo ? 'no' : 'all'
+              ...(sibIsUniv ? {ruleQuantifier: sibIsNo ? 'no' : 'all'} : {})
             })
             resolutions.push({slot: 'sibling_clause', from: '', to: `${sibRel}(${sibSubj}, ${sibObj}, ${sibPol})`, evidence: 'fallback:rest-of-request-sibling-clause'})
           }
@@ -2730,6 +2811,7 @@ export async function resolveReasonAssertFromClause({
     object: resolvedObject,
     prop: resolvedProp,
     antecedents,
+    antecedentFreeVar,
     targetEntity,
     fromGender,
     toGender,

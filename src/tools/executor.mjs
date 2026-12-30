@@ -354,7 +354,7 @@ export async function executeSelectedTool(
       outcome = await executeKnowledgeFind(call, {kb, resolveWireText, stepNumber, batchStore, reading, sessionState})
       break
     case 'tool.knowledge-get':
-      outcome = executeKnowledgeGet(call, {kb, batchStore, reading, sessionState})
+      outcome = await executeKnowledgeGet(call, {kb, batchStore, reading, sessionState})
       if (outcome?.status === 'found' && outcome.quantity) {
         const valId = `v${stepNumber}`
         outcome.valueId = valId
@@ -469,6 +469,7 @@ export async function executeSelectedTool(
               object: singleObj,
               ...(prop ? {prop} : {}),
               ...(resolvedAssert.antecedents ? {antecedents: resolvedAssert.antecedents} : {}),
+              ...(resolvedAssert.antecedentFreeVar ? {antecedentFreeVar: true} : {}),
               ...(resolvedAssert.targetEntity ? {targetEntity: resolvedAssert.targetEntity} : {}),
               ...(resolvedAssert.fromGender ? {fromGender: resolvedAssert.fromGender} : {}),
               ...(resolvedAssert.toGender ? {toGender: resolvedAssert.toGender} : {}),

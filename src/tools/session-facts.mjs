@@ -2519,8 +2519,8 @@ export async function executeSessionRecall(call, {sessionState, resolveWireText,
       subject === 'assistant' && field === 'name'
         ? "You haven't given me a personal name yet — I'm vsaLLM."
         : knownFields.length > 0 && cleanRoleLabel && displayField
-          ? `You haven't told me ${targetDesc} yet (only ${knownFields.join(', ')}).`
-          : `You haven't told me ${targetDesc} yet.`
+          ? `I don't know — You haven't told me ${targetDesc} yet (only ${knownFields.join(', ')}).`
+          : `I don't know — You haven't told me ${targetDesc} yet.`
     return {
       status: 'miss',
       count: 0,

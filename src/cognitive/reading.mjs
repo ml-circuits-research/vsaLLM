@@ -1410,7 +1410,14 @@ function extractReadingClausesUncached(partReading) {
           chunks.some(c => c.kind === 'negation' && c.verb === v.id)
       )
 
-      const subjChunk = chunks.find(c => c.kind === 'nominal' && c.role === 'subject' && c.verb === v.id)
+      const allSubjChunks = chunks.filter(c => c.kind === 'nominal' && c.role === 'subject' && c.verb === v.id)
+      const subjChunk =
+        allSubjChunks.length > 1 &&
+        v.parts?.length &&
+        (allSubjChunks.at(-1).parts?.at(-1) ?? 999) < v.parts[0] &&
+        Boolean(order[allSubjChunks.at(-1).parts?.[0]]?.boundary)
+          ? allSubjChunks.at(-1)
+          : allSubjChunks[0]
       const prevVerbPartEnd = vi > 0 ? (verbs[vi - 1].parts?.at(-1) ?? -1) : -1
       const subjSent = subjChunk?.parts?.length ? (order[subjChunk.parts[0]]?.sent ?? 0) : -1
       // Collect pre-verbal quantifier/modifier chunks attached to `v` immediately preceding `subjChunk` in the same sentence
@@ -1470,9 +1477,11 @@ function extractReadingClausesUncached(partReading) {
             (possessorTokens[0] && ['my', 'our'].includes(possessorTokens[0].toLowerCase()))
         )
 
-        // Extract pre-head conjunctive modifiers when 2+ modifiers precede a subject head noun ("All green, cold things", "Every big and furry animal")
+        // Extract pre-head conjunctive modifiers when 2+ modifiers precede a subject head noun
+        // ("All green, cold things", "Every big and furry animal", "Smart, cold people are red.", "Green, rough things are blue.")
         let conjunctiveModifiers = []
-        if (rawTokens.length >= 3 && (preSubjChunks.length > 0 || lowToks.includes('and'))) {
+        const hasInternalBoundary = allSubjParts.some(idx => Boolean(order[idx]?.boundary))
+        if (rawTokens.length >= 3 && (preSubjChunks.length > 0 || lowToks.includes('and') || hasInternalBoundary)) {
           let mStart = 0
           while (
             mStart < rawTokens.length - 1 &&
@@ -1512,6 +1521,12 @@ function extractReadingClausesUncached(partReading) {
           ? `${rawTokens.join(' ')} of ${ofModifierTokens.join(' ')}`
           : rawTokens.join(' ')
 
+        const isPlural = Boolean(
+          subjChunk?.number === 'plural' ||
+            vText.toLowerCase() === 'are' ||
+            (subjHeadLow.endsWith('s') && !subjHeadLow.endsWith('ss') && subjHeadLow.length > 3)
+        )
+
         subjectNP = {
           chunkId: subjChunk.id,
           rawTokens,
@@ -1521,6 +1536,7 @@ function extractReadingClausesUncached(partReading) {
           possessorTokens,
           ofModifierTokens,
           ...(conjunctiveModifiers.length ? {conjunctiveModifiers} : {}),
+          isPlural,
           hasFirstPersonPossessive,
           isFirstPerson,
           isSecondPerson,
@@ -1643,8 +1659,28 @@ function extractReadingClausesUncached(partReading) {
             ? Array.from({length: fullParts.at(-1) - fullParts[0] + 1}, (_, d) => String(order[fullParts[0] + d]?.value ?? '')).filter(Boolean)
             : effCWords
 
+        const cStart = c.parts?.[0] ?? -1
+        const compNegated = Boolean(
+          c.negated ||
+            c.meta?.negated ||
+            (cStart >= 0 &&
+              chunks.some(
+                ch =>
+                  ch.kind === 'negation' &&
+                  ch.verb === v.id &&
+                  (ch.parts?.at(-1) ?? -99) < cStart &&
+                  !rawAttached.some(
+                    other =>
+                      other !== c &&
+                      (other.parts?.[0] ?? -1) > (ch.parts?.at(-1) ?? -99) &&
+                      (other.parts?.[0] ?? -1) < cStart
+                  )
+              ))
+        )
+
         complements.push(
           makeComplementMeta(c, effCWords, fullWords.join(' ').trim(), {
+            negated: compNegated,
             hasParticipialModifier: descParticiples.length > 0,
             possessorTokens: compPossChildren.flatMap(wordsOf),
             ofTokens: compOfChildren.flatMap(wordsOf),
@@ -2412,12 +2448,19 @@ export function extractConjunctiveRulesFromReading(partReading, {isGenericHeadFn
     const isUniversalQuant =
       isNegativeQuant ||
       ['all', 'every', 'each', 'any'].includes(q0) ||
-      isGenericHead(headLow)
+      isGenericHead(headLow) ||
+      (Boolean(cl.subjectNP.isPlural) && !/^[A-Z]/.test(headWord))
     if (!isUniversalQuant) continue
 
+    const headForms = headLow ? baseForms(headLow) : []
+    const headLemma = pickOrthoLemma(headForms) || headLow
+    const cleanHeadAnt =
+      headLemma && !isGenericHead(headLow) && !isGenericHead(headLemma) && headLemma !== 'person'
+        ? headLemma
+        : ''
     const antecedents = [...mods.map(m => m.toLowerCase())]
-    if (headLow && !isGenericHead(headLow)) {
-      antecedents.push(headLow)
+    if (cleanHeadAnt) {
+      antecedents.push(cleanHeadAnt)
     }
     const comp0 = cl.complements[0]
     const consequent = formatClausePredicate(cl)
@@ -2493,6 +2536,7 @@ export function extractConjunctiveRulesFromReading(partReading, {isGenericHeadFn
 
     const antMods = []
     let specificAntSubj = null
+    let hasGenericAntSubj = false
     for (const aCl of antClauses) {
       const rawFullSubj = String(aCl.subjectNP?.rawText ?? '').replace(/^(?:if|when|while)\s+/i, '').trim()
       const startsIndefinite = /^(?:a|an|any|every|each)\s+/i.test(rawFullSubj)
@@ -2507,6 +2551,7 @@ export function extractConjunctiveRulesFromReading(partReading, {isGenericHeadFn
         isGenericHead(aHead) ||
         ANAPHOR_WORDS.has(aSubjLow) ||
         /^[xyz]$/i.test(rawASubj)
+      if (aIsGeneric) hasGenericAntSubj = true
       if (!aIsGeneric && !specificAntSubj) {
         specificAntSubj = rawASubj
       } else if (aIsGeneric && aSubjToks.length >= 2) {
@@ -2520,14 +2565,18 @@ export function extractConjunctiveRulesFromReading(partReading, {isGenericHeadFn
         const pred = formatClausePredicate(aCl)
         if (pred) antMods.push(aCl.negated ? `!not:${pred.toLowerCase()}` : pred.toLowerCase())
       } else {
-        for (const c of aCl.complements.filter(x => !x.marker)) {
+        const unmarkedComps = aCl.complements.filter(x => !x.marker)
+        for (const c of unmarkedComps) {
+          const cIsNeg = unmarkedComps.length === 1 ? Boolean(aCl.negated || c.negated) : Boolean(c.negated)
           const parts = String(c.text ?? '')
             .replace(/^(?:a|an|the)\s+/i, '')
             .split(/\s*(?:,|\band\b)\s*/i)
             .map(x => x.trim().toLowerCase())
             .filter(Boolean)
           for (const p of parts) {
-            antMods.push(aCl.negated ? `!not:${p}` : p)
+            const pNeg = p.startsWith('not ')
+            const pClean = pNeg ? p.slice(4).trim() : p
+            if (pClean) antMods.push(cIsNeg || pNeg ? `!not:${pClean}` : pClean)
           }
         }
       }
@@ -2537,7 +2586,9 @@ export function extractConjunctiveRulesFromReading(partReading, {isGenericHeadFn
     const consequent = formatClausePredicate(consCl)
     if (!consequent) continue
 
-    const rawConsSubj = String(consCl.subjectNP?.rawText ?? '').replace(/^(?:then|a|an|the)\s+/i, '').trim()
+    const rawConsSubj = String(consCl.subjectNP?.rawText ?? '')
+      .replace(/^(?:then\s+)?(?:a|an|the)\s+|^then\s+/i, '')
+      .trim()
     const consSubjLow = rawConsSubj.toLowerCase()
     const consIsAnaphorOrGeneric =
       !rawConsSubj ||
@@ -2555,7 +2606,8 @@ export function extractConjunctiveRulesFromReading(partReading, {isGenericHeadFn
       headNoun: '',
       consequent,
       rel: 'has_prop',
-      targetEntity: targetEntity || null
+      targetEntity: targetEntity || null,
+      antecedentFreeVar: Boolean(hasGenericAntSubj && !specificAntSubj && targetEntity)
     })
   }
 
