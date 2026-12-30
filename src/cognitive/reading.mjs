@@ -1632,6 +1632,9 @@ function extractReadingClausesUncached(partReading) {
         const ppChildren = chunks.filter(
           ch => ch.kind === 'nominal' && ch.verb === c.id && ch.marker !== "'s" && ch.marker !== '’s'
         )
+        const degChildren = chunks.filter(
+          ch => ch.kind === 'modifier' && ch.verb === c.id && /^(?:more|less|most|least)$/i.test(textOf(ch))
+        )
         const compPossChildren = chunks.filter(
           ch => ch.kind === 'nominal' && (ch.marker === "'s" || ch.marker === '’s') && ch.verb === c.id
         )
@@ -1656,6 +1659,7 @@ function extractReadingClausesUncached(partReading) {
           ? chunks.filter(ch => descPartIds.has(ch.verb) && (ch.kind === 'nominal' || ch.kind === 'modifier'))
           : []
         const fullParts = [
+          ...degChildren.flatMap(ch => ch.parts ?? []),
           ...(c.parts ?? []),
           ...ppChildren.flatMap(ch => ch.parts ?? []),
           ...descParticiples.flatMap(ch => ch.parts ?? []),
@@ -3852,11 +3856,11 @@ export function projectPartReading(partReading) {
       if (SHELL_HEADS.has(lowV) || ANAPHOR_WORDS.has(lowV)) {
         anaphorMentions.push({word: lowV, pos: baseOffset + i})
       }
-      if (comparativeOf(lowV) || extractComparativeMorph(lowV)) {
-        comparativeTokens.push({word: lowV, pos: baseOffset + i})
-      }
       const cleanPunct = rawV.replace(/^[.,;:!?()[\]{}"'“”‘’]+|[.,;:!?()[\]{}"'“”‘’]+$/g, '')
       const cleanLow = cleanPunct.toLowerCase()
+      if (cleanLow && (comparativeOf(cleanLow) || extractComparativeMorph(cleanLow))) {
+        comparativeTokens.push({word: cleanLow, pos: baseOffset + i, sentIdx: order[i]?.sent ?? 0})
+      }
       if (cleanLow && !CLOSED_CLASS_WORDS.has(cleanLow) && !/^\d+$/.test(cleanLow)) {
         contentWords.push({raw: cleanPunct, low: cleanLow, lemma: stemMorphWord(cleanLow), pos: baseOffset + i, sentIdx: order[i]?.sent ?? 0})
         contentLemmas.push(stemMorphWord(cleanLow))

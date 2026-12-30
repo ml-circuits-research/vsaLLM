@@ -32,6 +32,7 @@ import {
   inverseComparativeOf,
   extractComparativeCandidates,
   registerComparativeOpposite,
+  registerVerifiedAdjectiveBase,
   CURRENCY_LEXICON,
   parseNarrativeTimeAnchor,
   PERSONAL_ATTRIBUTE_NOUNS,
@@ -1343,6 +1344,7 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     const cands = extractComparativeCandidates(clean)
     for (const c of cands) {
       const adjSenses = await lookupWordNetSenses(c, {pos: 'adjective'})
+      if (adjSenses.length > 0) registerVerifiedAdjectiveBase(c)
       for (const s of adjSenses.slice(0, 4)) {
         for (const oppKey of ['opposite', 'near_opposite']) {
           for (const opp of Array.isArray(s.fields?.[oppKey]) ? s.fields[oppKey] : s.fields?.[oppKey] ? [s.fields[oppKey]] : []) {

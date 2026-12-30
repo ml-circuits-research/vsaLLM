@@ -447,7 +447,11 @@ export async function executeSelectedTool(
         await kb.classifyValueSemantics(obj)
       }
       if (!subj || !obj) {
-        outcome = {status: 'rejected', reason: 'missing-assert-subject-or-object', origin: 'tool.reason-assert'}
+        outcome = {
+          status: 'rejected',
+          reason: resolvedAssert.ungroundedMergedAssert ? 'cross-clause-merged-assert-rejected' : 'missing-assert-subject-or-object',
+          origin: 'tool.reason-assert'
+        }
       } else {
         // Resolve anaphoric subject ("it", "he", "she") across unified store when `rs.lastSubject` is absent
         if (ANAPHOR_WORDS.has(subj.trim().toLowerCase()) && !rs.lastSubject) {
@@ -605,7 +609,8 @@ export async function executeSelectedTool(
             : {}),
           nestedBeliefAgents: resolvedQuery.nestedBeliefAgents ?? null,
           strictRuleWorld: Boolean(resolvedQuery.strictRuleWorld),
-          queryNegated: resolvedQuery.queryNegated
+          queryNegated: resolvedQuery.queryNegated,
+          existentialQueryObj: Boolean(resolvedQuery.existentialQueryObj)
         }
       )
       const verdictId = `verdict.${stepNumber}`

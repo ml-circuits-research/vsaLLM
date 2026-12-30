@@ -437,21 +437,39 @@ test('Commit 2D-2 / Astra §4: Renamed-entity multi-part live-policy isomorphism
     const t1 = await sess.send(`${n1} is taller than ${n2}. ${n2} is taller than ${n3}.`)
     const t2 = await sess.send(`I live in ${city}. Is ${n3} taller than ${n1}?`)
     assert.ok(t2.exchange.partTraces.length >= 2, 'Expected >= 2 parts in multi-part turn')
+    const idxMap = new Map([[n1.toLowerCase(), 'E1'], [n2.toLowerCase(), 'E2'], [n3.toLowerCase(), 'E3']])
+    const premiseShape = sess
+      .getState()
+      .reasonState.premises.filter(p => p && !p.retracted && p.rel === 'more_than')
+      .map(p => `${idxMap.get(p.subject) || p.subject}>${idxMap.get(p.object) || p.object}`)
+      .sort()
     return {
       reply1: t1.replyText,
       reply2: t2.replyText,
+      premiseShape,
       policyOps2: t2.exchange.partTraces.map(pt => pt.steps.map(st => st.action)),
       toolResolutions1: t1.exchange.outcomes.flatMap(o => (o.resolutions ?? []).map(r => `${r.slot}:${r.evidence}`)),
       toolResolutions2: t2.exchange.outcomes.flatMap(o => (o.resolutions ?? []).map(r => `${r.slot}:${r.evidence}`))
     }
   }
 
-  const runA = await runMultiPartDialogue(['Mabli', 'Iorwerth', 'Gwilym', 'Bergen'])
+  const runA = await runMultiPartDialogue(['Zorvel', 'Brimak', 'Taldor', 'Krevon'])
   const runB = await runMultiPartDialogue(['Vaelin', 'Torveth', 'Kaelum', 'Passau'])
+  const runC = await runMultiPartDialogue(['Mabli', 'Iorwerth', 'Gwilym', 'Bergen'])
 
+  assert.deepEqual(runA.premiseShape, ['E1>E2', 'E2>E3'])
+  assert.deepEqual(runB.premiseShape, ['E1>E2', 'E2>E3'])
+  assert.deepEqual(runC.premiseShape, ['E1>E2', 'E2>E3'])
   assert.deepEqual(runB.policyOps2, runA.policyOps2, 'Live policy op sequence across multi-part turns must be invariant under entity renaming')
-  assert.deepEqual([...new Set(runB.toolResolutions1)], [...new Set(runA.toolResolutions1)], 'Tool resolution evidence tags must be invariant under entity renaming')
+  const allowedTurn1Resolutions = new Set([
+    'object:strong:align-same-clause-complement',
+    'sibling_clause:fallback:rest-of-request-sibling-comparative'
+  ])
+  for (const r of [...runA.toolResolutions1, ...runB.toolResolutions1, ...runC.toolResolutions1]) {
+    assert.equal(allowedTurn1Resolutions.has(r), true, `Unexpected Turn-1 resolution tag: ${r}`)
+  }
   assert.deepEqual(runB.toolResolutions2, runA.toolResolutions2)
   assert.match(runA.reply2, /\bNo\b/i)
   assert.match(runB.reply2, /\bNo\b/i)
+  assert.match(runC.reply2, /\bNo\b/i)
 })

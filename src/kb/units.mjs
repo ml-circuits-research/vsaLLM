@@ -194,14 +194,19 @@ export const IRREGULAR_COMPARATIVE_BASES = Object.freeze({
 
 export function extractComparativeMorph(rawWord) {
   const k = String(rawWord ?? '').trim().toLowerCase()
-  if (!k || CLOSED_CLASS_WORDS.has(k)) {
-    return Object.hasOwn(CLOSED_COMPARATIVES, k)
-      ? {word: k, baseCandidates: [k], isClosed: true, superlative: Boolean(CLOSED_COMPARATIVES[k].superlative), closedSpec: CLOSED_COMPARATIVES[k]}
-      : null
+  const peri = k.match(/^(more|less|most|least)\s+([a-z][a-z-]*)$/)
+  if (peri && !CLOSED_CLASS_WORDS.has(peri[2])) {
+    const isSup = peri[1] === 'most' || peri[1] === 'least'
+    return {word: k, baseCandidates: [...new Set([peri[2], ...lemmatiseWord(peri[2])])], isClosed: false, superlative: isSup, closedSpec: null}
   }
   if (Object.hasOwn(IRREGULAR_COMPARATIVE_BASES, k)) {
     const irr = IRREGULAR_COMPARATIVE_BASES[k]
     return {word: k, baseCandidates: [irr.base], isClosed: false, superlative: irr.superlative, closedSpec: null}
+  }
+  if (!k || CLOSED_CLASS_WORDS.has(k)) {
+    return Object.hasOwn(CLOSED_COMPARATIVES, k)
+      ? {word: k, baseCandidates: [k], isClosed: true, superlative: Boolean(CLOSED_COMPARATIVES[k].superlative), closedSpec: CLOSED_COMPARATIVES[k]}
+      : null
   }
   const superlative = k.length > 4 && (k.endsWith('est') || k.endsWith('iest'))
   const comparative = !superlative && k.length > 3 && (k.endsWith('er') || k.endsWith('ier'))

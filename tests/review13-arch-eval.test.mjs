@@ -211,8 +211,10 @@ test('Opus §3.6, §3.7 & §3.3: Graph connectivity + coordinated endpoints, kno
   assert.equal(qYes.verdict, 'yes')
   assert.deepEqual(qYes.pathNodes, ['Vaasa', 'Oulu', 'Pori', 'Rauma'])
 
-  // No: Vaasa and Graz are both in the graph, in disconnected components
-  const qNo = solveReasonQuery(rs, {op: 'rop.check', rel: 'rel.connected_to', subject: 'Vaasa', object: 'Graz'})
+  // Open world: Vaasa and Graz are in separate stated edges without a complete graph declaration -> unknown; closedWorld: true -> no (`Astra §2`)
+  const qNoOpen = solveReasonQuery(rs, {op: 'rop.check', rel: 'rel.connected_to', subject: 'Vaasa', object: 'Graz'})
+  assert.equal(qNoOpen.verdict, 'unknown')
+  const qNo = solveReasonQuery(rs, {op: 'rop.check', rel: 'rel.connected_to', subject: 'Vaasa', object: 'Graz'}, {closedWorld: true})
   assert.equal(qNo.verdict, 'no')
 
   // Unknown: Split was never mentioned in the graph

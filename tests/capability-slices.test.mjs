@@ -180,8 +180,11 @@ test('Capability 4: Word graphs (connected_to BFS shortest-path, disconnected co
   assert.equal(qPath.hopCount, 2)
   assert.deepEqual(qPath.pathNodes, ['Lviv', 'Riga', 'Turku'])
 
-  const qDisc = solveReasonQuery(rs, {op: 'rop.check', rel: 'rel.connected_to', subject: 'Lviv', object: 'Split'})
-  assert.equal(qDisc.verdict, 'no')
+  // Open-world without complete vertex roster -> unknown; complete graph (`closedWorld: true`) -> no (`Astra §2`)
+  const qDiscOpen = solveReasonQuery(rs, {op: 'rop.check', rel: 'rel.connected_to', subject: 'Lviv', object: 'Split'})
+  assert.equal(qDiscOpen.verdict, 'unknown')
+  const qDiscClosed = solveReasonQuery(rs, {op: 'rop.check', rel: 'rel.connected_to', subject: 'Lviv', object: 'Split'}, {closedWorld: true})
+  assert.equal(qDiscClosed.verdict, 'no')
 })
 
 test('Capability 5: WordNet/ConceptNet lexical relations (antonym_of, hypernym paths, 4-word odd-one-out, clean noun phrases)', async () => {

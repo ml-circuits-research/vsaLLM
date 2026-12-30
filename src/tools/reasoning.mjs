@@ -32,7 +32,7 @@ import {
 import {ANAPHOR_WORDS, WH_WORDS, INDEFINITES, SHELL_HEADS, FIRST_PERSON, CLOSED_CLASS_WORDS} from '../kb/grammar.mjs'
 import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
 import {activeDeclaredEntities} from '../cognitive/state.mjs'
-import {getActiveDeductionEngine, projectPremisesToTypedAtoms} from '../cognitive/deduction-strategy.mjs'
+import {getActiveDeductionEngine, projectPremisesToTypedAtoms, verifyCitedPremiseIds} from '../cognitive/deduction-strategy.mjs'
 import {
   detectSentenceAct,
   extractReadingClauses,
@@ -1166,290 +1166,40 @@ function solveBelief(subject, rel, object, reasonState, facts, cs, {prop = '', n
   }
 }
 
-// Graph solver (`rel.connected_to`): transitive reachability, weighted Dijkstra & unweighted BFS shortest-path length,
-// direct-edge adjacency, node degree / neighbor-count queries, and closed vertex-designator isolated nodes.
-function solveConnected(
-  subject,
-  rel,
-  object,
-  facts,
-  cs,
-  {prop = '', graphObjective = '', declaredNodes = [], explicitStepsUnit = false, isWhQuestion = false} = {}
-) {
-  const s = canonicalTerm(subject, cs?.terms)
-  const o = canonicalTerm(object, cs?.terms)
-  const dispS = resolveDisplayTerm(s, subject, facts, cs)
-  const dispO = resolveDisplayTerm(o, object, facts, cs)
-  const connEdges = facts.sessionFacts.filter(f => f.rel === 'connected_to' && f.scope?.mode !== 'believe')
+export function extractClauseVerbPhrase(cl) {
+  if (!cl || !cl.verbLemma || cl.isFragment) return null
+  if (['be', 'have'].includes(cl.verbLemma)) return null
+  if (cl.hasAuxCan || cl.predicate?.rel === 'connected_to' || cl.spatialPredicate) return null
+  if ((cl.complements ?? []).some(c => c.marker === 'than')) return null
+  if ((cl.complements ?? []).some(c => !c.marker && c.kind === 'nominal')) return null
+  const tailParts = (cl.complements ?? [])
+    .map(c => {
+      const m = String(c.marker ?? '').trim()
+      const txt = String(c.expandedText || c.text || '').trim()
+      return m ? `${m} ${txt}`.trim() : txt
+    })
+    .filter(Boolean)
+  const vpText = [cl.verbLemma, ...tailParts].join(' ').replace(/\s+/g, ' ').trim()
+  return vpText ? {verbLemma: cl.verbLemma, vpText} : null
+}
 
-  const propLow = String(prop ?? '').trim().toLowerCase().replace(/\s+/g, '_')
-  const rawObjMode = String(graphObjective ?? '').trim().toLowerCase().replace(/\s+/g, '_')
-  const objMode = rawObjMode || propLow
-
-  const asksDegree =
-    objMode === 'neighbor_degree' ||
-    objMode === 'degree'
-  const asksShortestPath =
-    !asksDegree &&
-    (objMode === 'min_hops' ||
-      objMode === 'min_weight' ||
-      objMode === 'shortest_path' ||
-      objMode === 'distance' ||
-      Boolean(isWhQuestion && s && o) ||
-      ['hops', 'hop', 'steps', 'step', 'shortest', 'edges', 'length'].includes(propLow))
-  const asksDirectEdge =
-    !asksShortestPath &&
-    !asksDegree &&
-    objMode === 'direct_edge'
-
-  if (!s || (!o && !asksDegree) || !connEdges.length) {
-    return {
-      verdict: 'unknown',
-      polarity: 0,
-      op: 'check',
-      rel: 'connected_to',
-      subject: s,
-      object: o,
-      displaySubject: dispS,
-      displayObject: dispO,
-      steps: [],
-      sources: []
+export function extractClauseComparativePhrase(cl) {
+  const comps = cl?.complements ?? []
+  for (let i = 0; i < comps.length; i++) {
+    const c = comps[i]
+    if (c.marker) continue
+    const raw = String(c.text || '').trim()
+    const low = raw.toLowerCase()
+    if (['more', 'less', 'most', 'least'].includes(low)) {
+      const nxt = comps[i + 1]
+      const nxtTxt = nxt && !nxt.marker ? String(nxt.text || '').trim() : ''
+      if (nxtTxt && !CLOSED_CLASS_WORDS.has(nxtTxt.toLowerCase())) return `${low} ${nxtTxt}`
     }
+    const exp = String(c.expandedText || '').trim()
+    if (exp && (comparativeOf(exp) || extractComparativeMorph(exp))) return exp
+    if (comparativeOf(raw) || extractComparativeMorph(raw)) return raw
   }
-
-  const graphNodes = new Set()
-  const declaredNodeSet = new Set(
-    (declaredNodes ?? [])
-      .map(dn => canonicalTerm(String(dn ?? '').trim(), cs?.terms))
-      .filter(Boolean)
-  )
-  const certainAdj = new Map()
-  const uncertainAdj = new Map()
-  const blockedDirect = new Set()
-
-  const addAdj = (map, u, v, edge) => {
-    if (!map.has(u)) map.set(u, [])
-    map.get(u).push({to: v, edge, weight: Number.isFinite(edge.edgeWeight) ? Number(edge.edgeWeight) : 1})
-  }
-
-  for (const e of connEdges) {
-    graphNodes.add(e.subject)
-    graphNodes.add(e.object)
-    const isDirected = e.prop === 'directed' || e.prop === 'one_way'
-    if (e.polarity < 0) {
-      blockedDirect.add(`${e.subject}|${e.object}`)
-      if (!isDirected) blockedDirect.add(`${e.object}|${e.subject}`)
-      continue
-    }
-    const targetMap = isUniversalEdge(e) ? certainAdj : uncertainAdj
-    addAdj(targetMap, e.subject, e.object, e)
-    if (!isDirected) addAdj(targetMap, e.object, e.subject, e)
-  }
-
-  // Strictly check seen `graphNodes` or explicitly `declaredNodes` — NEVER invent isolated nodes by prefix-matching!
-  const isKnownOrDeclaredNode = term => Boolean(term && (graphNodes.has(term) || declaredNodeSet.has(term)))
-
-  // Mode A: Node Degree / Neighbor-Count Query (`neighbor_degree`)
-  if (asksDegree) {
-    if (!isKnownOrDeclaredNode(s)) {
-      return {verdict: 'unknown', polarity: 0, op: 'check', rel: 'connected_to', subject: s, object: '', displaySubject: dispS, displayObject: '', steps: [], sources: ['session']}
-    }
-    const uniqueNeighbors = new Set()
-    const usedEdges = []
-    for (const {to, edge} of certainAdj.get(s) ?? []) {
-      if (!blockedDirect.has(`${s}|${to}`) && !uniqueNeighbors.has(to)) {
-        uniqueNeighbors.add(to)
-        usedEdges.push(edge)
-      }
-    }
-    const deg = uniqueNeighbors.size
-    return {
-      verdict: 'yes',
-      openQuery: true,
-      values: [String(deg)],
-      degree: deg,
-      graphMode: 'degree',
-      graphObjective: 'neighbor_degree',
-      polarity: 1,
-      op: 'check',
-      rel: 'connected_to',
-      subject: s,
-      object: String(deg),
-      displaySubject: dispS,
-      displayObject: String(deg),
-      steps: usedEdges.map(edgeText),
-      sources: ['session']
-    }
-  }
-
-  // Mode B: Direct-Edge Existence Query (`direct_edge`)
-  if (asksDirectEdge) {
-    const directHit = (certainAdj.get(s) ?? []).find(x => sameTerm(x.to, o, cs) && !blockedDirect.has(`${s}|${x.to}`))
-    if (directHit) {
-      return {
-        verdict: 'yes',
-        graphMode: 'direct_edge',
-        graphObjective: 'direct_edge',
-        polarity: 1,
-        op: 'check',
-        rel: 'connected_to',
-        subject: s,
-        object: o,
-        displaySubject: dispS,
-        displayObject: dispO,
-        pathNodes: [dispS, dispO],
-        hopCount: 1,
-        steps: [edgeText(directHit.edge)],
-        sources: ['session']
-      }
-    }
-    if (isKnownOrDeclaredNode(s) && isKnownOrDeclaredNode(o)) {
-      return {
-        verdict: 'no',
-        graphMode: 'direct_edge',
-        graphObjective: 'direct_edge',
-        polarity: -1,
-        op: 'check',
-        rel: 'connected_to',
-        subject: s,
-        object: o,
-        displaySubject: dispS,
-        displayObject: dispO,
-        steps: connEdges.slice(0, 4).map(edgeText),
-        sources: ['session']
-      }
-    }
-    return {verdict: 'unknown', graphMode: 'direct_edge', graphObjective: 'direct_edge', polarity: 0, op: 'check', rel: 'connected_to', subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: ['session']}
-  }
-
-  // Mode C: Dijkstra Weighted / Unweighted Shortest-Path & Reachability Solver (`min_hops` | `min_weight` | `reachable_path`)
-  const dijkstra = includeUncertain => {
-    if (sameTerm(s, o, cs) && isKnownOrDeclaredNode(s)) {
-      return {node: s, nodes: [s], edges: [], cost: 0}
-    }
-    const dist = new Map([[s, 0]])
-    const pq = [{node: s, nodes: [s], edges: [], cost: 0}]
-    while (pq.length) {
-      pq.sort((a, b) => a.cost - b.cost || a.edges.length - b.edges.length)
-      const cur = pq.shift()
-      if (cur.cost > (dist.get(cur.node) ?? Infinity)) continue
-      if (sameTerm(cur.node, o, cs) && cur.edges.length > 0) return cur
-      const neighbors = [
-        ...(certainAdj.get(cur.node) ?? []),
-        ...(includeUncertain ? uncertainAdj.get(cur.node) ?? [] : [])
-      ]
-      for (const {to, edge, weight} of neighbors) {
-        if (blockedDirect.has(`${cur.node}|${to}`)) continue
-        const stepCost = objMode === 'min_hops' ? 1 : weight
-        const nextCost = Math.round((cur.cost + stepCost) * 1e6) / 1e6
-        if (nextCost < (dist.get(to) ?? Infinity)) {
-          dist.set(to, nextCost)
-          pq.push({node: to, nodes: [...cur.nodes, to], edges: [...cur.edges, edge], cost: nextCost})
-        }
-      }
-    }
-    return null
-  }
-
-  const certainPath = dijkstra(false)
-  if (certainPath) {
-    const pathNodes = certainPath.nodes.map(n => resolveDisplayTerm(n, '', facts, cs))
-    const hasWeights = objMode !== 'min_hops' && certainPath.edges.some(e => Number.isFinite(e.edgeWeight))
-    const distanceVal = hasWeights ? certainPath.cost : certainPath.edges.length
-    if (asksShortestPath) {
-      const valStr = !hasWeights && explicitStepsUnit
-        ? `${distanceVal} ${distanceVal === 1 ? 'step' : 'steps'}`
-        : String(distanceVal)
-      return {
-        verdict: 'yes',
-        openQuery: true,
-        values: [valStr],
-        asksDistance: true,
-        graphMode: 'shortest_path',
-        graphObjective: hasWeights ? 'min_weight' : 'min_hops',
-        shortestDistance: distanceVal,
-        hopCount: certainPath.edges.length,
-        pathNodes,
-        shortestPath: pathNodes.join(' → '),
-        polarity: 1,
-        op: 'check',
-        rel: 'connected_to',
-        subject: s,
-        object: o,
-        displaySubject: dispS,
-        displayObject: dispO,
-        steps: certainPath.edges.map(edgeText),
-        sources: ['session']
-      }
-    }
-    return {
-      verdict: 'yes',
-      polarity: 1,
-      op: 'check',
-      rel: 'connected_to',
-      subject: s,
-      object: o,
-      displaySubject: dispS,
-      displayObject: dispO,
-      pathNodes,
-      hopCount: certainPath.edges.length,
-      shortestDistance: distanceVal,
-      shortestPath: pathNodes.join(' → '),
-      steps: certainPath.edges.map(edgeText),
-      sources: ['session']
-    }
-  }
-
-  const maybePath = dijkstra(true)
-  if (maybePath) {
-    return {
-      verdict: 'unknown',
-      partial: true,
-      polarity: 0,
-      op: 'check',
-      rel: 'connected_to',
-      subject: s,
-      object: o,
-      displaySubject: dispS,
-      displayObject: dispO,
-      steps: maybePath.edges.map(edgeText),
-      sources: ['session']
-    }
-  }
-
-  // If either endpoint was never mentioned in an open-world named graph (and not in `declaredNodes`), reachability is genuinely unknown!
-  if (!isKnownOrDeclaredNode(s) || !isKnownOrDeclaredNode(o)) {
-    return {
-      verdict: 'unknown',
-      polarity: 0,
-      op: 'check',
-      rel: 'connected_to',
-      subject: s,
-      object: o,
-      displaySubject: dispS,
-      displayObject: dispO,
-      steps: [],
-      sources: ['session']
-    }
-  }
-
-  // Both endpoints belong to the graph (disconnected components or isolated designator vertex)
-  const negStep = connEdges.find(
-    e => e.polarity < 0 && ((e.subject === s && e.object === o) || (e.subject === o && e.object === s))
-  )
-  return {
-    verdict: 'no',
-    ...(asksShortestPath ? {asksDistance: true} : {}),
-    polarity: -1,
-    op: 'check',
-    rel: 'connected_to',
-    subject: s,
-    object: o,
-    displaySubject: dispS,
-    displayObject: dispO,
-    steps: negStep ? [edgeText(negStep)] : connEdges.slice(0, 4).map(edgeText),
-    sources: ['session']
-  }
+  return ''
 }
 
 function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = false) {
@@ -1518,8 +1268,12 @@ function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = 
     }
     if (new Set(solvedPerAxis.map(x => x.canonWin)).size === 1 && solvedPerAxis.length > 0) {
       const {c0, canonWin} = solvedPerAxis[0]
+      const check = verifyCitedPremiseIds(c0.proofSteps, typed.validBaseIds)
+      if (!check.ok) {
+        return {verdict: 'unknown', unverifiedProof: true, invalidPremiseIds: check.invalidStepIds, polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, steps: [], sources: ['session']}
+      }
       const winDisp = resolveDisplayTerm(canonWin, c0.value, facts, cs)
-      const baseSteps = c0.proofSteps.filter(st => st.status !== 'derived').map(st => st.text)
+      const baseSteps = check.verifiedSteps.map(st => st.text)
       return {
         verdict: 'yes',
         openQuery: true,
@@ -1533,7 +1287,7 @@ function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = 
         displayObject: winDisp,
         prop: qComp.label,
         steps: baseSteps,
-        premiseIds: c0.premiseIds,
+        premiseIds: check.citedPremiseIds,
         ruleId: c0.ruleId,
         sources: c0.sources ?? ['session']
       }
@@ -1587,7 +1341,11 @@ function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = 
   }
   if (polarResults.length > 0 && new Set(polarResults.map(c => c.verdict)).size === 1) {
     const c0 = polarResults[0]
-    const baseSteps = c0.proofSteps.filter(st => st.status !== 'derived').map(st => st.text)
+    const check = verifyCitedPremiseIds(c0.proofSteps, typed.validBaseIds)
+    if (!check.ok) {
+      return {verdict: 'unknown', unverifiedProof: true, invalidPremiseIds: check.invalidStepIds, polarity: 0, op: 'check', rel, subject: s, object: o, displaySubject: dispS, displayObject: dispO, prop: qComp.label, steps: [], sources: []}
+    }
+    const baseSteps = check.verifiedSteps.map(st => st.text)
     if (c0.verdict === 'contradiction') {
       return {
         verdict: 'contradiction',
@@ -1600,7 +1358,7 @@ function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = 
         displayObject: dispO,
         prop: qComp.label,
         steps: baseSteps,
-        premiseIds: c0.premiseIds,
+        premiseIds: check.citedPremiseIds,
         ruleId: c0.ruleId,
         sources: ['session']
       }
@@ -1616,7 +1374,7 @@ function solveComparative(subject, rel, object, prop, facts, cs, isWhQuestion = 
       displayObject: dispO,
       prop: qComp.label,
       steps: baseSteps,
-      premiseIds: c0.premiseIds,
+      premiseIds: check.citedPremiseIds,
       ruleId: c0.ruleId,
       sources: c0.sources ?? ['session']
     }
@@ -1983,6 +1741,8 @@ export async function resolveReasonAssertFromClause({
   let relativeClauses = null
   let ruleQuantifier = null
   let existentialObj = false
+  let ungroundedMergedAssert = false
+  let handledEmbeddedKinship = false
   let siblingAssertions = []
 
   if (!Array.isArray(reading) || !reading.length) {
@@ -2109,6 +1869,7 @@ export async function resolveReasonAssertFromClause({
           : null)
 
       if (hitKin) {
+        handledEmbeddedKinship = true
         fromGender = hitKin.gender || null
         toGender = hitKin.objectGender || null
         if (!sameTerm(resolvedSubject, hitKin.subject, cs) || !sameTerm(resolvedObject, hitKin.object, cs) || resolvedProp.toLowerCase() !== hitKin.kinTerm) {
@@ -2227,9 +1988,11 @@ export async function resolveReasonAssertFromClause({
       )
   )
 
-  if (!antecedents && !handledSpatialClause && allReadingClauses.length > 0) {
-    const extractClauseComparativeMod = cl =>
-      cl.complements.find(c => !c.marker && (comparativeOf(c.text) || extractComparativeMorph(c.text))) || null
+  if (!antecedents && !handledSpatialClause && !handledEmbeddedKinship && allReadingClauses.length > 0) {
+    const extractClauseComparativeMod = cl => {
+      const phrase = extractClauseComparativePhrase(cl)
+      return phrase ? {text: phrase} : null
+    }
     const isComparativeClause = cl =>
       Boolean(cl.complements.some(c => c.marker === 'than') && extractClauseComparativeMod(cl))
     const clauseTargetComp = cl => {
@@ -2242,20 +2005,74 @@ export async function resolveReasonAssertFromClause({
       }
       return cl.complements.find(c => c.kind === 'nominal' && !c.marker) || cl.complements[0] || null
     }
+    const clauseMentionsObject = (cl, objCandidate) => {
+      if (!objCandidate) return false
+      const cleanCand = cleanConnObj(objCandidate)
+      const vpCand = extractClauseVerbPhrase(cl)
+      if (vpCand && sameTerm(vpCand.vpText, cleanCand, cs)) return true
+      const singleMatches = target =>
+        cl.complements.some(c => {
+          const cClean = cleanConnObj(c.expandedText || c.text)
+          if (cClean && sameTerm(cClean, target, cs)) return true
+          if (/\s+and\s+/i.test(cClean)) {
+            return cClean.split(/\s+and\s+/i).some(part => sameTerm(part.trim(), target, cs))
+          }
+          return false
+        })
+      if (singleMatches(cleanCand)) return true
+      if (/\s+and\s+/i.test(cleanCand)) {
+        const parts = cleanCand.split(/\s+and\s+/i).map(p => p.trim()).filter(Boolean)
+        return parts.length >= 2 && parts.every(singleMatches)
+      }
+      return false
+    }
 
-    const matchedDeclClause =
+    const clauseMentionsTerm = (cl, termCandidate) => {
+      if (!termCandidate) return false
+      const cleanCand = cleanConnObj(termCandidate)
+      const csClean = cleanQuantSubj(cl.subjectNP?.rawText || '')
+      if (csClean && sameTerm(csClean, cleanCand, cs)) return true
+      return clauseMentionsObject(cl, termCandidate)
+    }
+
+    const isFluentMoveOrHold = ['moves_to', 'holds_at'].includes(stripPrefix(resolvedRel, 'rel.'))
+    const exactDeclClause =
       groundDeclPool.find(cl => {
         const csClean = cleanQuantSubj(cl.subjectNP.rawText)
-        const tc = clauseTargetComp(cl)
-        const coClean = tc ? cleanConnObj(tc.expandedText || tc.text) : ''
-        return sameTerm(csClean, resolvedSubject, cs) && Boolean(coClean && resolvedObject && sameTerm(coClean, cleanConnObj(resolvedObject), cs))
+        return sameTerm(csClean, resolvedSubject, cs) && clauseMentionsObject(cl, resolvedObject)
       }) ||
-      (!objectAppearsInAnotherClause && groundDeclPool.filter(cl => sameTerm(cleanQuantSubj(cl.subjectNP.rawText), resolvedSubject, cs)).length === 1
-        ? groundDeclPool.find(cl => sameTerm(cleanQuantSubj(cl.subjectNP.rawText), resolvedSubject, cs))
+      groundDeclPool.find(cl => clauseMentionsTerm(cl, resolvedSubject) && clauseMentionsObject(cl, resolvedObject)) ||
+      (isFluentMoveOrHold
+        ? groundDeclPool.find(cl => clauseMentionsTerm(cl, resolvedSubject) && clauseMentionsTerm(cl, resolvedObject))
         : null)
+    const subjMatchedClauses = isFluentMoveOrHold
+      ? []
+      : groundDeclPool.filter(cl => sameTerm(cleanQuantSubj(cl.subjectNP.rawText), resolvedSubject, cs))
+    // Opus §3.2: Strict Single-Clause Grounding — NEVER allow a cross-clause merged assert
+    // (e.g. subject "Liv" from Clause 1 + object "Tobiah" from Clause 2 -> fake "Liv is older than Tobiah"!).
+    const matchedDeclClause =
+      exactDeclClause ||
+      (subjMatchedClauses.length === 1 ? subjMatchedClauses[0] : null)
+
+    if (!matchedDeclClause && !isFluentMoveOrHold && groundDeclPool.length >= 2 && objectAppearsInAnotherClause) {
+      ungroundedMergedAssert = true
+      resolutions.push({
+        slot: 'assert_grounding',
+        from: `${resolvedSubject}|${resolvedObject}`,
+        to: 'rejected:cross-clause-merge',
+        evidence: 'strong:reject-ungrounded-cross-clause-merge'
+      })
+      resolvedSubject = ''
+      resolvedObject = ''
+    }
 
     if (matchedDeclClause) {
       const rawS = matchedDeclClause.subjectNP.rawText || ''
+      const mHead = matchedDeclClause.subjectNP.rawTokens?.at(-1) || ''
+      const mIsPluralGeneric =
+        Boolean(matchedDeclClause.subjectNP.isPlural) &&
+        !/^[A-Z]/.test(mHead) &&
+        (matchedDeclClause.verbText?.toLowerCase() === 'are' || Boolean(extractClauseVerbPhrase(matchedDeclClause)))
       const isNoQuant = /^no\s+/i.test(rawS)
       const isAllQuant = /^(?:all|every|each|any)\s+/i.test(rawS)
       if (isNoQuant) ruleQuantifier = 'no'
@@ -2294,8 +2111,26 @@ export async function resolveReasonAssertFromClause({
         resolvedSubject = strippedS
       }
 
-      // Align object to the matched clause's own complement ONLY when `resolvedObject` does not match another clause's complement
-      if (!objectAppearsInAnotherClause && allReadingClauses.length > 1 && matchedDeclClause.complements.length > 0) {
+      // Opus §3.2: Universal intransitive/PP verb-phrase rules ("All glassblowers work at night.", "All bakers get up early.")
+      // MUST carry typed `rel.does_vp` (`does_vp(glassblowers, "work at night")`), NEVER `has_part(glassblowers, night)`!
+      const matchedVp = extractClauseVerbPhrase(matchedDeclClause)
+      if (matchedVp && (isAllQuant || isNoQuant || mIsPluralGeneric)) {
+        if (stripPrefix(resolvedRel, 'rel.') !== 'does_vp') {
+          resolutions.push({slot: 'rel', from: resolvedRel, to: 'rel.does_vp', evidence: 'strong:clause-universal-verb-phrase-predicate'})
+          resolvedRel = 'rel.does_vp'
+        }
+        if (strippedS && !sameTerm(strippedS, resolvedSubject, cs)) {
+          resolutions.push({slot: 'subject', from: resolvedSubject, to: strippedS, evidence: 'strong:clause-universal-verb-phrase-subject'})
+          resolvedSubject = strippedS
+        }
+        if (resolvedObject !== matchedVp.vpText) {
+          resolutions.push({slot: 'object', from: resolvedObject, to: matchedVp.vpText, evidence: 'strong:clause-universal-verb-phrase-text'})
+          resolvedObject = matchedVp.vpText
+        }
+        resolvedProp = ''
+      } else if (!exactDeclClause && allReadingClauses.length > 1 && matchedDeclClause.complements.length > 0 && !/\s+and\s+/i.test(resolvedObject)) {
+        // Opus §3.2: Align object unconditionally to `matchedDeclClause`'s own complement whenever `(subject, object)`
+        // crossed clause boundaries (preventing synthetic merged premises like "Liv is older than Tobiah"!).
         const toOrFirst = clauseTargetComp(matchedDeclClause)
         const ownObj = toOrFirst ? cleanConnObj(toOrFirst.expandedText || toOrFirst.text) : ''
         if (ownObj && !sameTerm(ownObj, cleanConnObj(resolvedObject), cs)) {
@@ -2312,7 +2147,7 @@ export async function resolveReasonAssertFromClause({
           resolutions.push({slot: 'rel', from: resolvedRel, to: 'rel.more_than', evidence: 'strong:clause-comparative-than'})
           resolvedRel = 'rel.more_than'
         }
-        if (modText && !resolvedProp) {
+        if (modText && (!resolvedProp || resolvedProp.toLowerCase() !== modText.toLowerCase())) {
           resolutions.push({slot: 'prop', from: resolvedProp, to: modText, evidence: 'strong:clause-comparative-modifier'})
           resolvedProp = modText
         }
@@ -2494,6 +2329,26 @@ export async function resolveReasonAssertFromClause({
             })
             resolutions.push({slot: 'sibling_clause', from: '', to: `connected_to(${sibSubj}, ${ep})`, evidence: 'fallback:rest-of-request-sibling-clause'})
           }
+        } else if (sibIsUniv && extractClauseVerbPhrase(sib)) {
+          const sibVp = extractClauseVerbPhrase(sib)
+          const sibPol = sib.negated || sibIsNo ? 'mod.neg' : 'mod.pos'
+          if (sameTerm(sibSubj, resolvedSubject, cs) && sameTerm(sibVp.vpText, resolvedObject, cs)) {
+            continue
+          }
+          siblingAssertions.push({
+            rel: 'rel.does_vp',
+            polarity: sibPol,
+            weight: sibIsNo ? 'wt.never' : 'wt.all',
+            subject: sibSubj,
+            object: sibVp.vpText,
+            ruleQuantifier: sibIsNo ? 'no' : 'all'
+          })
+          resolutions.push({
+            slot: 'sibling_clause',
+            from: '',
+            to: `rel.does_vp(${sibSubj}, ${sibVp.vpText}, ${sibPol})`,
+            evidence: 'fallback:rest-of-request-sibling-verb-phrase'
+          })
         } else if (sib.complements[0]) {
           const c0 = sib.complements[0]
           const sibObj = cleanQuantSubj(c0.text)
@@ -2613,6 +2468,7 @@ export async function resolveReasonAssertFromClause({
     relativeClauses,
     ruleQuantifier,
     existentialObj,
+    ungroundedMergedAssert,
     siblingAssertions,
     resolutions
   }
@@ -2786,9 +2642,17 @@ export async function resolveReasonQueryFromClause({
   const qVerbProf = qCl?.verbLemma && kb?.verbSemanticProfile ? await kb.verbSemanticProfile(qCl.verbLemma) : null
   const rsEnsure = ensureReasonState(reasonState)
   const hasConnPremises = rsEnsure.premises.some(p => p && !p.retracted && p.rel === 'connected_to')
+  const hasCompPremises = rsEnsure.premises.some(p => p && !p.retracted && ['more_than', 'less_than'].includes(p.rel))
   let binaryQueryRel = null
+  let existentialQueryObj = false
   let graphObjective = ''
   let explicitStepsUnit = false
+
+  for (const p of rsEnsure.premises) {
+    if (p && !p.retracted && ['more_than', 'less_than'].includes(p.rel) && p.prop && kb?.warmComparativeTerm) {
+      await kb.warmComparativeTerm(p.prop)
+    }
+  }
 
   // Block `rel.antonym_of` on possession queries ("I have a sister called Brindle. Do I have a brother?" — Opus §2.5)
   if (stripPrefixes(resolvedRel) === 'antonym_of' && qCl?.verbLemma === 'have') {
@@ -2922,7 +2786,79 @@ export async function resolveReasonQueryFromClause({
     }
   }
 
-  // Binary relational query preservation ("Does Tom see a dog?" -> `binaryQueryRel: 'see'`)
+  // Opus §3.1: Align comparative & superlative interrogative queries directly to the question sentence's own comparative/superlative
+  // modifier (preventing stale premise `prop: "weaker"` on `"Is Brann stronger than Cato?"` and routing `"Who is the weakest?"` cleanly).
+  const qSentIdx = qCl?.sentIdx ?? proj.sentences.at(-1)?.sentIdx ?? 0
+  const qCompCandidates = (proj.comparativeTokens ?? []).filter(ct => (ct.sentIdx ?? 0) === qSentIdx)
+  let qAskedComp = ''
+  for (const ct of qCompCandidates) {
+    let candWord = ct.word
+    if (['more', 'less', 'most', 'least'].includes(candWord)) {
+      const nextAdj = proj.contentWords.find(x => x.pos === ct.pos + 1)
+      if (nextAdj?.low) candWord = `${candWord} ${nextAdj.low}`
+    }
+    if (kb?.warmComparativeTerm) await kb.warmComparativeTerm(candWord)
+    const ax = lookupComparativeAxis(candWord)
+    if (ax && ax.primaryAxis !== 'degree') {
+      qAskedComp = candWord
+      break
+    }
+  }
+  const qThanC =
+    qCl?.complements?.find(c => c.marker === 'than') ||
+    proj.nominalMentions.find(m => m.sentIdx === qSentIdx && m.marker === 'than') ||
+    null
+  if (qAskedComp && (hasCompPremises || Boolean(qThanC))) {
+    if (!['more_than', 'less_than'].includes(stripPrefixes(resolvedRel))) {
+      resolutions.push({slot: 'rel', from: resolvedRel, to: 'rel.more_than', evidence: 'strong:interrogative-comparative-relation'})
+      resolvedRel = 'rel.more_than'
+    }
+    if (!resolvedProp || resolvedProp.toLowerCase() !== qAskedComp.toLowerCase()) {
+      resolutions.push({slot: 'prop', from: resolvedProp, to: qAskedComp, evidence: 'strong:interrogative-comparative-modifier'})
+      resolvedProp = qAskedComp
+    }
+    const qIsWhSent = proj.sentences.some(s => (s.sentIdx ?? 0) === qSentIdx && s.isWhQuestion)
+    if (qThanC && !qIsWhSent && qCl?.subjectNP) {
+      let qSubjComp = qCl.subjectNP.rawText.replace(/^(?:the|a|an)\s+/i, '').trim()
+      if (qSubjComp && qAskedComp && qSubjComp.toLowerCase().endsWith(` ${qAskedComp.toLowerCase()}`)) {
+        qSubjComp = qSubjComp.slice(0, -(qAskedComp.length + 1)).trim()
+      }
+      const qObjComp = String(qThanC.expandedText || qThanC.text || qThanC.cleanText || '').replace(/^(?:than|the|a|an)\s+/i, '').trim()
+      if (qSubjComp && !WH_WORDS.has(qSubjComp.toLowerCase()) && !sameTerm(qSubjComp, resolvedSubject, cs)) {
+        resolutions.push({slot: 'subject', from: resolvedSubject, to: qSubjComp, evidence: 'strong:interrogative-comparative-subject'})
+        resolvedSubject = qSubjComp
+      }
+      if (qObjComp && !WH_WORDS.has(qObjComp.toLowerCase()) && !sameTerm(qObjComp, resolvedObject, cs)) {
+        resolutions.push({slot: 'object', from: resolvedObject, to: qObjComp, evidence: 'strong:interrogative-comparative-object'})
+        resolvedObject = qObjComp
+      }
+    } else if (qIsWhSent && !qThanC) {
+      resolvedSubject = ''
+      resolvedObject = ''
+    }
+  }
+
+  // Opus §3.2: Verb-phrase universal rule query ("Does Iseult work at night?") -> `rel.does_vp`
+  const qVp = qCl ? extractClauseVerbPhrase(qCl) : null
+  if (
+    qVp &&
+    qCl?.subjectNP &&
+    !proj.sentences.some(s => (s.sentIdx ?? 0) === qSentIdx && s.isWhQuestion) &&
+    rsEnsure.premises.some(p => p && !p.retracted && p.rel === 'does_vp')
+  ) {
+    const qSubjVp = qCl.subjectNP.rawText.replace(/^(?:the|a|an)\s+/i, '').trim()
+    if (qSubjVp && !WH_WORDS.has(qSubjVp.toLowerCase())) {
+      if (stripPrefixes(resolvedRel) !== 'does_vp') {
+        resolutions.push({slot: 'rel', from: resolvedRel, to: 'rel.does_vp', evidence: 'strong:interrogative-verb-phrase-predicate'})
+        resolvedRel = 'rel.does_vp'
+      }
+      resolvedSubject = qSubjVp
+      resolvedObject = qVp.vpText
+      resolvedProp = ''
+    }
+  }
+
+  // Binary relational query preservation ("Does Tom see a dog?" -> `binaryQueryRel: 'see'`, `existentialQueryObj: true`)
   if (
     qCl?.predicate?.kind === 'binary_rel' &&
     qCl.predicate.rel !== 'connected_to' &&
@@ -2931,6 +2867,8 @@ export async function resolveReasonQueryFromClause({
     rsEnsure.premises.some(p => p && !p.retracted && p.binaryRel === qCl.predicate.rel)
   ) {
     binaryQueryRel = qCl.predicate.rel
+    const comp0Raw = String(qCl.complements?.[0]?.text ?? '').trim()
+    existentialQueryObj = /^(?:a|an|any|some)\s+/i.test(comp0Raw)
     if (qCl.predicate.subjectArg && !WH_WORDS.has(qCl.predicate.subjectArg.toLowerCase())) {
       resolvedSubject = qCl.predicate.subjectArg
     }
@@ -3003,6 +2941,7 @@ export async function resolveReasonQueryFromClause({
     object: resolvedObject,
     prop: resolvedProp,
     ...(binaryQueryRel ? {binaryQueryRel} : {}),
+    ...(existentialQueryObj ? {existentialQueryObj} : {}),
     ...(graphObjective ? {graphObjective} : {}),
     ...(explicitStepsUnit ? {explicitStepsUnit} : {}),
     nestedBeliefAgents: epistemicSubjects.length >= 2 ? epistemicSubjects.slice(0, 2) : null,
@@ -3026,7 +2965,8 @@ export function solveReasonQuery(
     nestedBeliefAgents = null,
     strictRuleWorld = false,
     closedWorld = false,
-    queryNegated = false
+    queryNegated = false,
+    existentialQueryObj = false
   } = {}
 ) {
   void strictRuleWorld
@@ -3123,6 +3063,24 @@ export function solveReasonQuery(
       })
     }
     const c0 = dRes.conclusions[0]
+    const connCheck = verifyCitedPremiseIds(c0.proofSteps, typed.validBaseIds)
+    if (!connCheck.ok) {
+      return finalizeVerdict({
+        verdict: 'unknown',
+        unverifiedProof: true,
+        invalidPremiseIds: connCheck.invalidStepIds,
+        polarity: 0,
+        op: 'check',
+        rel: 'connected_to',
+        subject: sCanon,
+        object: oCanon,
+        displaySubject: dispS,
+        displayObject: dispO,
+        steps: [],
+        sources: ['session']
+      })
+    }
+    const verifiedConnSteps = connCheck.verifiedSteps.map(st => st.text)
     if (c0.pred === 'neighbor_count') {
       return finalizeVerdict({
         verdict: 'yes',
@@ -3138,8 +3096,8 @@ export function solveReasonQuery(
         object: oCanon,
         displaySubject: dispS,
         displayObject: dispO,
-        steps: c0.proofSteps.map(st => st.text),
-        premiseIds: c0.premiseIds,
+        steps: verifiedConnSteps,
+        premiseIds: connCheck.citedPremiseIds,
         ruleId: c0.ruleId,
         sources: c0.sources
       })
@@ -3166,8 +3124,8 @@ export function solveReasonQuery(
         object: oCanon,
         displaySubject: dispS,
         displayObject: dispO,
-        steps: c0.proofSteps.map(st => st.text),
-        premiseIds: c0.premiseIds,
+        steps: verifiedConnSteps,
+        premiseIds: connCheck.citedPremiseIds,
         ruleId: c0.ruleId,
         sources: c0.sources
       })
@@ -3182,7 +3140,6 @@ export function solveReasonQuery(
             directConnected: false,
             reachable: true,
             viaNodes: c0.via,
-            renderedReply: c0.renderedReply,
             doubts: dRes.doubts,
             allConclusions: dRes.conclusions
           }
@@ -3196,8 +3153,8 @@ export function solveReasonQuery(
       displaySubject: dispS,
       displayObject: dispO,
       ...(c0.path ? {pathNodes: c0.path, hopCount: c0.hopCount, shortestDistance: c0.hopCount, shortestPath: c0.path.join(' → ')} : {}),
-      steps: c0.proofSteps.map(st => st.text),
-      premiseIds: c0.premiseIds,
+      steps: verifiedConnSteps,
+      premiseIds: connCheck.citedPremiseIds,
       ruleId: c0.ruleId,
       sources: c0.sources
     })
@@ -3273,7 +3230,9 @@ export function solveReasonQuery(
   const iterKbFacts = [...facts.kbFacts]
   const seenKbKey = new Set(iterKbFacts.map(k => `${k.rel || k.pred}|${k.subject || k.args?.[0]}|${k.object || k.args?.[1]}|${k.polarity ?? 1}`))
   const fulfilledNeeds = []
+  const effExistentialObj = Boolean(existentialQueryObj || args.existentialQueryObj)
   let dRes = null
+  let lastValidBaseIds = new Set()
 
   for (let roundIdx = 0; roundIdx < 4; roundIdx++) {
     const typed = projectPremisesToTypedAtoms({
@@ -3282,6 +3241,7 @@ export function solveReasonQuery(
       declaredEntities: effDeclaredNodes,
       closedWorld: Boolean(closedWorld)
     })
+    lastValidBaseIds = typed.validBaseIds
     dRes = getActiveDeductionEngine().deriveConclusions({
       ...typed,
       needs: fulfilledNeeds,
@@ -3290,7 +3250,8 @@ export function solveReasonQuery(
         args: openObj ? [sCanon, '?X'] : [sCanon, oCanon],
         displayArgs: openObj ? [dispS, '?X'] : [dispS, dispO],
         openVarIndex: openObj ? 1 : -1,
-        negated: false
+        negated: false,
+        qualifiers: {existentialObject: effExistentialObj}
       }
     })
     if (!dRes.unknown || !dRes.needs?.length) break
@@ -3334,8 +3295,25 @@ export function solveReasonQuery(
 
   if (dRes && !dRes.unknown && dRes.conclusions.length > 0) {
     const c0 = dRes.conclusions[0]
-    const baseSteps = c0.proofSteps.filter(st => st.status !== 'derived')
-    const explainSteps = (baseSteps.length > 0 ? baseSteps : c0.proofSteps).map(st => st.text)
+    const dedCheck = verifyCitedPremiseIds(c0.proofSteps, lastValidBaseIds)
+    if (!dedCheck.ok) {
+      return finalizeVerdict({
+        verdict: 'unknown',
+        unverifiedProof: true,
+        invalidPremiseIds: dedCheck.invalidStepIds,
+        polarity: 0,
+        op,
+        rel: qPred,
+        ...(binPred ? {binaryRel: binPred} : {}),
+        subject: sCanon,
+        object: oCanon,
+        displaySubject: dispS,
+        displayObject: dispO,
+        steps: [],
+        sources: []
+      })
+    }
+    const explainSteps = dedCheck.verifiedSteps.map(st => st.text)
     if (c0.verdict === 'value') {
       return finalizeVerdict({
         verdict: 'yes',
@@ -3350,7 +3328,7 @@ export function solveReasonQuery(
         object: c0.values?.[0] || '',
         displaySubject: dispS,
         steps: explainSteps,
-        premiseIds: c0.premiseIds,
+        premiseIds: dedCheck.citedPremiseIds,
         ruleId: c0.ruleId,
         sources: c0.sources
       })
@@ -3366,7 +3344,7 @@ export function solveReasonQuery(
       displaySubject: dispS,
       displayObject: dispO,
       steps: explainSteps,
-      premiseIds: c0.premiseIds,
+      premiseIds: dedCheck.citedPremiseIds,
       ruleId: c0.ruleId,
       sources: c0.sources
     })

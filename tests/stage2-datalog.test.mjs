@@ -149,12 +149,17 @@ test('Commit 2A (1): Pure typed-atom boundary enforcement, <= 450-line budget & 
       ],
       head: {pred: 'see', args: ['?X', '?W'], negated: false, existentialClass: 'dog'}
     }],
-    query: {pred: 'see', args: ['tom', 'dog']}
+    query: {pred: 'see', args: ['tom', 'dog'], qualifiers: {existentialObject: true}}
   }
   assert.equal(legacyEngine.deriveConclusions(binaryHornInput).unknown, true)
   assert.equal(datalogEngine.deriveConclusions(binaryHornInput).conclusions[0]?.truth, 'true')
+  assert.equal(
+    datalogEngine.deriveConclusions({...binaryHornInput, query: {pred: 'see', args: ['tom', 'dog']}}).unknown,
+    true,
+    'Without existentialObject qualifier (e.g. named entity lookup), class witness substitution must not fire'
+  )
 
-  // (c) Unqualified indirect connectivity -> Datalog separates open-world `connected_to` (`unknown`) vs `closedWorld: true` (`false`) from `reachable` (`true`) with `two_readings` doubt (`Astra §3`)
+  // (c) Unqualified indirect connectivity -> Datalog separates open-world `connected_to` (`unknown`) vs `closedWorld: true` (`false`) from `reachable` (`true`) with `two_readings` doubt (`Astra §2, §3`)
   const twoReadingsInput = {
     facts: [
       {id: 'e1', pred: 'connected_to', args: ['kessel', 'dorsk'], displayArgs: ['Kessel', 'Dorsk'], negated: false, origin: 'said'},
@@ -172,7 +177,6 @@ test('Commit 2A (1): Pure typed-atom boundary enforcement, <= 450-line budget & 
   assert.equal(dlGraph.doubts[0]?.directTruth, 'unknown', 'Open-world unstated direct edge must be unknown, NOT false')
   assert.equal(dlGraph.doubts[0]?.reachableTruth, 'true')
   assert.equal(dlGraphClosed.doubts[0]?.directTruth, 'false', 'Explicit closedWorld: true makes unstated direct edge false')
-  assert.equal(dlGraph.doubts[0]?.reply, 'Not directly; through Dorsk, yes.')
 
   // Runtime engine swap (`setActiveDeductionEngine`) is a 1-line reversible swap
   try {
@@ -269,10 +273,12 @@ test('Commit 2A (3): Binary relational Horn chains & argument-order asymmetry (`
   assert.equal(rendered.reply, 'Yes.')
 })
 
-test('Commit 2A (4): Graph schema — symmetric non-transitive `connected_to`, `two_readings` ("Not directly; through Dorsk, yes."), `neighbor_count` & `min_hops` vs `min_weight`', async () => {
+test('Commit 2A (4): Graph schema — symmetric non-transitive `connected_to`, open-world vs closed-world `two_readings`, `neighbor_count` & `min_hops` vs `min_weight`', async () => {
   const {reader, kb} = await getEnv()
 
-  // 1. Unqualified connectivity -> `two_readings` ("Not directly; through Dorsk, yes.") (`Opus §3.7`)
+  // 1. Unqualified connectivity -> `two_readings` (`Astra §2`):
+  //    - Open world (`directTruth === 'unknown'`): "I know a path through Dorsk, though I don't know whether Kessel and Ostrow are directly connected."
+  //    - Closed world (`closedWorld: true`) or explicit `!connected_to`: "Not directly; through Dorsk, yes."
   let rs = emptyReasonState()
   rs = applyReasonAssert(rs, {rel: 'rel.connected_to', polarity: 'mod.pos', weight: 'wt.all', subject: 'Kessel', object: 'Dorsk'}).reason
   rs = applyReasonAssert(rs, {rel: 'rel.connected_to', polarity: 'mod.pos', weight: 'wt.all', subject: 'Dorsk', object: 'Ostrow'}).reason
@@ -280,25 +286,40 @@ test('Commit 2A (4): Graph schema — symmetric non-transitive `connected_to`, `
 
   const qUnqual = readVisitorMessage('Is Kessel connected to Ostrow?', reader).parts[0]
   const wmUnqual = await buildWorkingMemory({sessionState: stateK, partReading: qUnqual, kb, enableDeduction: true})
-  assert.equal(wmUnqual.conclusions.length, 2, 'Must emit BOTH reachable=yes and connected_to=no conclusions')
+  assert.equal(wmUnqual.conclusions.length, 2, 'Must emit BOTH reachable=yes and connected_to=unknown conclusions')
   assert.equal(wmUnqual.doubts.some(d => d.kind === 'two_readings'), true, 'Must emit two_readings doubt')
 
+  const expectedOpenWorldTwoReadings =
+    "I know a path through Dorsk, though I don't know whether Kessel and Ostrow are directly connected."
   for (const refId of ['@wm.c1', '@wm.c2', '@wm.d1']) {
     const out = executeReasonRender(
       {args: {verdict: refId, format: 'rout.answer', focus: 'arg.none'}},
       {reasonState: rs, workingMemory: wmUnqual, resolveWireText: () => ''}
     )
-    assert.equal(out.reply, 'Not directly; through Dorsk, yes.')
+    assert.equal(out.reply, expectedOpenWorldTwoReadings)
   }
 
-  // Direct `tool.reason-query` + `tool.reason-render` also produces `"Not directly; through Dorsk, yes."`
+  // Direct `tool.reason-query` + `tool.reason-render` in open world vs closed world
   const qSolved = solveReasonQuery(rs, {op: 'rop.check', rel: 'rel.connected_to', subject: 'Kessel', object: 'Ostrow'})
   assert.equal(qSolved.twoReadings, true)
   const outVerdict = executeReasonRender(
     {args: {verdict: '@verdict.1', format: 'rout.answer', focus: 'arg.none'}},
     {reasonState: {...rs, verdicts: {'verdict.1': qSolved}}, workingMemory: wmUnqual, resolveWireText: () => ''}
   )
-  assert.equal(outVerdict.reply, 'Not directly; through Dorsk, yes.')
+  assert.equal(outVerdict.reply, expectedOpenWorldTwoReadings)
+
+  const qSolvedClosed = solveReasonQuery(
+    rs,
+    {op: 'rop.check', rel: 'rel.connected_to', subject: 'Kessel', object: 'Ostrow'},
+    {closedWorld: true}
+  )
+  assert.equal(qSolvedClosed.twoReadings, true)
+  assert.equal(qSolvedClosed.directTruth, 'false')
+  const outVerdictClosed = executeReasonRender(
+    {args: {verdict: '@verdict.1', format: 'rout.answer', focus: 'arg.none'}},
+    {reasonState: {...rs, verdicts: {'verdict.1': qSolvedClosed}}, workingMemory: null, resolveWireText: () => ''}
+  )
+  assert.equal(outVerdictClosed.reply, 'Not directly; through Dorsk, yes.')
 
   // Explicit direct edge question (`Astra §3`):
   //   - Open world (`stateK` without `!connected_to` and without `closedWorld: true`) -> `unknown`!
