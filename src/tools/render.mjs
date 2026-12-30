@@ -435,6 +435,8 @@ function renderSolverVerdict(v, targetId, format, focus) {
           Array.isArray(v.pathNodes) && v.pathNodes.length > 2
             ? `Yes, there is a path from ${subj} to ${obj} (${v.pathNodes.join(' → ')}).`
             : `Yes, ${subj} is connected to ${obj}.`
+      } else if (v.graphMode === 'direct_edge') {
+        reply = `No, ${subj} is not directly connected to ${obj}.`
       } else {
         reply = `No, there is no path between ${subj} and ${obj}.`
       }

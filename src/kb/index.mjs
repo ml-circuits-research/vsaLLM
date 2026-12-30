@@ -16,6 +16,9 @@ import {
   isEntityDesignator,
   unitDimensionOf,
   parseQuantityPhrase,
+  parseFractionPhrase,
+  parsePercentagePhrase,
+  parseMultiplierPhrase,
   convertQuantity,
   humanizeNumber,
   humanizeQuantity
@@ -31,6 +34,8 @@ import {
   CORE_OCCUPATION_TERMS,
   CORE_PET_TERMS,
   CURRENCY_LEXICON,
+  PRICE_RANGE_TERMS,
+  parseNarrativeTimeAnchor,
   DEPARTURE_OR_SCHEDULE_VERBS,
   DURATION_CLAUSE_VERBS,
   RESIDENCE_OR_LOC_VERBS,
@@ -54,6 +59,9 @@ import {
   formatKinshipLabel,
   composeKinshipPair,
   inferKinshipClosure,
+  canonicalizeSpatialEntity,
+  clockHourToSpatialRelation,
+  extractSpatialEdgesFromText,
   lookupSpatialRelation,
   parseSpatialComplement,
   describeSpatialVector,
@@ -92,10 +100,15 @@ export {
   formatKinshipLabel,
   composeKinshipPair,
   inferKinshipClosure,
+  canonicalizeSpatialEntity,
+  clockHourToSpatialRelation,
+  extractSpatialEdgesFromText,
   lookupSpatialRelation,
   parseSpatialComplement,
   describeSpatialVector,
   inferSpatialClosure,
+  PRICE_RANGE_TERMS,
+  parseNarrativeTimeAnchor,
   parseNumberToken,
   parseClockTime,
   formatClockMinutes,
@@ -103,6 +116,9 @@ export {
   isEntityDesignator,
   unitDimensionOf,
   parseQuantityPhrase,
+  parseFractionPhrase,
+  parsePercentagePhrase,
+  parseMultiplierPhrase,
   convertQuantity,
   humanizeNumber,
   humanizeQuantity,
@@ -667,8 +683,18 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     if (res?.status !== 'found' || !Array.isArray(res.records)) return []
     const formSet = new Set(forms)
     return res.records
-      .filter(r => r.type === 'k.words.sense' && r.fields && formSet.has(normalizeTerm(r.fields.word)))
-      .sort((a, b) => Number(a.fields.n ?? 99) - Number(b.fields.n ?? 99))
+      .filter(
+        r =>
+          r.type === 'k.words.sense' &&
+          r.fields &&
+          (formSet.has(normalizeTerm(r.fields.word)) ||
+            (Array.isArray(r.fields.synonym) && r.fields.synonym.some(syn => formSet.has(normalizeTerm(syn)))))
+      )
+      .sort((a, b) => {
+        const aExact = formSet.has(normalizeTerm(a.fields.word)) ? 0 : 1
+        const bExact = formSet.has(normalizeTerm(b.fields.word)) ? 0 : 1
+        return aExact - bExact || Number(a.fields.n ?? 99) - Number(b.fields.n ?? 99)
+      })
   }
 
   async function antonymsOf(rawTerm) {
@@ -695,51 +721,103 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     return {term: clean, antonyms: out, sources: [...sources]}
   }
 
+  const SUPERSENSE_TO_HYPERNYM = Object.freeze({
+    'noun.food': 'food',
+    'noun.animal': 'animal',
+    'noun.plant': 'plant',
+    'noun.person': 'person',
+    'noun.artifact': 'artifact',
+    'noun.location': 'location',
+    'noun.body': 'body part',
+    'noun.substance': 'substance',
+    'noun.time': 'time',
+    'noun.communication': 'communication',
+    'noun.cognition': 'cognition',
+    'noun.act': 'act',
+    'noun.group': 'group',
+    'noun.feeling': 'feeling',
+    'noun.state': 'state',
+    'noun.phenomenon': 'phenomenon',
+    'noun.possession': 'possession',
+    'noun.quantity': 'quantity',
+    'noun.shape': 'shape',
+    'noun.attribute': 'attribute',
+    'noun.event': 'event',
+    'noun.object': 'natural object'
+  })
+
+  function expandHypernymBranchInCs(seedHypernyms, supersense = '') {
+    const merged = [...seedHypernyms]
+    // Walk `cs.bySubject` (`wordnet-3.1` & `conceptnet-5.7` `is_a` edges) from the deepest known hypernym
+    let cur = merged.at(-1)
+    for (let d = 0; cur && d < 5; d++) {
+      if (cur === 'entity') break
+      const cKey = canonicalTerm(cur, cs.terms, lemmatiseWord) || cur
+      const nextEdge = (cs.bySubject?.get(cKey) ?? []).find(
+        e => e.rel === 'is_a' && e.polarity > 0 && !merged.includes(normalizeTerm(e.object))
+      )
+      if (!nextEdge) break
+      cur = normalizeTerm(nextEdge.object)
+      merged.push(cur)
+    }
+    const ssAnchor = supersense ? SUPERSENSE_TO_HYPERNYM[supersense] : ''
+    if (ssAnchor && !merged.includes(ssAnchor)) {
+      merged.push(ssAnchor)
+    }
+    if (!merged.includes('entity')) {
+      merged.push('entity')
+    }
+    return merged
+  }
+
   async function hypernymPathsOf(rawTerm) {
     const clean = normalizeTerm(rawTerm)
     if (!clean) return []
     const paths = []
+    const seenPathSigs = new Set()
+
     const senses = await lookupWordNetSenses(clean)
     for (const s of senses) {
       if (s.fields?.pos && s.fields.pos !== 'noun') continue
       const direct = Array.isArray(s.fields?.is_a) ? s.fields.is_a : s.fields?.is_a ? [s.fields.is_a] : []
       const chain = Array.isArray(s.fields?.kind_of) ? s.fields.kind_of : s.fields?.kind_of ? [s.fields.kind_of] : []
-      const merged = []
+      const seedList = []
       for (const h of [...direct, ...chain]) {
         const nh = normalizeTerm(h)
-        if (nh && !merged.includes(nh)) merged.push(nh)
+        if (nh && !seedList.includes(nh)) seedList.push(nh)
       }
-      if (merged.length) {
-        paths.push({
-          senseRank: Number(s.fields?.n ?? 1) || 1,
-          supersense: s.fields?.supersense || '',
-          hypernyms: merged, // leaf-nearest first, root ('entity') last
-          source: s.source || 'wordnet 3.1'
-        })
-      }
-    }
-    // Fallback to ConceptNet `commonsense` single-branch `is_a` paths ONLY when WordNet 3.1 has no noun senses
-    if (!paths.length) {
-      const csStart = canonicalTerm(clean, cs.terms, lemmatiseWord)
-      if (csStart && cs.bySubject?.has(csStart)) {
-        for (const e1 of (cs.bySubject.get(csStart) ?? []).filter(e => e.rel === 'is_a' && e.polarity > 0).slice(0, 4)) {
-          const branch = [normalizeTerm(e1.object)]
-          let cur = branch[0]
-          for (let d = 1; d < 4; d++) {
-            const nextEdge = (cs.bySubject.get(cur) ?? []).find(
-              e => e.rel === 'is_a' && e.polarity > 0 && !branch.includes(normalizeTerm(e.object))
-            )
-            if (!nextEdge) break
-            cur = normalizeTerm(nextEdge.object)
-            branch.push(cur)
-          }
+      if (seedList.length) {
+        const expanded = expandHypernymBranchInCs(seedList, s.fields?.supersense || '')
+        const sig = expanded.slice(0, 3).join('|')
+        if (!seenPathSigs.has(sig)) {
+          seenPathSigs.add(sig)
           paths.push({
-            senseRank: paths.length + 1,
-            supersense: '',
-            hypernyms: [...branch, 'entity'],
-            source: 'commonsense'
+            senseRank: Number(s.fields?.n ?? 1) || 1,
+            supersense: s.fields?.supersense || '',
+            hypernyms: expanded, // leaf-nearest first, root ('entity') last
+            source: s.source || 'wordnet 3.1'
           })
         }
+      }
+    }
+
+    // Always merge `commonsense` (`wordnet-3.1` / `conceptnet-5.7`) `is_a` branches so secondary/unlisted WordNet
+    // senses (e.g. `bolt -> screw`, `board -> fare -> food`, `thumbscrew -> screw`) are never dropped!
+    const csStart = canonicalTerm(clean, cs.terms, lemmatiseWord)
+    if (csStart && cs.bySubject?.has(csStart)) {
+      for (const e1 of (cs.bySubject.get(csStart) ?? []).filter(e => e.rel === 'is_a' && e.polarity > 0).slice(0, 6)) {
+        const firstH = normalizeTerm(e1.object)
+        if (!firstH) continue
+        const expanded = expandHypernymBranchInCs([firstH], '')
+        const sig = expanded.slice(0, 3).join('|')
+        if (seenPathSigs.has(sig)) continue
+        seenPathSigs.add(sig)
+        paths.push({
+          senseRank: paths.length + 1,
+          supersense: '',
+          hypernyms: expanded,
+          source: e1.source || 'commonsense'
+        })
       }
     }
     return paths
@@ -844,6 +922,292 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     return bestChoice
   }
 
+  // Closed-class productive derivational antonym affix check strictly between an explicit `(target, candidate)` pair
+  // (e.g. `ribbed` <-> `ribless`, `careful` <-> `careless`, `formal` <-> `informal`, `possible` <-> `impossible`).
+  function areDerivationalAntonyms(aRaw, bRaw) {
+    const a = normalizeTerm(aRaw)
+    const b = normalizeTerm(bRaw)
+    if (!a || !b || a === b) return false
+    const OPPOSITE_PREFIX_PAIRS = [
+      ['up', 'down'],
+      ['over', 'under'],
+      ['pre', 'post'],
+      ['pro', 'anti'],
+      ['in', 'out'],
+      ['in', 'ex'],
+      ['homo', 'hetero'],
+      ['mono', 'poly'],
+      ['mono', 'multi'],
+      ['mono', 'bi'],
+      ['mono', 'tri'],
+      ['uni', 'multi'],
+      ['uni', 'poly'],
+      ['uni', 'bi'],
+      ['endo', 'exo'],
+      ['hyper', 'hypo'],
+      ['macro', 'micro'],
+      ['inter', 'intra'],
+      ['sub', 'super'],
+      ['east', 'west'],
+      ['north', 'south']
+    ]
+    const checkPair = (x, y) => {
+      for (const pref of ['un', 'in', 'im', 'ir', 'il', 'non', 'dis', 'anti', 'de']) {
+        if (y === pref + x && x.length >= 3) return true
+      }
+      for (const [p1, p2] of OPPOSITE_PREFIX_PAIRS) {
+        if (x.startsWith(p1) && y.startsWith(p2)) {
+          const r1 = x.slice(p1.length)
+          const r2 = y.slice(p2.length)
+          if (r1.length >= 3 && r2.length >= 3) {
+            if (r1 === r2) return true
+            if (r1.length >= 4 && r2.length >= 4 && r1.slice(0, 4) === r2.slice(0, 4)) return true
+          }
+        }
+      }
+      if (y.endsWith('less') && y.length >= 6) {
+        const base = y.slice(0, -4)
+        if (
+          x === base ||
+          x === `${base}ed` ||
+          x === `${base}${base.at(-1)}ed` ||
+          (base.endsWith('i') && x === `${base.slice(0, -1)}yed`) ||
+          x === `${base}ful` ||
+          (base.endsWith('i') && x === `${base.slice(0, -1)}yful`)
+        ) {
+          return true
+        }
+      }
+      return false
+    }
+    return checkPair(a, b) || checkPair(b, a)
+  }
+
+  // Closed-class taxonomic stem-affix alignment for rare Neo-Latin/Greek biological taxa
+  // (e.g. `blenny` <-> `blennioid`, `clinid` <-> `clinidae`) when pruned WordNet shards omit rare species leaves.
+  function sharesTaxonomicRoot(targetRaw, categoryRaw) {
+    const t = normalizeTerm(targetRaw)
+    const c = normalizeTerm(categoryRaw)
+    if (!t || !c || t === c || t.length < 4 || c.length < 5) return false
+    const taxSuffixMatch = c.match(/^([a-z]{4,}?)(?:ioid|oid|idae|inae|id|ine|acean|opod|form|iformes|an|ian)s?$/)
+    if (!taxSuffixMatch) return false
+    const root = taxSuffixMatch[1]
+    return t.startsWith(root.slice(0, Math.max(4, root.length - 1)))
+  }
+
+  // Intersect `knowledgeBase` relations (`antonym_of`, `is_a`/hypernym, ConceptNet relations, co-hyponym odd-one-out)
+  // against `<targets>` and explicit `<options>` offered in the conversation!
+  async function resolveChoiceRelation({
+    options = [],
+    targets = [],
+    relationCue = '',
+    predicateRel = '',
+    predicateObject = ''
+  } = {}) {
+    const cleanOpts = options.map(o => String(o ?? '').trim()).filter(Boolean)
+    const cleanTargets = targets.map(t => String(t ?? '').trim()).filter(Boolean)
+
+    // 1. Odd-one-out over 3..6 options/targets
+    if (relationCue === 'odd_one_out') {
+      const pool = cleanOpts.length >= 3 ? cleanOpts : cleanTargets
+      if (pool.length >= 3) {
+        const odd = await findOddOneOut(pool)
+        if (odd) {
+          return {
+            kind: 'odd-one-out',
+            chosen: odd.outlier,
+            rel: 'is_a',
+            target: odd.sharedHypernym,
+            explanation: odd.explanation,
+            sources: odd.sources
+          }
+        }
+      }
+      return null
+    }
+
+    if (cleanOpts.length < 2) return null
+
+    // 2. Choice-grounded Antonym (`Among "A", "B", and "C", which word is the antonym/opposite of "X"?`)
+    if (relationCue === 'antonym_of' && cleanTargets.length >= 1) {
+      const target = cleanTargets[0]
+      const targetNorm = normalizeTerm(target)
+      const tAnt = await antonymsOf(target)
+      const directSet = new Set(tAnt.antonyms.map(normalizeTerm))
+      for (const opt of cleanOpts) {
+        const oNorm = normalizeTerm(opt)
+        const oForms = termForms(oNorm, lemmatiseWord)
+        if (directSet.has(oNorm) || oForms.some(f => directSet.has(f))) {
+          return {
+            kind: 'antonym',
+            chosen: opt,
+            rel: 'antonym_of',
+            target,
+            explanation: `The opposite of ${target} is ${opt}.`,
+            sources: tAnt.sources.length ? tAnt.sources : ['wordnet 3.1']
+          }
+        }
+      }
+      // Check reverse antonym lookup on each candidate option
+      for (const opt of cleanOpts) {
+        const oAnt = await antonymsOf(opt)
+        const oSet = new Set(oAnt.antonyms.map(normalizeTerm))
+        const tForms = termForms(targetNorm, lemmatiseWord)
+        if (oSet.has(targetNorm) || tForms.some(f => oSet.has(f))) {
+          return {
+            kind: 'antonym',
+            chosen: opt,
+            rel: 'antonym_of',
+            target,
+            explanation: `The opposite of ${target} is ${opt}.`,
+            sources: oAnt.sources.length ? oAnt.sources : ['wordnet 3.1']
+          }
+        }
+      }
+      // Productive derivational antonym affix intersection against offered options (`ribbed` <-> `ribless`)
+      const morphHits = cleanOpts.filter(opt => areDerivationalAntonyms(target, opt))
+      if (morphHits.length === 1) {
+        return {
+          kind: 'antonym',
+          chosen: morphHits[0],
+          rel: 'antonym_of',
+          target,
+          explanation: `The opposite of ${target} is ${morphHits[0]}.`,
+          sources: ['morphology']
+        }
+      }
+      return null
+    }
+
+    // 3. Choice-grounded Hypernym / Category (`Each of "A", "B", "C" is a kind of what category: "X", "Y", or "Z"?`)
+    if (relationCue === 'hypernym' && cleanTargets.length >= 1) {
+      const targetPathsList = await Promise.all(cleanTargets.map(hypernymPathsOf))
+      let bestOpt = null
+      let bestScore = 0
+      const usedSources = new Set()
+
+      for (const opt of cleanOpts) {
+        const optNorm = normalizeTerm(opt)
+        const optForms = new Set([optNorm, ...termForms(optNorm, lemmatiseWord)])
+        let score = 0
+        for (let ti = 0; ti < cleanTargets.length; ti++) {
+          const t = cleanTargets[ti]
+          const paths = targetPathsList[ti]
+          let matchedThisTarget = false
+          for (const p of paths) {
+            const hitIdx = p.hypernyms.findIndex(h => optForms.has(h))
+            if (hitIdx >= 0) {
+              // Closer hypernyms (smaller hitIdx) and higher-ranked senses score higher
+              score += 2.0 + Math.max(0, 1.0 - 0.15 * hitIdx) - 0.1 * (p.senseRank - 1)
+              usedSources.add(p.source || 'wordnet 3.1')
+              matchedThisTarget = true
+              break
+            }
+          }
+          if (!matchedThisTarget && isSubkindInCs(t, optForms, 4)) {
+            score += 1.5
+            usedSources.add('commonsense')
+            matchedThisTarget = true
+          }
+          if (!matchedThisTarget && sharesTaxonomicRoot(t, opt)) {
+            score += 1.25
+            usedSources.add('morphology.taxonomy')
+          }
+        }
+        if (score > bestScore) {
+          bestScore = score
+          bestOpt = opt
+        }
+      }
+
+      if (bestOpt && bestScore > 0) {
+        return {
+          kind: 'lexical-choice',
+          chosen: bestOpt,
+          rel: 'is_a',
+          target: cleanTargets.join(', '),
+          explanation: `${cleanTargets.join(', ')} belong to the category ${bestOpt}.`,
+          sources: usedSources.size ? [...usedSources] : ['wordnet 3.1']
+        }
+      }
+      return null
+    }
+
+    // 4. Choice-grounded Commonsense Predicate (`Which of these is typically used for storing food: "data", "home", or "can"?`)
+    if (predicateRel || predicateObject) {
+      const wantObj = normalizeTerm(predicateObject)
+      const wantToks = wantObj
+        .split(/\s+/)
+        .flatMap(w => termForms(w, lemmatiseWord))
+        .filter(w => w && w.length >= 2 && !grammar.CLOSED_CLASS_WORDS.has(w))
+      const wantSet = new Set(wantToks)
+
+      let bestOpt = null
+      let bestScore = 0
+      let bestTriple = null
+
+      for (const opt of cleanOpts) {
+        const triples = cs.lookup(opt)
+        let optBest = 0
+        let optTriple = null
+        for (const tr of triples) {
+          if (tr.polarity <= 0) continue
+          const relMatch = !predicateRel || tr.rel === predicateRel
+          const objNorm = normalizeTerm(tr.object)
+          let sc = 0
+          if (wantObj && objNorm === wantObj) {
+            sc = (relMatch ? 5.0 : 2.5) * (tr.weight ?? 1)
+          } else if (wantSet.size > 0) {
+            const trToks = objNorm.split(/\s+/).flatMap(w => termForms(w, lemmatiseWord))
+            const hits = [...wantSet].filter(w => trToks.includes(w)).length
+            if (hits > 0) {
+              sc = (relMatch ? 2.5 : 1.0) * (hits / wantSet.size) * (tr.weight ?? 1)
+            }
+          }
+          if (sc > optBest) {
+            optBest = sc
+            optTriple = tr
+          }
+        }
+        // Also check WordNet glosses on `opt` if ConceptNet triple score tied at 0
+        if (optBest === 0 && wantSet.size > 0) {
+          const senses = await lookupWordNetSenses(opt)
+          for (const s of senses.slice(0, 3)) {
+            const glossNorm = normalizeTerm(s.fields?.gloss ?? '')
+            if (!glossNorm) continue
+            const gToks = glossNorm.split(/\s+/).flatMap(w => termForms(w, lemmatiseWord))
+            const hits = [...wantSet].filter(w => gToks.includes(w)).length
+            if (hits > 0) {
+              const sc = 0.8 * (hits / wantSet.size)
+              if (sc > optBest) {
+                optBest = sc
+                optTriple = {rel: predicateRel || 'is_a', object: wantObj, source: s.source || 'wordnet 3.1'}
+              }
+            }
+          }
+        }
+        if (optBest > bestScore) {
+          bestScore = optBest
+          bestOpt = opt
+          bestTriple = optTriple
+        }
+      }
+
+      if (bestOpt && bestScore > 0) {
+        return {
+          kind: 'lexical-choice',
+          chosen: bestOpt,
+          rel: bestTriple?.rel || predicateRel || 'has_prop',
+          target: predicateObject || bestTriple?.object || '',
+          explanation: `${bestOpt} (${bestOpt} ${bestTriple?.rel || predicateRel} ${bestTriple?.object || predicateObject}).`,
+          sources: [bestTriple?.source || 'commonsense']
+        }
+      }
+    }
+
+    return null
+  }
+
   function questionMatchesKbField(fieldId, words = []) {
     const normField = fieldId.startsWith('kb.') ? fieldId : 'kb.' + fieldId
     if (normField === 'kb.other') return true
@@ -881,12 +1245,17 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     hypernymPathsOf,
     commonHypernymOf,
     findOddOneOut,
+    resolveChoiceRelation,
     lookupKinshipTerm,
     formatKinshipLabel,
     inferKinshipClosure,
+    canonicalizeSpatialEntity,
+    clockHourToSpatialRelation,
+    extractSpatialEdgesFromText,
     lookupSpatialRelation,
     parseSpatialComplement,
     inferSpatialClosure,
+    parseNarrativeTimeAnchor,
     indefiniteArticleFor,
     withIndefiniteArticle,
     formatCategoryNounPhrase: (term, opts = {}) => formatCategoryNounPhrase(term, {cs, looksPluralFn: looksPlural, ...opts}),
@@ -900,6 +1269,9 @@ export function createKnowledgeBase({commonsense = null, catalog = null} = {}) {
     unitDimensionOf,
     isFramingOrShellNoun,
     parseQuantityPhrase,
+    parseFractionPhrase,
+    parsePercentagePhrase,
+    parseMultiplierPhrase,
     convertQuantity,
     humanizeQuantity,
     lemmatise: word => lemmatiseWord(word),

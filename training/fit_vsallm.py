@@ -1621,7 +1621,7 @@ def main():
     parser.add_argument('--menu-json', type=Path, default=None, help='Path to compiled menu.json')
     parser.add_argument('--shards-dir', type=Path, default=None, help='Path to binary shard directory from replay-and-pack.mjs')
     parser.add_argument('--episodes', type=Path, default=None, help='Path to packed episodes.jsonl (small fixture tests)')
-    parser.add_argument('--out', type=Path, required=True, help='Output .zip archive path')
+    parser.add_argument('--out', type=Path, default=None, help='Output .zip archive path')
     parser.add_argument('--soup-out', type=Path, default=None, help='Optional output .zip path for final-3-epoch uniform soup')
     parser.add_argument('--best-out', type=Path, default=None, help='Optional output .zip path for best holdout epoch')
     parser.add_argument('--ckpt-dir', type=Path, default=None, help='Temporary epoch checkpoint folder inside runs/')
@@ -1673,10 +1673,32 @@ def main():
         return
 
     if args.smoke_cpu:
-        assert args.menu_json is not None, '--smoke-cpu requires --menu-json'
-        res = run_cpu_smoke_check(args.menu_json, args.out)
-        print(json.dumps(res, indent=2))
-        return
+        if args.menu_json is not None and args.out is not None:
+            res = run_cpu_smoke_check(args.menu_json, args.out)
+            print(json.dumps(res, indent=2))
+            return
+        import subprocess
+        import tempfile
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory(prefix='vsallm-smoke-') as tmpd:
+            tmp_path = Path(tmpd)
+            menu_path = args.menu_json if args.menu_json is not None else (tmp_path / 'menu.json')
+            if args.menu_json is None:
+                subprocess.run(
+                    [
+                        'node',
+                        '-e',
+                        f'import {{writeFileSync}} from "node:fs"; import {{compileVsaLlmMenu}} from "./src/tools/menu.mjs"; import {{buildWireKeyList}} from "./src/vsa/network.mjs"; const c = await compileVsaLlmMenu(); writeFileSync({json.dumps(str(menu_path))}, JSON.stringify({{menu: c, wires: buildWireKeyList(c)}}));',
+                    ],
+                    cwd=str(repo_root),
+                    check=True,
+                )
+            out_path = args.out if args.out is not None else (tmp_path / 'smoke-cpu.zip')
+            res = run_cpu_smoke_check(menu_path, out_path)
+            print(json.dumps(res, indent=2))
+            return
+
+    assert args.out is not None, '--out is required when fitting shards or episodes'
 
     dump_preds_arg = (
         None
