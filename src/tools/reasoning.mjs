@@ -27,12 +27,10 @@ import {
   lookupSpatialRelation,
   parseSpatialComplement,
   inferSpatialClosure,
-  parseNarrativeTimeAnchor,
-  GENERIC_RULE_HEAD_NOUNS,
-  SELF_OP_ARITHMETIC_CUES,
-  isFramingOrShellNoun
+  parseNarrativeTimeAnchor
 } from '../kb/lexicon.mjs'
-import {ANAPHOR_WORDS, WH_WORDS} from '../kb/grammar.mjs'
+import {ANAPHOR_WORDS, WH_WORDS, INDEFINITES, SHELL_HEADS} from '../kb/grammar.mjs'
+import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
 import {
   detectSentenceAct,
   extractReadingClauses,
@@ -56,10 +54,6 @@ export const WEIGHT_VALUES = Object.freeze({
 
 const TIER_RANK = Object.freeze({session: 3, knowledge: 2, commonsense: 1})
 const NON_UNIVERSAL_WEIGHTS = new Set(['some', 'most', 'likely', 'even', 'rarely'])
-const GEO_KINDS = new Set([
-  'city', 'town', 'capital', 'country', 'nation', 'state', 'province', 'island',
-  'mountain', 'river', 'lake', 'sea', 'ocean', 'continent', 'village', 'county', 'region'
-])
 const MUTUAL_EXCLUSION_GROUPS = Object.freeze([
   new Set(['solid', 'liquid', 'gas']),
   new Set(['living', 'nonliving']),
@@ -236,7 +230,8 @@ export function applyReasonAssert(reasonState, args, {cs = emptyCommonsense(), t
   ) {
     let coreSubj = cleanSubjDisplay.replace(/^(?:all|every|each|any|no)\s+/i, '').trim()
     const toks = coreSubj.split(/\s+/)
-    if (toks.length >= 2 && GENERIC_RULE_HEAD_NOUNS.has(toks.at(-1).toLowerCase())) {
+    const tailLow = toks.at(-1)?.toLowerCase() ?? ''
+    if (toks.length >= 2 && (INDEFINITES.has(tailLow) || SHELL_HEADS.has(tailLow) || tailLow === 'people' || tailLow === 'person' || tailLow === 'entity' || tailLow === 'entities' || tailLow === 'object' || tailLow === 'objects')) {
       coreSubj = toks.slice(0, -1).join(' ')
     }
     const splitAnts = coreSubj
@@ -423,10 +418,16 @@ function resolveDisplayTerm(canon, rawFallback = '', facts = null, cs = null) {
   return rawClean || canon || ''
 }
 
-function stripGenericRuleSubject(raw) {
+function stripGenericRuleSubject(raw, kb = null) {
   const s = String(raw ?? '').replace(/^(?:all|every|each|any|no|the|a|an)\s+/i, '').trim()
   const toks = s.split(/\s+/).filter(Boolean)
-  if (toks.length >= 2 && GENERIC_RULE_HEAD_NOUNS.has(toks.at(-1).toLowerCase())) {
+  const tailLow = toks.at(-1)?.toLowerCase() ?? ''
+  if (
+    toks.length >= 2 &&
+    (INDEFINITES.has(tailLow) ||
+      SHELL_HEADS.has(tailLow) ||
+      Boolean(kb?.peekIsGenericTopNoun?.(tailLow)))
+  ) {
     return toks.slice(0, -1).join(' ')
   }
   return s
@@ -1715,7 +1716,11 @@ function solveDeductive(subject, rel, object, facts, cs, isWhQuestion = false, {
   const ancestors = getAncestors(s, facts, cs, 6)
   const forwardDerived = deriveForwardRuleFacts(s, ancestors, facts, cs)
   const sessionNamedOnly = facts.sessionFacts.some(f => sameTerm(f.subject, s, cs)) && !cs.hasTerm(s)
-  const isGeoPlace = ancestors.some(a => GEO_KINDS.has(a.term))
+  const isGeoPlace = ancestors.some(
+    a =>
+      Boolean(cs?.capitalCityOf?.(a.term) || cs?.capitalCountryOf?.(a.term)) ||
+      ['location', 'region', 'municipality', 'country', 'city'].includes(a.term)
+  )
 
   if (rel === 'at_loc' && facts.sessionFacts.some(f => f.rel === 'moves_to' && f.polarity > 0 && sameTerm(f.subject, s, cs))) {
     return solveTemporal(s, rel, o, facts, cs, prop, readingWords)
@@ -2198,7 +2203,7 @@ function collectLiveEntityTerms(reasonState, sessionState, cs) {
 
 // Review 79 & 81 clause-grounded parameter resolution inside `tool.reason-assert`
 // (conjunctive antecedents, embedded NP kinship, and relational shell nouns).
-export function resolveReasonAssertFromClause({
+export async function resolveReasonAssertFromClause({
   rel,
   polarity,
   weight,
@@ -2208,7 +2213,8 @@ export function resolveReasonAssertFromClause({
   reading = [],
   reasonState = null,
   sessionState = null,
-  cs = emptyCommonsense()
+  cs = emptyCommonsense(),
+  kb = null
 }) {
   const resolutions = []
   let resolvedRel = rel
@@ -2238,13 +2244,30 @@ export function resolveReasonAssertFromClause({
     }
   }
 
+  if (kb?.isGenericTopNoun) {
+    for (const rows of reading) {
+      for (const o of rows?.sourceOrder ?? []) {
+        if (o?.value) await kb.isGenericTopNoun(o.value)
+      }
+    }
+  }
+
+  const {relationalPair, embeddedClaim} = extractFramingAndRelationalTarget(reading)
+  const isMetaSpan = async val => {
+    const clean = String(val ?? '').replace(/^(?:the|a|an|those|these|this|that)\s+/i, '').trim().toLowerCase()
+    if (!clean) return true
+    if (relationalPair?.headText && clean === relationalPair.headText) return true
+    if (embeddedClaim?.framingTokens?.has(clean)) return true
+    return Boolean(await kb?.isMetaOrRelationalNoun?.(clean))
+  }
+
   // 1. Conjunctive / conditional rule antecedent recovery ("All green, cold things are red.", "If X is big and furry then X is nice.", "If someone likes the bald eagle then they need the bald eagle.")
-  const conjRules = extractConjunctiveRulesFromReading(reading)
+  const conjRules = extractConjunctiveRulesFromReading(reading, {isGenericHeadFn: kb?.peekIsGenericTopNoun})
   if (conjRules.length) {
     const subjLooksSpecificProper =
       Boolean(resolvedSubject) &&
       /^[A-Z][\p{L}'-]+$/u.test(resolvedSubject) &&
-      !isFramingOrShellNoun(resolvedSubject)
+      !(await isMetaSpan(resolvedSubject))
     const cleanResObjLow = resolvedObject.replace(/^(?:the|a|an)\s+/i, '').trim().toLowerCase()
     const matchedRule = conjRules.find(
       r =>
@@ -2257,7 +2280,7 @@ export function resolveReasonAssertFromClause({
       antecedents = [...matchedRule.antecedents]
       targetEntity = matchedRule.targetEntity || null
       const joinedAnt = matchedRule.antecedents.join(', ')
-      const cleanSubj = stripGenericRuleSubject(resolvedSubject).toLowerCase()
+      const cleanSubj = stripGenericRuleSubject(resolvedSubject, kb).toLowerCase()
       if (!cleanSubj || cleanSubj !== joinedAnt.toLowerCase()) {
         resolutions.push({
           slot: 'subject',
@@ -2267,7 +2290,7 @@ export function resolveReasonAssertFromClause({
         })
         resolvedSubject = joinedAnt
       }
-      if (!resolvedObject || isFramingOrShellNoun(resolvedObject) || !sameTerm(resolvedObject, matchedRule.consequent, cs)) {
+      if (!resolvedObject || (await isMetaSpan(resolvedObject)) || !sameTerm(resolvedObject, matchedRule.consequent, cs)) {
         resolutions.push({
           slot: 'object',
           from: resolvedObject,
@@ -2326,14 +2349,15 @@ export function resolveReasonAssertFromClause({
   // 3. Framing / relational shell noun fallback on binary assertion ("There is a path between Granite and Harbor.")
   if (!antecedents) {
     const liveTerms = collectLiveEntityTerms(reasonState, sessionState, cs)
-    const isShell = val => {
+    const isShell = async val => {
       const clean = String(val ?? '').replace(/^(?:the|a|an)\s+/i, '').trim().toLowerCase()
-      return !clean || ANAPHOR_WORDS.has(clean) || (isFramingOrShellNoun(clean) && !liveTerms.has(clean))
+      return !clean || ANAPHOR_WORDS.has(clean) || (!liveTerms.has(clean) && (await isMetaSpan(clean)))
     }
-    if (isShell(resolvedSubject) || isShell(resolvedObject)) {
-      const {relationalPair} = extractFramingAndRelationalTarget(reading)
+    const subjIsShell = await isShell(resolvedSubject)
+    const objIsShell = await isShell(resolvedObject)
+    if (subjIsShell || objIsShell) {
       if (relationalPair?.endpointA && relationalPair?.endpointB) {
-        if (isShell(resolvedSubject)) {
+        if (subjIsShell) {
           resolutions.push({
             slot: 'subject',
             from: resolvedSubject,
@@ -2342,7 +2366,7 @@ export function resolveReasonAssertFromClause({
           })
           resolvedSubject = relationalPair.endpointA
         }
-        if (isShell(resolvedObject) || sameTerm(resolvedObject, resolvedSubject, cs)) {
+        if (objIsShell || sameTerm(resolvedObject, resolvedSubject, cs)) {
           const nextObj = sameTerm(resolvedSubject, relationalPair.endpointA, cs)
             ? relationalPair.endpointB
             : relationalPair.endpointA
@@ -2383,27 +2407,26 @@ export function resolveReasonAssertFromClause({
 
   // 4. Transitive action verb preservation on `has_prop`/`is_a` assertions ("The rabbit needs the bald eagle" -> object="need bald eagle")
   if (!antecedents && ['has_prop', 'is_a'].includes(stripPrefix(resolvedRel, 'rel.')) && resolvedSubject && resolvedObject) {
-    const NON_ACTION_REL_VERBS = new Set([
-      'be', 'have', 'go', 'move', 'walk', 'travel', 'journey', 'enter', 'return',
-      'leave', 'exit', 'pick', 'grab', 'take', 'get', 'drop', 'put', 'discard',
-      'place', 'fit', 'connect', 'link'
-    ])
     const wantNeg = stripPrefix(resolvedPolarity, 'mod.') === 'neg'
     const clauses = extractReadingClauses(reading)
-    const hitActionClause = clauses.find(cl => {
-      if (cl.form !== 'declarative' || cl.isFragment || !cl.subjectNP || !cl.complements.length) return false
-      if (!cl.verbLemma || NON_ACTION_REL_VERBS.has(cl.verbLemma)) return false
-      if (Boolean(cl.negated) !== wantNeg) return false
+    let hitActionClause = null
+    for (const cl of clauses) {
+      if (cl.form !== 'declarative' || cl.isFragment || !cl.subjectNP || !cl.complements.length) continue
+      if (!cl.verbLemma || ['be', 'have', 'connect', 'link', 'fit'].includes(cl.verbLemma)) continue
+      const vp = kb?.verbSemanticProfile ? await kb.verbSemanticProfile(cl.verbLemma) : null
+      if (vp?.isScheduleOrMotion) continue
+      if (Boolean(cl.negated) !== wantNeg) continue
       const c0 = cl.complements[0]
-      if (c0.marker) return false
+      if (c0.marker) continue
       const sClean = cl.subjectNP.rawText.replace(/^(?:the|a|an|all|every|each|no)\s+/i, '').trim()
       const oClean = c0.text.replace(/^(?:the|a|an)\s+/i, '').trim()
-      if (!sameTerm(sClean, resolvedSubject, cs) || !sameTerm(oClean, resolvedObject, cs)) return false
+      if (!sameTerm(sClean, resolvedSubject, cs) || !sameTerm(oClean, resolvedObject, cs)) continue
       if (resolvedProp && !sameTerm(cl.verbLemma, resolvedProp, cs) && cl.verbText.toLowerCase() !== resolvedProp.toLowerCase()) {
-        return false
+        continue
       }
-      return true
-    })
+      hitActionClause = cl
+      break
+    }
     if (hitActionClause) {
       const oClean = hitActionClause.complements[0].text.replace(/^(?:the|a|an)\s+/i, '').trim()
       const actionPred = `${hitActionClause.verbLemma} ${oClean}`.trim()
@@ -2435,7 +2458,7 @@ export function resolveReasonAssertFromClause({
 }
 
 // Review 79 & 81 framing & relational-noun parameter resolution inside `tool.reason-query`.
-export function resolveReasonQueryFromClause({
+export async function resolveReasonQueryFromClause({
   op,
   rel,
   subject,
@@ -2444,7 +2467,8 @@ export function resolveReasonQueryFromClause({
   reading = [],
   reasonState = null,
   sessionState = null,
-  cs = emptyCommonsense()
+  cs = emptyCommonsense(),
+  kb = null
 }) {
   const resolutions = []
   let resolvedRel = rel
@@ -2464,22 +2488,29 @@ export function resolveReasonQueryFromClause({
     const canon = canonicalTerm(clean, cs?.terms)
     return liveTerms.has(clean) || (canon ? liveTerms.has(canon) : false)
   }
-  const isFramingOrInvalid = val => {
+
+  const {relationalPair, embeddedClaim} = extractFramingAndRelationalTarget(reading)
+  const isMetaSpan = async val => {
+    const clean = String(val ?? '').replace(/^(?:the|a|an|those|these|this|that)\s+/i, '').trim().toLowerCase()
+    if (!clean) return true
+    if (relationalPair?.headText && clean === relationalPair.headText) return true
+    if (embeddedClaim?.framingTokens?.has(clean)) return true
+    return Boolean(await kb?.isMetaOrRelationalNoun?.(clean))
+  }
+  const isFramingOrInvalid = async val => {
     const clean = String(val ?? '').replace(/^(?:the|a|an|those|these|this|that)\s+/i, '').trim().toLowerCase()
     if (!clean) return true
     if (ANAPHOR_WORDS.has(clean) || WH_WORDS.has(clean)) return true
-    if (isFramingOrShellNoun(clean) && !matchesLive(clean)) return true
+    if (!matchesLive(clean) && (await isMetaSpan(clean))) return true
     return false
   }
-
-  const {relationalPair, embeddedClaim} = extractFramingAndRelationalTarget(reading)
 
   // 1. Meta-framing embedded target claim ("Based only on those facts and rules, is it true, false, or unknown that: Gary is red.")
   if (embeddedClaim?.subject) {
     queryNegated = Boolean(embeddedClaim.isTruthFrame && embeddedClaim.negated)
     const subjBad =
-      isFramingOrInvalid(resolvedSubject) ||
-      (isFramingOrShellNoun(resolvedSubject) && !sameTerm(resolvedSubject, embeddedClaim.subject, cs))
+      (await isFramingOrInvalid(resolvedSubject)) ||
+      ((await isMetaSpan(resolvedSubject)) && !sameTerm(resolvedSubject, embeddedClaim.subject, cs))
     if (subjBad) {
       resolutions.push({
         slot: 'subject',
@@ -2491,9 +2522,9 @@ export function resolveReasonQueryFromClause({
     }
     if (
       embeddedClaim.object &&
-      (isFramingOrInvalid(resolvedObject) ||
+      ((await isFramingOrInvalid(resolvedObject)) ||
         sameTerm(resolvedObject, resolvedSubject, cs) ||
-        (isFramingOrShellNoun(resolvedObject) && !sameTerm(resolvedObject, embeddedClaim.object, cs)))
+        ((await isMetaSpan(resolvedObject)) && !sameTerm(resolvedObject, embeddedClaim.object, cs)))
     ) {
       resolutions.push({
         slot: 'object',
@@ -2503,7 +2534,7 @@ export function resolveReasonQueryFromClause({
       })
       resolvedObject = embeddedClaim.object
     }
-    if (isFramingOrShellNoun(resolvedProp) && !matchesLive(resolvedProp)) {
+    if (resolvedProp && !matchesLive(resolvedProp) && (await isMetaSpan(resolvedProp))) {
       resolutions.push({
         slot: 'prop',
         from: resolvedProp,
@@ -2530,7 +2561,7 @@ export function resolveReasonQueryFromClause({
       'connected_to', 'more_than', 'less_than', 'before', 'after', 'same_as', 'antonym_of'
     ].includes(cleanRel) || relationalPair.pattern === 'of-to'
 
-    if (isFramingOrInvalid(resolvedSubject)) {
+    if (await isFramingOrInvalid(resolvedSubject)) {
       const nextSubj =
         resolvedObject && sameTerm(resolvedObject, relationalPair.endpointA, cs)
           ? relationalPair.endpointB
@@ -2543,9 +2574,10 @@ export function resolveReasonQueryFromClause({
       })
       resolvedSubject = nextSubj
     }
+    const objInvalid = await isFramingOrInvalid(resolvedObject)
     if (
-      (needsBinaryEndpoints || isFramingOrInvalid(resolvedObject)) &&
-      (isFramingOrInvalid(resolvedObject) || sameTerm(resolvedObject, resolvedSubject, cs))
+      (needsBinaryEndpoints || objInvalid) &&
+      (objInvalid || sameTerm(resolvedObject, resolvedSubject, cs))
     ) {
       const nextObj = sameTerm(resolvedSubject, relationalPair.endpointA, cs)
         ? relationalPair.endpointB
@@ -2560,7 +2592,7 @@ export function resolveReasonQueryFromClause({
         resolvedObject = nextObj
       }
     }
-    if (relationalPair.pattern === 'of-to' && !resolvedProp && isFramingOrShellNoun(subject)) {
+    if (relationalPair.pattern === 'of-to' && !resolvedProp && (await isMetaSpan(subject))) {
       resolvedProp = 'kinship'
     }
   }
@@ -2875,7 +2907,9 @@ export function validateReasonCalcBinding({
   )
   const lowWords = partWords.map(w => w.toLowerCase())
   const sentenceAct = Array.isArray(reading) && reading.length ? detectSentenceAct(reading) : 'interrogative'
-  const hasSelfOpCue = lowWords.some(w => SELF_OP_ARITHMETIC_CUES.has(w))
+  const hasSelfOpCue = lowWords.some(
+    w => parseMultiplierPhrase(w)?.factor === 2 || lemmatiseWord(w).includes('square')
+  )
 
   // Same structured `@v1` bound to both `a` and `b` on a declarative statement without a self-op cue
   if (aIsStruct && bIsStruct && idA === idB) {

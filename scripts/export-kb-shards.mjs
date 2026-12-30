@@ -20,7 +20,8 @@ export const BROWSER_KB_DOMAINS = Object.freeze([
   'general',
   'basics',
   'language',
-  'taxonomy'
+  'taxonomy',
+  'procedures'
 ])
 
 const DROP_RECORD_FIELDS = new Set(['core.source', 'drawing', 'named'])

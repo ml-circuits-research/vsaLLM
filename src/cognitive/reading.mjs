@@ -5,7 +5,7 @@
 
 import {loadChunker} from '../vendor/nlu/chunker.mjs'
 import {readerInput} from '../vendor/nlu/reader-input.mjs'
-import {classesOf, numberOf, baseForms} from '../vendor/nlu/words.mjs'
+import {classesOf, numberOf, baseForms, looksPlural} from '../vendor/nlu/words.mjs'
 import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
 
 const pickOrthoLemma = forms => {
@@ -25,12 +25,7 @@ const stemMorphWord = w => {
   return pickOrthoLemma(forms) || String(w ?? '').toLowerCase()
 }
 import {
-  DEPARTURE_OR_SCHEDULE_VERBS,
-  RESIDENCE_OR_LOC_VERBS,
-  MEASURE_CLAUSE_VERBS,
   PERSONAL_ATTRIBUTE_NOUNS,
-  GENERIC_RULE_HEAD_NOUNS,
-  isFramingOrShellNoun,
   lookupKinshipTerm,
   canonicalizeSpatialEntity
 } from '../kb/lexicon.mjs'
@@ -52,6 +47,8 @@ import {
   QUANTIFIERS,
   INDEFINITES,
   SHELL_HEADS,
+  AUXILIARIES,
+  MODALS,
   COORD_CONJUNCTIONS,
   SUBORDINATORS,
   CONTINUATION_ADVERBS,
@@ -115,15 +112,17 @@ function createClosedClassFallbackChunker() {
       return {kind: 'verb', form: isQ ? 'interrogative' : 'declarative'}
     }
     if (WH_WORDS.has(low) && idx <= 1) return {kind: 'nominal', isWh: true}
-    // Common closed-class / inflected verb detection
+    // Closed-class auxiliary/modal/report or morphological inflected verb detection (strictly for isolated `{allowTestChunker: true}` unit tests)
     if (
       idx > 0 &&
       !cls.includes('article') &&
       !cls.includes('possessive') &&
       !cls.includes('quantifier') &&
       !Object.hasOwn(NUMBER_WORDS, low) &&
-      (REPORT_VERBS.has(low) ||
-        ['got', 'leaves', 'leave', 'works', 'work', 'lives', 'live', 'put', 'puts', 'moved', 'moves', 'brings', 'brought', 'takes', 'took', 'carries', 'carried', 'am', 'is', 'was', 'are', 'were', 'did', 'do', 'does', 'can', 'mean'].includes(low))
+      (AUXILIARIES.has(low) ||
+        MODALS.has(low) ||
+        REPORT_VERBS.has(low) ||
+        (idx <= 2 && !cls.length && baseForms(low).some(f => f !== low)))
     ) {
       return {kind: 'verb', form: 'declarative'}
     }
@@ -1103,15 +1102,20 @@ export function extractReadingClauses(partReading) {
         )
         const contentCount = contentStart >= 0 ? firstWords.length - contentStart : firstWords.length
         const tailWord = (firstWords.at(-1) ?? '').toLowerCase()
+        const prevContentWord = (firstWords.at(-2) ?? '').toLowerCase()
+        const leadLow = (firstWords[0] ?? '').toLowerCase()
         const tailForms = tailWord ? baseForms(tailWord) : []
         const tailIsMergedVerb =
+          contentStart > 0 &&
           contentCount >= 2 &&
-          /s$/u.test(tailWord) &&
-          tailForms.some(
-            f =>
-              f !== tailWord &&
-              (DEPARTURE_OR_SCHEDULE_VERBS.has(f) || RESIDENCE_OR_LOC_VERBS.has(f) || MEASURE_CLAUSE_VERBS.has(f))
-          )
+          numberOf(leadLow) === null &&
+          !QUANTIFIERS.has(leadLow) &&
+          Boolean(prevContentWord) &&
+          !looksPlural(prevContentWord) &&
+          looksPlural(tailWord) &&
+          !lookupKinshipTerm(tailWord) &&
+          !Object.hasOwn(PERSONAL_ATTRIBUTE_NOUNS, tailWord) &&
+          tailForms.some(f => f !== tailWord)
         const subjTokens = tailIsMergedVerb ? firstWords.slice(0, -1) : firstWords
         const vText = tailIsMergedVerb ? firstWords.at(-1) : ''
         const vLemma = tailIsMergedVerb ? tailForms.find(f => f !== tailWord) || tailWord : ''
@@ -1989,10 +1993,16 @@ export function extractEmbeddedKinshipRelations(partReading) {
 // Extract conjunctive & conditional deduction rules from `partReading`:
 //   - "All green, cold things are red." / "Every big and furry animal is gentle." / "No green, cold things are blue."
 //   - "If someone is big and furry then they are nice." / "If Gary is green and cold, then Gary is red."
-export function extractConjunctiveRulesFromReading(partReading) {
+export function extractConjunctiveRulesFromReading(partReading, {isGenericHeadFn = null} = {}) {
   const rules = []
   const clauses = extractReadingClauses(partReading)
   if (!clauses.length) return rules
+  const isGenericHead = w => {
+    const low = String(w ?? '').trim().toLowerCase()
+    if (!low) return false
+    if (INDEFINITES.has(low) || SHELL_HEADS.has(low)) return true
+    return typeof isGenericHeadFn === 'function' ? Boolean(isGenericHeadFn(low)) : false
+  }
 
   const cleanPredObj = raw => String(raw ?? '').replace(/^(?:a|an|the)\s+/i, '').replace(/[.,;:!?]+$/g, '').trim()
   const formatClausePredicate = cl => {
@@ -2019,11 +2029,11 @@ export function extractConjunctiveRulesFromReading(partReading) {
     const isUniversalQuant =
       isNegativeQuant ||
       ['all', 'every', 'each', 'any'].includes(q0) ||
-      GENERIC_RULE_HEAD_NOUNS.has(headLow)
+      isGenericHead(headLow)
     if (!isUniversalQuant) continue
 
     const antecedents = [...mods.map(m => m.toLowerCase())]
-    if (headLow && !GENERIC_RULE_HEAD_NOUNS.has(headLow)) {
+    if (headLow && !isGenericHead(headLow)) {
       antecedents.push(headLow)
     }
     const comp0 = cl.complements[0]
@@ -2035,7 +2045,7 @@ export function extractConjunctiveRulesFromReading(partReading) {
       quantifier: isNegativeQuant ? 'never' : 'all',
       polarity: isNegativeQuant || cl.negated ? 'neg' : 'pos',
       antecedents,
-      headNoun: GENERIC_RULE_HEAD_NOUNS.has(headLow) ? '' : headWord,
+      headNoun: isGenericHead(headLow) ? '' : headWord,
       consequent,
       rel: comp0.kind === 'modifier' || cl.verbLemma === 'be' || cl.verbLemma !== 'be' ? 'has_prop' : 'is_a',
       targetEntity: null
@@ -2073,23 +2083,25 @@ export function extractConjunctiveRulesFromReading(partReading) {
       const antMods = []
       let specificAntSubj = null
       for (const aCl of antClauses) {
-        const rawASubj = String(aCl.subjectNP?.rawText ?? '').replace(/^(?:if|when|while|a|an|the|any|every)\s+/i, '').trim()
+        const rawFullSubj = String(aCl.subjectNP?.rawText ?? '').replace(/^(?:if|when|while)\s+/i, '').trim()
+        const startsIndefinite = /^(?:a|an|any|every|each)\s+/i.test(rawFullSubj)
+        const rawASubj = rawFullSubj.replace(/^(?:a|an|the|any|every|each)\s+/i, '').trim()
         const aSubjLow = rawASubj.toLowerCase()
         const aSubjToks = aSubjLow.split(/\s+/).filter(Boolean)
         const aHead = aSubjToks.at(-1) ?? ''
         const aIsGeneric =
           !rawASubj ||
-          INDEFINITES.has(aSubjLow) ||
-          INDEFINITES.has(aHead) ||
-          GENERIC_RULE_HEAD_NOUNS.has(aSubjLow) ||
-          GENERIC_RULE_HEAD_NOUNS.has(aHead) ||
+          startsIndefinite ||
+          isGenericHead(aSubjLow) ||
+          isGenericHead(aHead) ||
           ANAPHOR_WORDS.has(aSubjLow) ||
           /^[xyz]$/i.test(rawASubj)
         if (!aIsGeneric && !specificAntSubj) {
           specificAntSubj = rawASubj
-        } else if (aIsGeneric && aSubjToks.length >= 2 && GENERIC_RULE_HEAD_NOUNS.has(aHead)) {
-          // Pre-nominal modifiers on generic rule variable ("If a green person is cold..." -> "green")
-          for (const modTok of aSubjToks.slice(0, -1)) {
+        } else if (aIsGeneric && aSubjToks.length >= 2) {
+          // Pre-nominal modifiers on generic/indefinite rule variable ("If a green person is cold..." -> "green")
+          const modSlice = isGenericHead(aHead) ? aSubjToks.slice(0, -1) : aSubjToks
+          for (const modTok of modSlice) {
             if (!CLOSED_CLASS_WORDS.has(modTok)) antMods.push(modTok)
           }
         }
@@ -2119,9 +2131,8 @@ export function extractConjunctiveRulesFromReading(partReading) {
       const consSubjLow = rawConsSubj.toLowerCase()
       const consIsAnaphorOrGeneric =
         !rawConsSubj ||
-        INDEFINITES.has(consSubjLow) ||
         ANAPHOR_WORDS.has(consSubjLow) ||
-        GENERIC_RULE_HEAD_NOUNS.has(consSubjLow) ||
+        isGenericHead(consSubjLow) ||
         /^[xyz]$/i.test(rawConsSubj)
 
       const targetEntity = !consIsAnaphorOrGeneric ? rawConsSubj : specificAntSubj
@@ -2172,6 +2183,16 @@ export function extractFramingAndRelationalTarget(partReading) {
           : chunks
       const scanPool = targetChunks.length ? targetChunks : chunks
 
+      const findPrecedingNominalHead = targetChunk => {
+        const idx = scanPool.indexOf(targetChunk)
+        for (let k = idx - 1; k >= 0; k--) {
+          if (scanPool[k]?.kind === 'nominal' && !scanPool[k].marker) {
+            return cleanEnt(textOf(scanPool[k])).toLowerCase()
+          }
+        }
+        return ''
+      }
+
       const betweenChunks = scanPool.filter(
         c => c.kind === 'nominal' && String(c.marker ?? '').toLowerCase() === 'between'
       )
@@ -2179,12 +2200,18 @@ export function extractFramingAndRelationalTarget(partReading) {
         relationalPair = {
           endpointA: cleanEnt(textOf(betweenChunks[0])),
           endpointB: cleanEnt(textOf(betweenChunks[1])),
+          headText: findPrecedingNominalHead(betweenChunks[0]),
           pattern: 'between-and'
         }
       } else if (betweenChunks.length === 1 && /\s+and\s+/i.test(textOf(betweenChunks[0]))) {
         const split = textOf(betweenChunks[0]).split(/\s+and\s+/i).map(cleanEnt).filter(Boolean)
         if (split.length >= 2) {
-          relationalPair = {endpointA: split[0], endpointB: split[1], pattern: 'between-and'}
+          relationalPair = {
+            endpointA: split[0],
+            endpointB: split[1],
+            headText: findPrecedingNominalHead(betweenChunks[0]),
+            pattern: 'between-and'
+          }
         }
       }
 
@@ -2197,6 +2224,7 @@ export function extractFramingAndRelationalTarget(partReading) {
           relationalPair = {
             endpointA: cleanEnt(textOf(fromC)),
             endpointB: cleanEnt(textOf(toC)),
+            headText: findPrecedingNominalHead(fromC),
             pattern: 'from-to'
           }
         }
@@ -2209,6 +2237,7 @@ export function extractFramingAndRelationalTarget(partReading) {
           relationalPair = {
             endpointA: cleanEnt(textOf(ofC)),
             endpointB: cleanEnt(textOf(toC)),
+            headText: findPrecedingNominalHead(ofC),
             pattern: 'of-to'
           }
         }
@@ -2219,23 +2248,27 @@ export function extractFramingAndRelationalTarget(partReading) {
     if (!embeddedClaim && clauses.length >= 1) {
       const lowOrder = order.map(o => String(o?.value ?? '').toLowerCase())
       const hasTruthWords = lowOrder.some(w => ['true', 'false', 'unknown', 'correct', 'accurate', 'valid', 'follow', 'follows'].includes(w))
-      const hasFrameNouns = lowOrder.some(w => isFramingOrShellNoun(w))
       let boundaryPartIdx = -1
+      let hasColonBoundary = false
 
       for (let i = 0; i < order.length; i++) {
         if (order[i]?.listSep === ':' && i > 0) {
           boundaryPartIdx = i
+          hasColonBoundary = true
           break
         }
       }
-      if (boundaryPartIdx < 0 && clauses.length >= 2 && (hasTruthWords || hasFrameNouns)) {
+      const hasMatrixSubordinator =
+        clauses.length >= 2 &&
+        (clauses[0].form === 'interrogative' || String(clauses[0].subjectNP?.rawText ?? '').toLowerCase() === 'it')
+      if (boundaryPartIdx < 0 && clauses.length >= 2 && (hasTruthWords || hasMatrixSubordinator)) {
         const subIdx = lowOrder.findIndex((w, idx) => idx >= 2 && (w === 'that' || w === 'whether'))
         if (subIdx >= 0 && subIdx + 1 < order.length) {
           boundaryPartIdx = subIdx + 1
         }
       }
 
-      if (boundaryPartIdx >= 0 && (hasTruthWords || hasFrameNouns)) {
+      if (boundaryPartIdx >= 0 && (hasTruthWords || hasColonBoundary || hasMatrixSubordinator)) {
         const targetCl = clauses.find(cl => {
           if (!cl.subjectNP || cl.isFragment) return false
           const sChunk = chunks.find(c => c.id === cl.subjectNP.chunkId)
@@ -2263,6 +2296,9 @@ export function extractFramingAndRelationalTarget(partReading) {
                 ? targetCl.verbLemma
                 : ''
           if (subjClean && (objClean || vChunk)) {
+            const framingTokens = new Set(
+              lowOrder.slice(0, boundaryPartIdx).map(w => w.replace(/[.,;:!?]+$/g, '')).filter(Boolean)
+            )
             embeddedClaim = {
               isTruthFrame: hasTruthWords,
               subject: subjClean,
@@ -2273,7 +2309,8 @@ export function extractFramingAndRelationalTarget(partReading) {
               negated: Boolean(targetCl.negated),
               compKind: comp0?.kind || '',
               marker: comp0?.marker || '',
-              hasAuxCan
+              hasAuxCan,
+              framingTokens
             }
           }
         }

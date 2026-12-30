@@ -20,8 +20,7 @@ import {
   extractSpatialEdgesFromText,
   inferSpatialClosure,
   lookupSpatialRelation,
-  parseSpatialComplement,
-  storyDeltaOfVerb
+  parseSpatialComplement
 } from '../kb/lexicon.mjs'
 import {
   CLOSED_CLASS_WORDS,
@@ -174,7 +173,7 @@ function formatNumericAnswer(val, unit = '') {
   return humanizeNumber(rounded)
 }
 
-function extractNumbersFromSentence(text) {
+async function extractNumbersFromSentence(text, kb = null) {
   const cleaned = String(text ?? '').replace(/(?<=\d),(?=\d{3}(?!\d))/g, '')
   const items = []
 
@@ -257,10 +256,11 @@ function extractNumbersFromSentence(text) {
     if (['am', 'pm', "o'clock"].includes(next1)) continue
     // Skip entity designators (`node 1`, `vertex 4`, `room 204`) — where no counted noun/unit follows the index!
     const prevTok = i > 0 ? wordTokens[i - 1].replace(/^[.,;:!?()[\]{}"']+|[.,;:!?()[\]{}"']+$/g, '') : ''
+    const prevDelta = prevTok && kb?.verbSemanticProfile ? (await kb.verbSemanticProfile(orthoLemma(prevTok)))?.polarityDelta : 0
     if (
       prevTok &&
       (!next1 || CLOSED_CLASS_WORDS.has(next1)) &&
-      !storyDeltaOfVerb(orthoLemma(prevTok)) &&
+      !prevDelta &&
       isEntityDesignator(`${prevTok} ${cleanTok}`)
     ) {
       continue
@@ -339,7 +339,7 @@ function extractNumbersFromSentence(text) {
 }
 
 // Capability 3: Multi-Turn Symbolic Story Arithmetic (`story_arithmetic`).
-export function deduceStoryArithmetic({history = [], partReading = [], quantities = []} = {}) {
+export async function deduceStoryArithmetic({history = [], partReading = [], quantities = [], kb = null} = {}) {
   const allSents = collectConversationSentences(history, partReading)
   if (!allSents.length) return null
   const qSent = [...allSents].reverse().find(s => s.isQuestion) ?? allSents.at(-1)
@@ -359,11 +359,13 @@ export function deduceStoryArithmetic({history = [], partReading = [], quantitie
   const qCoreText = qParts.at(-1) ?? qSent.text
   const qCoreLow = qCoreText.toLowerCase()
 
-  const storyRecords = setupSents.map(s => ({text: s.text, low: s.text.toLowerCase(), nums: extractNumbersFromSentence(s.text)}))
+  const storyRecords = await Promise.all(
+    setupSents.map(async s => ({text: s.text, low: s.text.toLowerCase(), nums: await extractNumbersFromSentence(s.text, kb)}))
+  )
   if (qSetupPrefix) {
-    storyRecords.push({text: qSetupPrefix, low: qSetupPrefix.toLowerCase(), nums: extractNumbersFromSentence(qSetupPrefix)})
+    storyRecords.push({text: qSetupPrefix, low: qSetupPrefix.toLowerCase(), nums: await extractNumbersFromSentence(qSetupPrefix, kb)})
   }
-  const qCoreNums = extractNumbersFromSentence(qCoreText)
+  const qCoreNums = await extractNumbersFromSentence(qCoreText, kb)
   const allStoryNums = storyRecords.flatMap(r => r.nums)
   if (allStoryNums.length === 0 && quantities.length === 0) return null
 
@@ -524,7 +526,7 @@ export function deduceStoryArithmetic({history = [], partReading = [], quantitie
       for (const clauseText of rec.text.split(/,\s*(?:and\s+)?|\.\s+/)) {
         const clLow = clauseText.trim().toLowerCase()
         if (!clLow) continue
-        const cNums = extractNumbersFromSentence(clauseText)
+        const cNums = await extractNumbersFromSentence(clauseText, kb)
         const pct = cNums.find(n => n.isPercent)
         const plain = cNums.find(n => !n.isPercent && !n.isFraction)
         if (!pct && plain && !/\b(?:different|types|kinds|colors|colours|categories)\b/.test(clLow)) {
@@ -560,7 +562,7 @@ export function deduceStoryArithmetic({history = [], partReading = [], quantitie
   const fracPartitions = []
   for (const rec of storyRecords) {
     for (const seg of rec.text.split(/,\s*(?:and|while|whereas)\s+|\band\b/i)) {
-      const sNums = extractNumbersFromSentence(seg)
+      const sNums = await extractNumbersFromSentence(seg, kb)
       const fr = sNums.find(n => n.isFraction) ?? (() => {
         const ff = findFractionFactorInText(seg)
         return ff !== null ? {value: ff, isFraction: true} : null
@@ -619,7 +621,7 @@ export function deduceStoryArithmetic({history = [], partReading = [], quantitie
     for (const rec of setupOnlyRecords) {
       for (const clauseStr of rec.text.split(/,\s*(?:and\s+)?|\band\s+(?=(?:today|then|she|he|they|on\s+\w+|spent|paid|bought|had)\b)/i)) {
         const clLow = clauseStr.toLowerCase()
-        const cNums = extractNumbersFromSentence(clauseStr).filter(n => n.raw !== capacityNum.raw || n.value !== capacityNum.value)
+        const cNums = (await extractNumbersFromSentence(clauseStr, kb)).filter(n => n.raw !== capacityNum.raw || n.value !== capacityNum.value)
         const clauseMult = findMultiplierFactorInText(clLow)
         if (clauseMult !== null && /\bas\s+(?:many|much)\b/.test(clLow) && subAmounts.length >= 1) {
           subAmounts.push(subAmounts.at(-1) * clauseMult)
@@ -701,15 +703,15 @@ export function deduceStoryArithmetic({history = [], partReading = [], quantitie
   // E3. Multi-Turn Clause Signed Delta (`had/found/bought N ... gave/spent/lost/ate M -> N - M`)
   const signedEvents = []
   for (const s of setupSents) {
-    // Re-extract clauses or inspect verbs + numbers in `s`
-    const sNums = extractNumbersFromSentence(s.text).filter(n => !n.isPercent && !n.isFraction && !n.isRate)
+    const sNums = (await extractNumbersFromSentence(s.text, kb)).filter(n => !n.isPercent && !n.isFraction && !n.isRate)
     if (!sNums.length) continue
     const sLowWords = s.text.toLowerCase().split(/\s+/).map(orthoLemma).filter(Boolean)
     let sign = null
     for (const w of sLowWords) {
-      const dv = storyDeltaOfVerb(w)
-      if (dv) {
-        sign = dv.sign
+      if (CLOSED_CLASS_WORDS.has(w) && w !== 'have' && w !== 'get' && w !== 'take' && w !== 'make') continue
+      const vp = kb?.verbSemanticProfile ? await kb.verbSemanticProfile(w) : null
+      if (vp && vp.polarityDelta !== 0) {
+        sign = vp.polarityDelta
         break
       }
     }

@@ -12,6 +12,7 @@ import {createEmptySessionState} from '../src/cognitive/state.mjs'
 import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
 import {createCognitiveSession, runCognitiveTurn} from '../src/cognitive/loop.mjs'
 import {createKnowledgeBase, loadCommonsense, createBrowserCatalog} from '../src/kb/index.mjs'
+import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {executeSelectedTool} from '../src/tools/executor.mjs'
 import {applyReasonAssert, solveReasonQuery, computeReasonCalc} from '../src/tools/reasoning.mjs'
 import {FIELD_QUESTIONS, MOVE_FOLLOWUPS} from '../src/tools/converse-book.mjs'
@@ -26,6 +27,7 @@ const SOPWORLDS = resolve(import.meta.dirname, '../..')
 const CHUNKER_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
 const WASM_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
 const CS_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz')
+const CATALOG_DIR = resolve(SOPWORLDS, 'sop-llm-dataset/worlds/common/catalog')
 
 let cachedEnv = null
 async function getRealEnv() {
@@ -36,7 +38,8 @@ async function getRealEnv() {
     wasm: existsSync(WASM_PATH) ? readFileSync(WASM_PATH) : null
   })
   const cs = existsSync(CS_PATH) ? await loadCommonsense(readFileSync(CS_PATH)) : null
-  const kb = createKnowledgeBase({commonsense: cs})
+  const catalog = existsSync(CATALOG_DIR) ? openNodeCatalog(CATALOG_DIR) : null
+  const kb = createKnowledgeBase({commonsense: cs, catalog})
   cachedEnv = {config, reader, kb, cs}
   return cachedEnv
 }

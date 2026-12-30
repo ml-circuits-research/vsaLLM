@@ -50,6 +50,113 @@ const ALLOWED_SINGLE_POLICY_ARCHIVES = new Set([
   'weights/vsallm-runB.zip'
 ])
 const MAX_POLICY_ARCHIVE_BYTES = 16 * 1024 * 1024
+const MAX_LEXICAL_ARRAY_LITERAL_ITEMS = 16
+const CLOSED_CLASS_ARRAY_ALLOWLIST = new Set([
+  'src/kb/grammar.mjs',
+  'src/tools/menu.mjs',
+  'src/tools/converse-book.mjs'
+])
+
+// Scan comment-stripped JS source for 1D string-literal arrays (`['a', 'b', ...]`, `new Set([...])`, `freezeSet([...])`)
+// and return any array whose top-level elements are > `maxItems` string literals.
+function findOversizedStringArrays(codeOnly, maxItems = MAX_LEXICAL_ARRAY_LITERAL_ITEMS) {
+  const violations = []
+  const n = codeOnly.length
+  let i = 0
+
+  const skipString = quote => {
+    i++
+    while (i < n) {
+      const ch = codeOnly[i]
+      if (ch === '\\') {
+        i += 2
+        continue
+      }
+      if (ch === quote) {
+        i++
+        return
+      }
+      i++
+    }
+  }
+
+  while (i < n) {
+    const ch = codeOnly[i]
+    if (ch === "'" || ch === '"' || ch === '`') {
+      skipString(ch)
+      continue
+    }
+    if (ch === '[') {
+      const startOffset = i
+      let depth = 1
+      let j = i + 1
+      let topLevelStrings = 0
+      let topLevelNonStrings = 0
+      let elemHasString = false
+      let elemHasOther = false
+
+      const flushElem = () => {
+        if (elemHasString && !elemHasOther) topLevelStrings++
+        else if (elemHasString || elemHasOther) topLevelNonStrings++
+        elemHasString = false
+        elemHasOther = false
+      }
+
+      while (j < n && depth > 0) {
+        const cj = codeOnly[j]
+        if (cj === "'" || cj === '"' || cj === '`') {
+          if (depth === 1 && cj !== '`') elemHasString = true
+          else if (depth === 1) elemHasOther = true
+          const q = cj
+          j++
+          while (j < n) {
+            if (codeOnly[j] === '\\') {
+              j += 2
+              continue
+            }
+            if (codeOnly[j] === q) {
+              j++
+              break
+            }
+            j++
+          }
+          continue
+        }
+        if (cj === '[' || cj === '(' || cj === '{') {
+          if (depth === 1) elemHasOther = true
+          depth++
+          j++
+          continue
+        }
+        if (cj === ']' || cj === ')' || cj === '}') {
+          depth--
+          if (depth === 0) {
+            flushElem()
+            break
+          }
+          j++
+          continue
+        }
+        if (depth === 1) {
+          if (cj === ',') {
+            flushElem()
+          } else if (!/\s/.test(cj)) {
+            elemHasOther = true
+          }
+        }
+        j++
+      }
+
+      if (topLevelStrings > maxItems && topLevelNonStrings === 0) {
+        const line = codeOnly.slice(0, startOffset).split('\n').length
+        const preview = codeOnly.slice(startOffset, Math.min(n, startOffset + 100)).replace(/\s+/g, ' ')
+        violations.push({line, count: topLevelStrings, preview})
+      }
+    }
+    i++
+  }
+  return violations
+}
 
 function walkFiles(dir, ignoreDirs = new Set(['.git', 'node_modules', 'runs', 'dist', 'stage', '__pycache__'])) {
   const out = []
@@ -128,6 +235,21 @@ export function runAudit() {
         (rel.startsWith('src/') && rel !== 'src/kb/catalog-node.mjs') || rel.startsWith('web/')
       if (isBrowserModule && ext === '.mjs') {
         assert(!/from\s+['"]node:/.test(codeOnly), `Browser-incompatible node: import in ${rel}`)
+      }
+
+      // Ban open-class string array / Set literals (`> 16` string items) in `src/` outside allowlisted closed-class/protocol modules
+      if (
+        rel.startsWith('src/') &&
+        !rel.startsWith('src/vendor/') &&
+        !CLOSED_CLASS_ARRAY_ALLOWLIST.has(rel) &&
+        ext === '.mjs'
+      ) {
+        const oversized = findOversizedStringArrays(codeOnly, MAX_LEXICAL_ARRAY_LITERAL_ITEMS)
+        assert(
+          oversized.length === 0,
+          `Open-class word list violation in ${rel} (>${MAX_LEXICAL_ARRAY_LITERAL_ITEMS} string items): ` +
+            oversized.map(v => `line ${v.line} (${v.count} items: ${v.preview})`).join('; ')
+        )
       }
     }
   }

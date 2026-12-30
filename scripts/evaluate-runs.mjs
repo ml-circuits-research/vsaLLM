@@ -52,7 +52,7 @@ async function loadBrowserParityEnv() {
   const kbShardsDir = resolve(ROOT, 'runs/eval-kb-shards')
   const kbManifestPath = join(kbShardsDir, 'manifest.json')
   let kbManifest
-  if (!existsSync(kbManifestPath)) {
+  if (!existsSync(kbManifestPath) || !existsSync(join(kbShardsDir, 'procedures.json.gz'))) {
     mkdirSync(kbShardsDir, {recursive: true})
     kbManifest = exportKbShards({catalogDir: resolveDefaultCatalogDir(), outDir: kbShardsDir})
   } else {

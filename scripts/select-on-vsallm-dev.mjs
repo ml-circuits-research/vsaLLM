@@ -95,7 +95,7 @@ async function loadEnv() {
   const cs = csBuf ? await loadCommonsense(csBuf) : null
 
   const kbShardsDir = resolve(ROOT, 'runs/eval-kb-shards')
-  if (!existsSync(join(kbShardsDir, 'manifest.json'))) {
+  if (!existsSync(join(kbShardsDir, 'manifest.json')) || !existsSync(join(kbShardsDir, 'procedures.json.gz'))) {
     mkdirSync(kbShardsDir, {recursive: true})
     exportKbShards({catalogDir: resolveDefaultCatalogDir(), outDir: kbShardsDir})
   }

@@ -26,6 +26,7 @@ import {createEmptySessionState, createEmptyHistory} from '../src/cognitive/stat
 import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
 import {encodePartForDecision, runCognitiveTurn, applyPartUpdatesToSessionState} from '../src/cognitive/loop.mjs'
 import {createKnowledgeBase, loadCommonsense} from '../src/kb/index.mjs'
+import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {executeSelectedTool} from '../src/tools/executor.mjs'
 import {gradeTurnOutcome} from '../eval/harness.mjs'
 import {encodeUniqueTextsToPieces, replayConversation} from '../training/replay-and-pack.mjs'
@@ -34,6 +35,7 @@ const SOPWORLDS = resolve(import.meta.dirname, '../..')
 const CHUNKER_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
 const WASM_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
 const CS_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz')
+const CATALOG_DIR = resolve(SOPWORLDS, 'sop-llm-dataset/worlds/common/catalog')
 
 async function loadRealEnv() {
   assert(existsSync(CHUNKER_PATH), `Real chunker-i8.sc.gz required at ${CHUNKER_PATH}`)
@@ -42,7 +44,8 @@ async function loadRealEnv() {
     wasm: existsSync(WASM_PATH) ? readFileSync(WASM_PATH) : null
   })
   const cs = existsSync(CS_PATH) ? await loadCommonsense(readFileSync(CS_PATH)) : null
-  const kb = createKnowledgeBase({commonsense: cs})
+  const catalog = existsSync(CATALOG_DIR) ? openNodeCatalog(CATALOG_DIR) : null
+  const kb = createKnowledgeBase({commonsense: cs, catalog})
   return {config, reader, kb}
 }
 
