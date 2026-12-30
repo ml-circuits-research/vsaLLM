@@ -747,7 +747,7 @@ export function readProgrammingRequest(rawText, reader, {examples = []} = {}) {
   const ensureValueWire = txt => {
     const clean = String(txt ?? '')
     if (valueWireByText.has(clean)) return valueWireByText.get(clean)
-    const id = `lit.${++valIdx}`
+    const id = `uval.${++valIdx}`
     wires.push(wire(id, 'vm.value', str('text', clean)))
     valueWireByText.set(clean, id)
     return id
