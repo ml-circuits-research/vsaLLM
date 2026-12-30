@@ -93,8 +93,9 @@ export async function buildBootstrapArchive(config, {
   }
 
   const manifest = {
-    mode: 'vsaLLM',
-    contract: 'vsaLLM-v1',
+    mode: config.mode ?? 'vsaLLM',
+    contract: config.contractVersion ?? 'vsaLLM-v1',
+    argConditioning: config.argConditioning ?? 'none',
     untrained: true,
     dataset: config.dataset,
     variant: 'twice',

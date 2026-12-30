@@ -182,6 +182,9 @@ export function buildWireKeyList(config) {
       list.push([op, slot, 'ref'])
     }
   }
+  for (const extra of config?.extraWireKeys ?? []) {
+    if (Array.isArray(extra) && extra.length === 3) list.push(extra)
+  }
   const seen = new Set()
   const unique = []
   for (const triple of list) {
@@ -204,7 +207,7 @@ export async function createVsaModel({archiveBytes, wasmBytes = null, config, re
 
   const files = await unpack(archiveBytes)
   const metadata = files.get('manifest.json')
-  if (!['vsaLLM', 'textVSA'].includes(metadata.mode)) {
+  if (!['vsaLLM', 'textVSA', 'jsMiniBrain'].includes(metadata.mode)) {
     throw Error('Unsupported policy archive mode: ' + String(metadata.mode))
   }
   if (metadata.dataset !== config.dataset && !LEGACY_COMPATIBLE_DATASETS.has(metadata.dataset)) {
@@ -261,7 +264,7 @@ export async function createVsaModel({archiveBytes, wasmBytes = null, config, re
     archiveBytes instanceof ArrayBuffer ? archiveBytes.byteLength : archiveBytes.byteLength ?? 0
 
   return {
-    mode: 'vsaLLM',
+    mode: metadata.mode === 'jsMiniBrain' ? 'jsMiniBrain' : 'vsaLLM',
     manifest: metadata,
     config,
     width,

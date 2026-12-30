@@ -529,8 +529,8 @@ def export_vsallm_archive(
         else ('successive' if 'arg_step.0.weight' in tensors_meta else 'none')
     )
     manifest = {
-        'mode': 'vsaLLM',
-        'contract': 'vsaLLM-v1',
+        'mode': menu.get('mode', 'vsaLLM'),
+        'contract': menu.get('contractVersion', 'vsaLLM-v1'),
         'untrained': bool(untrained),
         'dataset': menu['dataset'],
         'variant': 'twice',
