@@ -69,7 +69,7 @@ export async function evaluateDialogue({cases, createSession}) {
 
 async function main() {
   const path = {type: 'string'}
-  const {values} = parseArgs({options: {runtime: path, run: path, out: path}})
+  const {values} = parseArgs({options: {runtime: path, run: path, out: path, 'without-deduction': {type:'boolean'}}})
   assert(values.runtime && values.run && values.out, 'Require --runtime PATH --run PATH --out runs/FILE.json')
   const runtime = realpathSync(values.runtime)
   const run = realpathSync(values.run)
@@ -89,11 +89,12 @@ async function main() {
 
   const started = performance.now()
   const {loadRuntime} = await import(pathToFileURL(runtime))
-  const loaded = await loadRuntime({root: REPO_ROOT, run})
+  const enableDeduction = !values['without-deduction']
+  const loaded = await loadRuntime({root: REPO_ROOT, run, enableDeduction})
   const loadMs = performance.now() - started
   const result = await evaluateDialogue({cases, createSession: loaded.createSession.bind(loaded)})
   const report = {benchmark: 'vsallm-dev', casesSha256, scorerSha256,
-    runtime, runtimeSha256: hash(readFileSync(runtime)), run, loadMs, ...result}
+    enableDeduction, runtime, runtimeSha256: hash(readFileSync(runtime)), run, loadMs, ...result}
   writeFileSync(out, JSON.stringify(report) + '\n', {flag: 'wx'})
   console.log(JSON.stringify({out, overall: result.overall, byKind: result.byKind,
     failedSessions: result.failedSessions, scheduledTurns: result.scheduledTurns, completedTurns: result.completedTurns}))
