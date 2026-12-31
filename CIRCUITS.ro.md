@@ -162,3 +162,40 @@ Pentru antrenare pornim de la circuite verificate și construim conversații car
 **Înainte de implementare**, reviewerii trebuie să poată descrie cu aceeași interfață o definiție nouă, două funcții de același tip, apeluri imbricate, o corecție locală și o întrebare de dialog fără calcul. Dacă pentru fiecare familie inventăm un tool nou sau modelul trebuie să refacă mereu corpul unei funcții cunoscute, propunerea nu și-a atins scopul.
 
 [Planul general și controalele pentru evaluarea ulterioară](PLAN.md) · [Arhitectura cognitivă de astăzi](COGNITIVE-ARCHITECTURE.md)
+
+## 7. Cum traducem automat codul în exemple pentru arhitectura cognitivă
+
+**Codul ne dă o soluție. Din cerere și din rularea reală a mecanismelor cognitive obținem informația pe care modelul o avea când trebuia să aleagă acea soluție.** Putem construi ambele părți fără un LLM. Înregistrăm separat ce este demonstrat de cod și ce ordine de construcție am ales noi pentru antrenare.
+
+### Un exemplu de la cod la decizia modelului
+
+Să presupunem că problema spune „Prima etapă a durat două ore, iar a doua 95 de minute. Cu câte minute a fost mai lungă prima?” Soluția furnizată este `return ore * 60 - minute`. Iată două fire din reprezentarea intermediară folosită deja de compilatorul vechi. Sunt un fragment ilustrativ, cu parametrii și constanta declarați separat.
+
+```text
+@node.1 js-ir.node fn=$fn.1 op=arith_mul family=compute out_type=num a=$var.1 b=$lit.1
+@node.2 js-ir.node fn=$fn.1 op=arith_sub family=compute out_type=num a=$node.1 b=$var.2
+```
+
+Compilatorul poate demonstra ordinea operanzilor, legătura dintre rezultate și faptul că programul folosește 60. Originea lui 60 ca raport între unități trebuie stabilită separat.
+
+| Ce se întâmplă | Ce folosim pentru antrenare |
+|---|---|
+| `Reading` citește cererea cu soplang-nlu. | Verificăm dacă sunt vizibile ambele durate, unitățile și legătura fiecărei durate cu etapa sa. |
+| `Retrieval` caută în `knowledgeBase`, `sessionState` și `history`. `Deduction` poate pregăti conversia. | Păstrăm exact ce a ajuns în `workingMemory`, inclusiv alternativele. Codul de referință rămâne în afara acestei memorii. |
+| Construim eticheta pentru `Decision`. | Dacă există conversia în minute, o putem folosi. Dacă există numai relația dintre unități, putem construi conversia folosind-o. Dacă nu avem o sursă vizibilă pentru 60, marcăm lipsa. |
+| `Execution` execută apelul de referință în mediul de antrenare. | Următoarea decizie poate indica rezultatul real de 120 de minute. Scăderea folosește 120 ca primul argument și 95 ca al doilea. |
+| Verificăm rezultatul și aplicăm `Update`. | Rezultatul trebuie să fie 25 de minute. O operație de calcul nu autorizează salvarea vreunei preferințe personale. |
+
+Dacă rețeaua primește deja o concluzie justificată de 25 de minute, putem verifica și traseul scurt prin care selectează acea concluzie. Nu forțăm refacerea inutilă a tuturor operațiilor din cod.
+
+### Cum generăm multe situații utile din același program
+
+- **Definire.** Dacă problema cere o funcție pentru argumente viitoare, păstrăm parametrii liberi. Nu inventăm valori concrete din exemplele ascunse.
+- **Compunere.** Identificăm subcircuite care se repetă în soluții diferite din antrenare. Când o parte sigură și verificată există deja în biblioteca comună, putem învăța alegerea ei. Când lipsește, putem învăța construcția din părți. Verificăm de fiecare dată soluția recompusă.
+- **Alegerea argumentelor.** Păstrăm variante în care două valori au același tip. Verificăm dacă inversarea ordinii sau schimbarea unei singure intrări modifică rezultatul cum trebuie.
+- **Reluare.** Dacă avem două cereri succesive și soluțiile lor, comparăm circuitele pentru a afla ce a rămas identic. Al doilea pas primește istoricul și rezultatele produse efectiv de primul. O problemă izolată nu dovedește cum s-ar fi desfășurat o conversație.
+- **Corectare.** O execuție eșuată poate da un exemplu de reparare numai dacă eroarea este vizibilă și varianta corectată trece verificări noi. Marcăm separat greșelile introduse artificial.
+
+**Nu toate perechile text–cod au aceeași valoare.** Un comentariu și o funcție pot ajuta la căutare. Un program cu teste poate ajuta la verificarea unui circuit. Un dialog cu interogări executabile ajută la istoric și schimbarea cererii. Dintr-o singură funcție nu putem deduce că vizitatorul a acceptat o propunere, a cerut o explicație sau a autorizat memorarea.
+
+În lotul vechi erau 877 de probleme originale MBPP și APPS între cele 2.619 construcții. Celelalte erau reformulări, exerciții auxiliare și exemple sintetice. Pentru noul lot vom raporta separat problemele originale, soluțiile, structurile de circuit distincte, cazurile verificate, conversațiile și deciziile de antrenare. [Surse candidate, cifre, riscuri și traseul tehnic](CIRCUITS.md#8-automatic-training-data-from-existing-programs). Nu am importat date noi.

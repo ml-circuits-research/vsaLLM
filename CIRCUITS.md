@@ -141,3 +141,58 @@ Allow the immediate execution baseline to repeat a previous sequence with one pa
 Train on checked circuits and conversations that require defining, retrieving, composing and revising them. Vary availability of a child definition, one argument, extraneous values, ambiguous alternatives and prior failures. Supervise local choices and full outcomes. Split by normalized circuit family and world before wording variations. Use independently authored conversations to assess generalization. Keep direct tool and eager collection baselines as described in [PLAN.md](PLAN.md).
 
 **Design review comes first.** Walk through a new definition, same-signature candidates, nested invocation, local repair, and a plain dialogue turn. Identify any step where a hidden choice, a bespoke tool or reconstruction of a known body is required. Resolve those gaps before running experiments.
+
+## 8. Automatic training data from existing programs
+
+**The program supplies a candidate solution graph. Actual cognitive replay supplies the decision inputs.** Build both offline without an LLM. Never supply a program, reference-derived state or hidden outcome as extra context for a natural-language request. A program alone does not reveal how a person would think, what questions were asked or what the user consented to store.
+
+### Example and evidence boundary
+
+Suppose the first stage took two hours and the second 95 minutes. How many minutes longer was the first? The supplied implementation is `return hours * 60 - minutes`. An illustrative excerpt using the existing js-ir node representation, with the module, function, parameters and literal declared separately, is
+
+```text
+@node.1 js-ir.node fn=$fn.1 op=arith_mul family=compute out_type=num a=$var.1 b=$lit.1
+@node.2 js-ir.node fn=$fn.1 op=arith_sub family=compute out_type=num a=$node.1 b=$var.2
+```
+
+The compiler recovers the data dependency and operand order. The source program supplies 60, but the model needs its own valid basis for the conversion. In the normal cognitive path, Reading must identify the durations and units. Retrieval and Deduction may already supply 120 minutes or the conversion ratio. A label can reference a visible conversion or construct it from available facts. If neither the conversion, an equivalent operation nor the necessary evidence is available, record the missing dependency. Never append a convenient constant from the private solution graph. Execute the selected reference operation and let the next choice refer to its actual result. Verify 120 minus 95 yields 25 minutes. If Deduction already exposes a supported final conclusion, allow a shorter verified path. Do not teach a session write.
+
+### Proposed offline pipeline
+
+1. **Intake and split.** Preserve the original full statement, code, declared inputs, tests, language, task ID, source revision, solution index, license and split. Group near-duplicate statements, repository forks, translations, whole conversations and normalized graph families before generating any variants. Protect existing evaluation exclusions first. Only training records can contribute to library discovery.
+2. **Compile.** Use the source language's syntax tree for code. Natural-language Reading remains exclusively soplang-nlu. Translate pure expressions and control flow into typed SOP Lang functions with explicit definitions, dependencies, inputs, captured values, return and error semantics. Preserve argument order, units, numeric behavior and branch evaluation. Detect unsupported semantics, I/O and uncontrolled external dependencies. Do not keep an opaque native-code escape hatch. Schema and circuit validation are necessary but insufficient.
+3. **Verify behavior.** Prefer declared input/output checks independent of the compiler. Compare the composed circuit with the source on additional inputs when authorized and isolated. Never run arbitrary source in the data builder. Keep failed conversion, failed semantics, missing tests, unsupported operations and resource limits distinct. A matching sample alone cannot establish equivalence or confirm that a comment describes the program accurately.
+4. **Recover reusable functions.** Start with real function boundaries. For repeated typed subgraphs, canonicalize local names and preserve parameter roles, order and data flow. Turn differing inputs into explicit parameters only when supported, then verify each reconstructed parent on fresh inputs. A recurring graph is an offline candidate for a reviewed, sourced function. A text-to-answer lookup or a full benchmark solution placed in knowledgeBase is disallowed. Freeze each candidate library before evaluation.
+5. **Build reference plans.** From a checked dependency graph derive a construction order, with existing reusable calls where available and local composition where needed. Keep multiple independently verified equivalent paths. A topological order is a training convention. The graph does not identify a unique human plan. If the task requests a function, the target can remain parameterized. A concrete result requires explicit inputs.
+6. **Ground each decision.** Run the public request and actual prior exchanges through the same cognitive loop and menu as the page. The offline label adapter receives the private graph and a read-only view of the visible prefix. It emits a target action with exact argument references, supported alternatives or a missing-evidence reason. All sources must resolve to references visible before that action. Never substitute a nearby value, expand a missing action silently, or feed local names from the source code into Retrieval.
+7. **Replay and record.** Capture features and target before execution. Execute through the real tool, append its actual outcome, apply Update and accept only validated labels. A rejected step cannot be a successful target. Preserve failed prefixes for diagnostics. For recovery from model mistakes, replay the actual resulting state. Separate reference replay from learned policy measurements. Hidden checks affect offline acceptance only.
+8. **Check for leakage.** With the public inputs, library version and executed prefix fixed, changing the private reference program must leave the model-visible representation unchanged. Replacing its private tests must not change candidate retrieval. Measure how often the correct operation, function or argument was unavailable before a prediction. Keep tasks, distinct solution graphs, completed episodes and supervised decisions as separate denominators.
+
+For an offline multi-turn example, use actual paired questions and programs over one database. Graph differences can identify a changed predicate or aggregation. Use the previous real calls and results as history. A database schema is explicit task context. Prior conversational facts still require authorized writes. Where no dialogue exists, a synthetic state or perturbation must be labeled as such. It cannot demonstrate natural dialogue, consent, clarification or self-correction.
+
+### Reuse and limits of the previous system
+
+The historic `exp/jsminibrain@a189800` branch contains `training/compile-public-datasets-to-sop.py`, `training/compile-js-ast-to-sop.mjs` and `training/verify-gate0-datasets.mjs`. Reuse the translation principles and pure interpreter. Do not copy the old prompt truncation, in-process execution of external Python in the MBPP extractor, or the 72-decision screening rule. In vsaLLM, `training/replay-and-pack.mjs` already builds workingMemory, binds labels and executes tools. An adapter for whole circuit calls needs strict pre-step references and no legacy call expansion. No integration exists yet.
+
+Historical local inventory, from the compiler and verification reports plus the committed `jsminibrain-v2` training batch
+
+| Source | Original train tasks considered | Structurally compiled | Retained after legacy verification and length checks |
+|---|---:|---:|---:|
+| MBPP | 300 | 223 | 175 |
+| APPS introductory callable subset | 1,796 | 918 | 703 |
+
+The canonical batch retained 877 originals after a duplicate exclusion. Its 2,619 construction episodes also include 1,308 rewordings, 405 synthetic constructions and 29 auxiliary tasks. On training and development combined, 1,076 programs survived the round trip, with 130 then excluded for length. Never move development examples into training. Revisit long training programs by factoring subcircuits. Do not extrapolate the old yield to other corpora. Source reports in that worktree are `runs/jsminibrain-compiled-datasets.json`, `runs/jsminibrain-gate0-report.json` and `runs/jsminibrain-verified-corpus.json`.
+
+### Candidate sources for review only
+
+No new source has been imported or approved for this pipeline. These are published counts at different levels, with possible overlaps. Only the relevant upstream training split could be considered, subject to source and license review, deduplication and compatibility checks. No LLM is needed to translate supported source programs or execute the training replay.
+
+| Source and reported volume | Useful supervision and important limitation |
+|---|---|
+| [CodeSearchNet](https://github.com/github/CodeSearchNet) reports about two million documentation and function pairs. The [CodeXGLUE filtered subset](https://github.com/microsoft/CodeXGLUE/blob/main/Code-Text/code-to-text/README.md) lists 251,820 Python and 58,025 JavaScript training pairs. | Learn a relationship between descriptions and functions. These overlapping datasets are not independent verified problems. A comment can be incomplete and code can depend on an entire repository. |
+| [Project CodeNet](https://github.com/IBM/Project_CodeNet/blob/main/README.md) reports 13,916,868 submissions across 4,053 problem entries including five empty entries. | Compare alternative implementations and failure modes. Most submissions repeat the same problems, and many were rejected. |
+| [CodeContests](https://github.com/google-deepmind/code_contests) has about 13,000 training problems. | Problem statements, test cases and solutions. Input parsing, algorithmic complexity and unsupported language features reduce usable volume. |
+| [WikiSQL](https://arxiv.org/abs/1709.00103) reports 80,654 annotated examples in the full dataset. | Translate explicit queries into collection filters, projections and aggregations. SQL nulls, ties, duplicates and order need faithful semantics. |
+| [SParC](https://yale-lily.github.io/sparc) reports 4,298 question sequences. [CoSQL](https://yale-lily.github.io/cosql) reports around 3,000 dialogues and over 30,000 turns. | Direct supervision for context changes, follow-ups and executable queries. Keep shared databases and related questions together across sources. Do not assume every turn has a program. |
+
+Prioritize the existing verified sources and the smallest faithful conversion interface. When considering additional sources, conversational SQL offers much stronger evidence for reference to a previous request than isolated function comments. Large comment corpora can support retrieval and subcircuit recognition when independently checked. No count here establishes how many end-to-end cognitive episodes will survive.

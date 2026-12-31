@@ -55,6 +55,8 @@ Compare first answers, fresh inputs, longer lists, unseen compositions and chang
 
 ## 4. Evidence and training order
 
+See [automatic training data from existing programs](CIRCUITS.md#8-automatic-training-data-from-existing-programs) for the proposed offline compiler, separation between labels and visible inputs, source inventory and unresolved limits.
+
 From this repository, with the old worktree at `a189800`, run
 
 ```sh
