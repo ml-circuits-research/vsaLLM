@@ -1,10 +1,12 @@
 // Exact End-to-End Python-vs-JavaScript Numerical & Decision Parity Verifier (`scripts/verify-py-js-parity.mjs`).
-// Parallelized across `node:worker_threads` (12 CPU lanes) with deterministic conversation-offset stitching:
-// Compares:
+// Pass 1 encodes `holdout/validation-conversations.jsonl` sequentially on one single `kb` instance (matching
+// `replay-and-pack.mjs`'s single-worker holdout packing 1-to-1 so `valueSemCache` state is identical!).
+// Pass 2 fans the encoded episodes across lightweight `node:worker_threads` (no SQLite, no chunker in workers!)
+// comparing:
 //   1. PyTorch Float32 (on exported archive weights) vs JavaScript Float32 (`createVsaModel` pure-JS)
 //   2. PyTorch Float32 (pre-quantization) vs JavaScript Int8 Archive (`createVsaModel`) — exact int8 quantization agreement
 //   3. JavaScript Pure-Float32 vs Browser WebAssembly (`kernels.wasm`)
-// over 100% of the packed validation set (`holdout/validation-conversations.jsonl` <-> `holdout/shard-00.bin`)!
+// over 100% of the packed validation set (`holdout/validation-conversations.jsonl` <-> `holdout/shard-00.bin`).
 
 import assert from 'node:assert/strict'
 import {existsSync, readFileSync, writeFileSync} from 'node:fs'
@@ -22,7 +24,6 @@ import {
   appendStepResultWires
 } from '../src/cognitive/loop.mjs'
 import {executeSelectedTool} from '../src/tools/executor.mjs'
-import {vsaTarget} from '../src/vsa/contract.mjs'
 import {createKnowledgeBase, loadCommonsense} from '../src/kb/index.mjs'
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {replayConversation, createEpisodeFeatureExtractor} from '../training/replay-and-pack.mjs'
@@ -42,37 +43,135 @@ function extractRawDecisionIndices(config, enc, dec) {
   return {op, args}
 }
 
-async function evaluateSliceInProcess({
-  slice,
-  canonicalSig,
+async function evaluateEncodedEpisodesInWorker({
+  episodes,
   archivePath,
-  chunkerPath,
   wasmPath,
-  csPath,
-  catalogDir,
   workerId = 0
 }) {
   const config = await compileVsaLlmMenu()
   const archiveBuf = readFileSync(archivePath)
   const ab = archiveBuf.buffer.slice(archiveBuf.byteOffset, archiveBuf.byteOffset + archiveBuf.byteLength)
-  const wasmBytes = existsSync(wasmPath) ? readFileSync(wasmPath) : null
+  const wasmBytes = wasmPath && existsSync(wasmPath) ? readFileSync(wasmPath) : null
 
   const jsModelF32 = await createVsaModel({archiveBytes: ab, wasmBytes: null, config})
   const jsModelWasm = wasmBytes ? await createVsaModel({archiveBytes: ab, wasmBytes, config}) : null
 
+  const jsPredsF32 = []
+  const jsPredsWasm = []
+
+  for (const epObj of episodes) {
+    const stepperF32 = jsModelF32.begin({})
+    const stepperWasm = jsModelWasm ? jsModelWasm.begin({}) : null
+    for (const st of epObj.steps) {
+      const rep = {
+        ...epObj.encBase,
+        features: epObj.finalFeatures.slice(0, st.featLen),
+        handles: epObj.finalHandles.slice(0, st.handleLen),
+        types: epObj.finalTypes.slice(0, st.typeLen)
+      }
+      const decF32 = stepperF32(rep)
+      const rawF32 = extractRawDecisionIndices(config, rep, decF32)
+      jsPredsF32.push({
+        ep: epObj.ep,
+        stepPos: st.stepPos,
+        op: rawF32.op,
+        args: rawF32.args
+      })
+      if (stepperWasm) {
+        const decW = stepperWasm(rep)
+        const rawW = extractRawDecisionIndices(config, rep, decW)
+        jsPredsWasm.push({
+          ep: epObj.ep,
+          stepPos: st.stepPos,
+          op: rawW.op,
+          args: rawW.args
+        })
+      }
+    }
+  }
+
+  return {workerId, jsPredsF32, jsPredsWasm, episodesDone: episodes.length}
+}
+
+if (!isMainThread && workerData?.isParityWorker) {
+  const out = await evaluateEncodedEpisodesInWorker(workerData)
+  parentPort.postMessage(out)
+  process.exit(0)
+}
+
+export async function verifyPyJsParity({
+  shardsDir,
+  archivePath,
+  pyPredsPath,
+  chunkerPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz'),
+  wasmPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm'),
+  csPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz'),
+  catalogDir = resolve(SOPWORLDS, 'sop-llm-dataset/worlds/common/catalog'),
+  minFloat32Agreement = 0.999,
+  numWorkers = 12
+}) {
+  const t0 = performance.now()
+  assert(existsSync(archivePath), `Missing archive at ${archivePath}`)
+  assert(existsSync(pyPredsPath), `Missing Python validation predictions at ${pyPredsPath}`)
+  assert(existsSync(chunkerPath), `Missing chunker-i8.sc.gz at ${chunkerPath}`)
+
+  const valJsonlPath = join(shardsDir, 'holdout/validation-conversations.jsonl')
+  assert(existsSync(valJsonlPath), `Missing validation-conversations.jsonl at ${valJsonlPath}`)
+
+  const pyPayload = JSON.parse(readFileSync(pyPredsPath, 'utf8'))
+  const pyArchivePreds = pyPayload.archiveFloat32Preds
+  const pyPreQuantPreds = pyPayload.preQuantFloat32Preds
+
+  const config = await compileVsaLlmMenu()
+  const wasmBytes = existsSync(wasmPath) ? readFileSync(wasmPath) : null
   const reader = await openSyntaxReader(readFileSync(chunkerPath), {wasm: wasmBytes})
   const cs = existsSync(csPath) ? await loadCommonsense(readFileSync(csPath)) : null
   const catalog = openNodeCatalog(catalogDir)
   const kb = createKnowledgeBase({commonsense: cs, catalog})
+  const helper = createEpisodeFeatureExtractor(config)
 
-  const jsPredsF32 = []
-  const jsPredsWasm = []
-  let episodesDone = 0
+  const valConvs = readFileSync(valJsonlPath, 'utf8')
+    .split('\n')
+    .filter(l => l.trim())
+    .map(l => JSON.parse(l))
 
-  for (let cIdx = 0; cIdx < slice.length; cIdx++) {
-    const {conv, steps, epOffset} = slice[cIdx]
-    let epCounter = epOffset
+  // Pass 1a: Exact canonicalSigTarget majority vote matching `holdout/shard-00.bin`
+  const replayedConvs = []
+  const sigVotes = new Map()
+  for (const conv of valConvs) {
+    const res = await replayConversation(conv, {config, reader, kb, featureHelper: helper})
+    if (!res.ok) continue
+    replayedConvs.push({conv, steps: res.steps})
+    for (const st of res.steps) {
+      const tKey = JSON.stringify(st.decisions.map(d => d.call ?? 'STOP'))
+      let m = sigVotes.get(st.inputSignature)
+      if (!m) {
+        m = new Map()
+        sigVotes.set(st.inputSignature, m)
+      }
+      m.set(tKey, (m.get(tKey) ?? 0) + 1)
+    }
+  }
 
+  const canonicalSig = new Map()
+  for (const [sig, m] of sigVotes.entries()) {
+    let bestK = ''
+    let bestC = -1
+    for (const [k, cnt] of m.entries()) {
+      if (cnt > bestC) {
+        bestC = cnt
+        bestK = k
+      }
+    }
+    canonicalSig.set(sig, bestK)
+  }
+
+  // Pass 1b: Encode all kept episodes sequentially on a FRESH single `kb` instance matching `holdout/shard-00.bin` cold start!
+  const kb2 = createKnowledgeBase({commonsense: cs, catalog})
+  const encodedEpisodes = []
+  let epCounter = 0
+  for (const {conv, steps} of replayedConvs) {
     let sessionState = createEmptySessionState()
     let history = createEmptyHistory()
     const firstTurn = conv.turns?.[0] ?? {}
@@ -118,7 +217,7 @@ async function evaluateSliceInProcess({
           pIdx > 0
             ? [...history, {turn: turnIndex, reading: readRes.parts.slice(0, pIdx).flat(), calls: [], sameTurnPrefix: true}]
             : history
-        const wm = await buildWorkingMemory({sessionState: currentState, history: partHistory, partReading, kb, enableDeduction: true})
+        const wm = await buildWorkingMemory({sessionState: currentState, history: partHistory, partReading, kb: kb2, enableDeduction: true})
         const encoded = encodePartForDecision(config, currentState, history, partReading, wm)
 
         const inputSig = createHash('sha256')
@@ -132,40 +231,23 @@ async function evaluateSliceInProcess({
         const tKey = JSON.stringify(expectedStep.decisions.map(d => d.call ?? 'STOP'))
         const keepEpisode = canonicalSig.get(inputSig) === tKey
 
-        const stepperF32 = keepEpisode ? jsModelF32.begin({reading: partReading, inputWires: encoded.allVisibleWires, workingMemory: wm, partIndex: pIdx}) : null
-        const stepperWasm = keepEpisode && jsModelWasm ? jsModelWasm.begin({reading: partReading, inputWires: encoded.allVisibleWires, workingMemory: wm, partIndex: pIdx}) : null
-
         const batchStore = new Map()
         let reasonState = currentState.reasonState
         const partCalls = []
         const partOutcomes = []
+        const epSteps = []
 
         for (let dIdx = 0; dIdx < expectedStep.decisions.length; dIdx++) {
           const goldDec = expectedStep.decisions[dIdx]
           const stepPos = encoded.enc.features.length - 1
-
           if (keepEpisode) {
-            const decF32 = stepperF32(encoded.enc)
-            const rawF32 = extractRawDecisionIndices(config, encoded.enc, decF32)
-            jsPredsF32.push({
-              ep: epCounter,
+            epSteps.push({
               stepPos,
-              op: rawF32.op,
-              args: rawF32.args
+              featLen: encoded.enc.features.length,
+              handleLen: encoded.enc.handles.length,
+              typeLen: encoded.enc.types.length
             })
-
-            if (stepperWasm) {
-              const decW = stepperWasm(encoded.enc)
-              const rawW = extractRawDecisionIndices(config, encoded.enc, decW)
-              jsPredsWasm.push({
-                ep: epCounter,
-                stepPos,
-                op: rawW.op,
-                args: rawW.args
-              })
-            }
           }
-
           if (!goldDec.call) break
 
           const execRes = await executeSelectedTool(goldDec.call, {
@@ -175,7 +257,7 @@ async function evaluateSliceInProcess({
             history: partHistory,
             reasonState,
             workingMemory: wm,
-            kb,
+            kb: kb2,
             inputWires: encoded.allVisibleWires,
             reading: partReading,
             batchStore
@@ -196,8 +278,16 @@ async function evaluateSliceInProcess({
         }
 
         if (keepEpisode) {
-          epCounter++
-          episodesDone++
+          const {features: _f, handles: _h, types: _t, ...rawBase} = encoded.enc
+          const encBase = Object.fromEntries(Object.entries(rawBase).filter(([, v]) => typeof v !== 'function'))
+          encodedEpisodes.push({
+            ep: epCounter++,
+            encBase,
+            finalFeatures: encoded.enc.features,
+            finalHandles: encoded.enc.handles,
+            finalTypes: encoded.enc.types,
+            steps: epSteps
+          })
         }
         turnAllCalls.push(...partCalls)
         turnAllOutcomes.push(...partOutcomes)
@@ -220,110 +310,16 @@ async function evaluateSliceInProcess({
       ]
     }
   }
-
-  catalog.close()
-  return {workerId, jsPredsF32, jsPredsWasm, episodesDone}
-}
-
-if (!isMainThread && workerData?.isParityWorker) {
-  const canonicalSig = new Map(workerData.canonicalEntries)
-  const out = await evaluateSliceInProcess({
-    ...workerData,
-    canonicalSig
-  })
-  parentPort.postMessage(out)
-  process.exit(0)
-}
-
-export async function verifyPyJsParity({
-  shardsDir,
-  archivePath,
-  pyPredsPath,
-  chunkerPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz'),
-  wasmPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm'),
-  csPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz'),
-  catalogDir = resolve(SOPWORLDS, 'sop-llm-dataset/worlds/common/catalog'),
-  minFloat32Agreement = 0.999,
-  numWorkers = 12
-}) {
-  const t0 = performance.now()
-  assert(existsSync(archivePath), `Missing archive at ${archivePath}`)
-  assert(existsSync(pyPredsPath), `Missing Python validation predictions at ${pyPredsPath}`)
-  assert(existsSync(chunkerPath), `Missing chunker-i8.sc.gz at ${chunkerPath}`)
-
-  const valJsonlPath = join(shardsDir, 'holdout/validation-conversations.jsonl')
-  assert(existsSync(valJsonlPath), `Missing validation-conversations.jsonl at ${valJsonlPath}`)
-
-  const pyPayload = JSON.parse(readFileSync(pyPredsPath, 'utf8'))
-  const pyArchivePreds = pyPayload.archiveFloat32Preds
-  const pyPreQuantPreds = pyPayload.preQuantFloat32Preds
-
-  const config = await compileVsaLlmMenu()
-  const wasmBytes = existsSync(wasmPath) ? readFileSync(wasmPath) : null
-  const reader = await openSyntaxReader(readFileSync(chunkerPath), {wasm: wasmBytes})
-  const cs = existsSync(csPath) ? await loadCommonsense(readFileSync(csPath)) : null
-  const catalog = openNodeCatalog(catalogDir)
-  const kb = createKnowledgeBase({commonsense: cs, catalog})
-  const helper = createEpisodeFeatureExtractor(config)
-
-  const valConvs = readFileSync(valJsonlPath, 'utf8')
-    .split('\n')
-    .filter(l => l.trim())
-    .map(l => JSON.parse(l))
-
-  // Pass 1: Reproduce exact canonicalSigTarget majority vote & exact episode offsets
-  const replayedConvs = []
-  const sigVotes = new Map()
-  for (const conv of valConvs) {
-    const res = await replayConversation(conv, {config, reader, kb, featureHelper: helper})
-    if (!res.ok) continue
-    replayedConvs.push({conv, steps: res.steps})
-    for (const st of res.steps) {
-      const tKey = JSON.stringify(st.decisions.map(d => d.call ?? 'STOP'))
-      let m = sigVotes.get(st.inputSignature)
-      if (!m) {
-        m = new Map()
-        sigVotes.set(st.inputSignature, m)
-      }
-      m.set(tKey, (m.get(tKey) ?? 0) + 1)
-    }
-  }
   catalog.close()
 
-  const canonicalSig = new Map()
-  for (const [sig, m] of sigVotes.entries()) {
-    let bestK = ''
-    let bestC = -1
-    for (const [k, cnt] of m.entries()) {
-      if (cnt > bestC) {
-        bestC = cnt
-        bestK = k
-      }
-    }
-    canonicalSig.set(sig, bestK)
-  }
-
-  let runningEpOffset = 0
-  const tasksWithOffsets = replayedConvs.map(({conv, steps}) => {
-    const epOffset = runningEpOffset
-    for (const st of steps) {
-      const tKey = JSON.stringify(st.decisions.map(d => d.call ?? 'STOP'))
-      if (canonicalSig.get(st.inputSignature) === tKey) runningEpOffset++
-    }
-    return {conv, steps, epOffset}
-  })
-
-  const actualWorkers = Math.max(1, Math.min(numWorkers, tasksWithOffsets.length))
+  const actualWorkers = Math.max(1, Math.min(numWorkers, encodedEpisodes.length))
   console.error(
-    `[parity] Replayed ${tasksWithOffsets.length} val convs (${runningEpOffset} episodes, ${pyArchivePreds.length} decisions) in ${((performance.now() - t0) / 1000).toFixed(1)}s; evaluating JS Float32 + WASM across ${actualWorkers} workers...`
+    `[parity] Encoded ${replayedConvs.length} val convs (${encodedEpisodes.length} episodes, ${pyArchivePreds.length} decisions) on single KB in ${((performance.now() - t0) / 1000).toFixed(1)}s; evaluating JS Float32 + WASM across ${actualWorkers} lightweight workers...`
   )
 
-  const canonicalEntries = [...canonicalSig.entries()]
   const workerPromises = []
-
-  // Round-robin stripe conversations across workers so multi-turn conversations balance evenly (~3.5x faster!)
   for (let w = 0; w < actualWorkers; w++) {
-    const slice = tasksWithOffsets.filter((_, idx) => idx % actualWorkers === w)
+    const slice = encodedEpisodes.filter((_, idx) => idx % actualWorkers === w)
     if (!slice.length) continue
     workerPromises.push(
       new Promise((res, rej) => {
@@ -331,13 +327,9 @@ export async function verifyPyJsParity({
           workerData: {
             isParityWorker: true,
             workerId: w,
-            slice,
-            canonicalEntries,
+            episodes: slice,
             archivePath,
-            chunkerPath,
-            wasmPath,
-            csPath,
-            catalogDir
+            wasmPath
           }
         })
         worker.on('message', msg => {
@@ -357,7 +349,7 @@ export async function verifyPyJsParity({
 
   const jsPredsF32 = workerOutputs.flatMap(o => o.jsPredsF32).sort(sortByEpStep)
   const jsPredsWasm = workerOutputs.flatMap(o => o.jsPredsWasm).sort(sortByEpStep)
-  const epCounter = workerOutputs.reduce((s, o) => s + o.episodesDone, 0)
+  const totalEpisodesDone = workerOutputs.reduce((s, o) => s + o.episodesDone, 0)
 
   assert.equal(
     jsPredsF32.length,
@@ -421,7 +413,7 @@ export async function verifyPyJsParity({
   return {
     archivePath,
     decisionsCompared: jsPredsF32.length,
-    episodesCompared: epCounter,
+    episodesCompared: totalEpisodesDone,
     wallSeconds: Number(((performance.now() - t0) / 1000).toFixed(2)),
     float32OpAgreement,
     float32FullDecisionAgreement,
