@@ -162,3 +162,57 @@ node scripts/eval-circuit-dialogue.mjs --runtime scripts/circuit-runtime.mjs --r
 ```
 
 The evaluation switch was recorded in `b24a9e6`. The first three pworker fits were `job-6e9537ac3782`, `job-b7a895c14683`, `job-1315672e3367`. The two complete rollouts were `job-255a62ce8df9` and `job-1e4b7165df44`.
+
+## 7. Reading and execution, 31 December 2026
+
+The published policy remains V6c. None of the following candidates qualifies for publication. Read the [stored conversation reports](https://github.com/ml-circuits-research/nlu-demo/tree/main/benchmarks/webmeet/results/vsallm-dev) and [diversity audit](https://github.com/ml-circuits-research/sop-llm-dataset/blob/main/datasets/common/simulation/batches/vsaLLM/DIVERSITY.md) together. All 605 conversations are known development material. The same fixed scorer checks the last reply after each full session. The Qwen3 and V6c numbers are previous runs with their recorded settings, not simultaneous timing comparisons.
+
+| Policy and change | Correct | Wrong | Declined | Empty |
+|---|---:|---:|---:|---:|
+| R28 first complete rollout | 120 | 399 | 0 | 86 |
+| R29 trained mention links | 117 | 399 | 0 | 89 |
+| R29 composed arithmetic with the expanded source | 119 | 397 | 0 | 89 |
+| R30 calibrated evidence and knowledge lookup | 106 | 193 | 246 | 60 |
+| R31 versioned task values | 110 | 227 | 218 | 50 |
+| R32 learned continuations and collection circuits | 100 | 210 | 247 | 48 |
+| Published V6c | 202 | 89 | 314 | 0 |
+| Qwen3 1.7B Q8 with thinking | 357 | 230 | 0 | 18 |
+
+- R29 recovered deductions on 45 of 55 development graph conversations. Removing deduction still improved the total from 117 to 120. More intermediate facts alone did not help. Adding 1,829 multistep calculations increased exact numerical results on the internal GSM8K split from 8 to 26 of 459. It recovered zero exact programs on 110 unseen shapes. The actor's arithmetic inputs are still trained on the original source.
+- R30 fitted the response choice against actual offers on separate actor-training parents. Specialists may have seen these parents. The policy withheld 18 potentially correct and 13 incorrect answers on 31 declined slot corrections. Direct lookup requires a unique sourced field. The policy lacks many required action and field labels.
+- R31 trained the update arguments separately. Given annotated turns, roles and spans agreed on 4,283 of 6,607 labels. With action selection on, the aligned internal conversations recovered 79 of 122 roles and spans and 24 of 32 replacement links. The 340 unlabelled committed values across the internal tasks are ungraded. On the demo suite, 22 of the 315 distinct versions were cited. The recall candidate set still contains every historical span and allows a prediction without a field reference.
+- R32 induced five SOP programs by enumerating typed expressions over training outcomes. The primitives include set operations, a scan to a fixed point and indexing. The offline expression search cost was nine. Execution does not bound path length by training path length. Only one input relation was available during fitting. A trained conversation decision can now select another action or STOP after a write. Only 106 mixed-turn actor examples reached the fit.
+
+### What the apparently high graph scores hide
+
+On graphs-v1, the specialist got 161 of 161 named problems with typed inputs, compared with 111 for a constant chosen per task. Only five held graph and ordered question structures were new. The full system got 209 of 213 message layouts. It got **13 of 55** graph conversations on vsallm-dev. It chose a direct query on 34 and a delegated goal on 21. Only 12 delegated calls returned a result. The older relation source labels reachability as a direct query, the newer source as a delegated goal. Disconnected graphs have different assumptions across sources. Audit the semantics before adding more examples.
+
+[Controlled structural transfer](https://github.com/ml-circuits-research/nlu-demo/blob/main/benchmarks/webmeet/results/vsallm-dev/vsallm-r32-structural-transfer.json) used no contrast training rows. The diagnostic has 180 problems on 30 different held topologies. Its language donors are from an earlier training partition. All 180 typed problems worked. Full text gave 180 correct with one statement at a time, 178 with statements grouped and the question separate, 180 in reverse statement order, and 127 when everything shared one message. Only 82 of the last 180 had exact supporting facts. Across layouts, 317 of 360 pairs had both answers correct. The final questions have only five coarse forms. These measurements do not establish transfer to free wording.
+
+### Next decisions
+
+1. Separate linguistic scope, action selection and reference binding. The actor can currently choose different methods for the same predicate based on source presentation. Test whether the choice follows the available evidence. Measure statement and question roles independently and preserve original spans.
+2. Audit number representation and provenance. Today articles can be consumed as 1, and equal-valued occurrences share a usage flag. Preserve occurrence identity and natural tokens. Do not replace missing predictions with an answer.
+3. Require a causal comparison before scaling. Hold the source and budget fixed when changing the representation. Compare the same representation on matched contrasts separately. Keep the full development suite and typed-only controls separate. Stop repeating an intervention without a measurable change in the predicted failure mechanism.
+
+### Reproduction
+
+Use pworker in vsaLLM, unique output names, and a --trial first on each fit. Inputs are committed in sop-llm-dataset under datasets/common/simulation/batches/vsaLLM. Earlier runs must use their original revisions. Intermediate weights and raw logs are local under runs. Recorded profiles and predictions live in the corresponding vsallm-rNN.json and compressed files linked above. Earlier runs tracked the runtime entry file and fit commits but did not record the entire evaluator checkout.
+
+```sh
+# R29, actor at 51ee8be and composition at 33f7de7
+node training/fit-dialogue.mjs r29-links-1 --link-references
+node training/fit-composition.mjs r29-compose-base
+node training/fit-composition.mjs r29-compose-expanded --extended
+# R30 at 59c5c72
+node training/fit-dialogue.mjs r30-evidence-1 --solve=r29-compose-expanded
+# R31 update fit at 69ee744 and actor at a11369e
+node training/fit-update-head.mjs r31-updates-1
+node training/fit-dialogue.mjs r31-state-1 --solve=r29-compose-expanded --updates=r31-updates-1
+# R32 typed fit at 1333b7b and actor at 34ee78c
+node training/fit-collections.mjs r32-collection-1
+node training/fit-dialogue.mjs r32-dialogue-1 --solve=r29-compose-expanded --updates=r31-updates-1 --collections=r32-collection-1
+node scripts/eval-circuit-dialogue.mjs --runtime scripts/circuit-runtime.mjs --run runs/r32-dialogue-1 --out runs/r32-eval-1.json
+node scripts/inspect-circuit-state.mjs R32=runs/r32-eval-1.json
+node scripts/inspect-collection-transfer.mjs --run runs/r32-dialogue-1
+```
