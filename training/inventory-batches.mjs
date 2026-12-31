@@ -124,6 +124,14 @@ export const TARGET_BATCHES = Object.freeze([
   }
 ])
 
+// Training only. Keep the default inventory and all validation sources unchanged.
+export const GRAPH_COMPOSITION_BATCH = Object.freeze({
+  name: 'vsallm-graph-composition-v9',
+  tier: 'core',
+  trainFiles: ['authored/train.jsonl'],
+  holdoutFiles: []
+})
+
 const CORE_MINIMAL_ACTS = new Set([
   'greeting',
   'farewell',
@@ -227,6 +235,7 @@ export function classifyConversation(conv, {batchName, relFile}) {
     batchName === 'vsallm-generic-v6' ||
     batchName === 'vsallm-public-train-v7' ||
     batchName === 'vsallm-review19-v8' ||
+    batchName === GRAPH_COMPOSITION_BATCH.name ||
     batchName === 'reasoning185' ||
     batchName === 'reasoning-v9-188' ||
     batchName === 'moved-objects-v53' ||

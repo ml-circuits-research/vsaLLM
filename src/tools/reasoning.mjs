@@ -2147,6 +2147,8 @@ export async function resolveReasonAssertFromClause({
       )
     const groundedViaSingleObjClause =
       !exactDeclClause &&
+      // Sharing an endpoint with another edge is insufficient to replace the source.
+      stripPrefix(resolvedRel, 'rel.') !== 'connected_to' &&
       groundDeclPool.length >= 2 &&
       subjMatchedClauses.length === 0 &&
       objMatchedClauses.length === 1 &&
@@ -2362,7 +2364,7 @@ export async function resolveReasonAssertFromClause({
       })
     }
 
-    if (allReadingClauses.length > 1) {
+    if (stripPrefix(resolvedRel, 'rel.') !== 'connected_to' && allReadingClauses.length > 1) {
       for (const sib of allReadingClauses) {
         if (sib === matchedDeclClause) continue
         if (condSentSet.has(sib.sentIdx ?? 0)) continue
@@ -2436,33 +2438,8 @@ export async function resolveReasonAssertFromClause({
           }
           continue
         }
-        if (sibIsConn) {
-          const toC = sib.complements.find(c => c.marker === 'to' || c.marker === 'with') || sib.complements.at(-1)
-          let weightC = null
-          for (const candC of sib.complements) {
-            if (candC.marker !== 'with') continue
-            const cToks = String(candC.expandedText || candC.text).trim().split(/\s+/).filter(Boolean)
-            const tailN = cToks.length ? parseNumberToken(cToks.at(-1)) : null
-            if (tailN === null) continue
-            const nonClosed = cToks.slice(0, -1).map(x => x.toLowerCase()).filter(x => !CLOSED_CLASS_WORDS.has(x))
-            if (nonClosed.length === 0 || (nonClosed.length === 1 && (!kb?.isMeasureAttributeTerm || await kb.isMeasureAttributeTerm(nonClosed[0])))) {
-              weightC = candC
-              break
-            }
-          }
-          const ep = toC ? cleanConnObj(toC.expandedText || toC.text) : ''
-          if (ep && !/\bconnected\b/i.test(ep)) {
-            siblingAssertions.push({
-              rel: 'rel.connected_to',
-              polarity: sib.negated || sibIsNo ? 'mod.neg' : 'mod.pos',
-              weight: sibIsNo ? 'wt.never' : 'wt.all',
-              subject: sibSubj,
-              object: ep,
-              ...(weightC ? {prop: weightC.expandedText || weightC.text} : {})
-            })
-            resolutions.push({slot: 'sibling_clause', from: '', to: `connected_to(${sibSubj}, ${ep})`, evidence: 'fallback:rest-of-request-sibling-clause'})
-          }
-        } else if (sibIsUniv && extractClauseVerbPhrase(sib)) {
+        if (sibIsConn) continue
+        if (sibIsUniv && extractClauseVerbPhrase(sib)) {
           const sibVp = extractClauseVerbPhrase(sib)
           const sibPol = sib.negated || sibIsNo ? 'mod.neg' : 'mod.pos'
           if (sameTerm(sibSubj, resolvedSubject, cs) && sameTerm(sibVp.vpText, resolvedObject, cs)) {
@@ -3067,11 +3044,7 @@ export async function resolveReasonQueryFromClause({
     }
     // Reject `-er` nominal heads ("the container", "the cleaner") when no `than` complement is present;
     // allow substantive superlatives ("Who is the weakest?", "Who is the best?").
-    const isSuperlativeForm =
-      candWord.endsWith('est') ||
-      candWord.startsWith('most ') ||
-      candWord.startsWith('least ') ||
-      ['best', 'worst', 'furthest', 'farthest'].includes(candWord)
+    const isSuperlativeForm = extractComparativeMorph(candWord)?.superlative
     if (!qThanC && !isSuperlativeForm && qNominalHeadLowSet.has(candWord)) continue
     if (kb?.warmComparativeTerm) await kb.warmComparativeTerm(candWord)
     const ax = lookupComparativeAxis(candWord)

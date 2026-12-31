@@ -42,7 +42,7 @@ const WASM_PATH = resolve(SOPWORLDS_ROOT, 'wireVM-webmeet/models/common/assets/k
 const CS_PATH = resolve(SOPWORLDS_ROOT, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz')
 const V7_VAL_PATH = join(DATASET_ROOT, 'datasets/common/simulation/batches/vsallm-public-train-v7/authored/val.jsonl.gz')
 
-function createRng(seed = 202612319) {
+export function createRng(seed = 202612319) {
   let a = seed >>> 0
   return {
     next() {
@@ -73,7 +73,7 @@ const fiveGrams = s => {
 }
 const sha256File = p => createHash('sha256').update(readFileSync(p)).digest('hex')
 
-function loadForbidden5Grams() {
+export function loadForbidden5Grams({includeReviews = true} = {}) {
   const s = new Set()
   const addStr = t => { for (const g of fiveGrams(t)) s.add(g) }
   const scanJsonl = p => {
@@ -101,13 +101,13 @@ function loadForbidden5Grams() {
   scanJsonl(resolve(ROOT, 'eval/independent-everyday-val.jsonl'))
   scanJsonl(resolve(ROOT, 'eval/independent-public-unfiltered-val.jsonl'))
   scanJsonl(V7_VAL_PATH)
-  for (const rf of [resolve(SOPWORLDS_ROOT, 'opus-review.md'), resolve(SOPWORLDS_ROOT, 'astra-review.md')]) {
+  if (includeReviews) for (const rf of [resolve(SOPWORLDS_ROOT, 'opus-review.md'), resolve(SOPWORLDS_ROOT, 'astra-review.md')]) {
     if (existsSync(rf)) for (const line of readFileSync(rf, 'utf8').split('\n')) addStr(line)
   }
   return s
 }
 
-function hasLeak(turns, forbidden) {
+export function hasLeak(turns, forbidden) {
   for (const t of turns) for (const g of fiveGrams(t.say)) if (forbidden.has(g)) return true
   return false
 }
@@ -176,7 +176,7 @@ function loadRealGivenNames(maxNames = 400) {
   return [...names]
 }
 
-function syntheticName(rng, used) {
+export function syntheticName(rng, used) {
   const onsets = ['B', 'D', 'F', 'G', 'H', 'K', 'L', 'M', 'N', 'P', 'R', 'S', 'T', 'V', 'W', 'Z']
   const vowels = ['a', 'e', 'i', 'o', 'u']
   const codas = ['n', 'l', 'r', 'k', 'm', 's', 't', 'd', '']

@@ -344,7 +344,10 @@ test('Commit 1.5B (3): Mandatory Placeholder-Token Parity Test below Reading acr
     ['No grelp is a vonn. Every tusk is a grelp.', 'Is a tusk a vonn?'],
     (ti, {wm, allVisibleWires}) => {
       if (ti === 0) {
-        return [{type: 'tool.reason-assert', args: {rel: 'rel.is_a', polarity: 'mod.pos', weight: 'wt.all', subject: findLit(allVisibleWires, 'grelp'), object: findLit(allVisibleWires, 'vonn'), prop: 'arg.none'}}]
+        return [
+          {type: 'tool.reason-assert', args: {rel: 'rel.is_a', polarity: 'mod.pos', weight: 'wt.all', subject: findLit(allVisibleWires, 'grelp'), object: findLit(allVisibleWires, 'vonn'), prop: 'arg.none'}},
+          {type: 'tool.reason-assert', args: {rel: 'rel.is_a', polarity: 'mod.pos', weight: 'wt.all', subject: findLit(allVisibleWires, 'tusk'), object: findLit(allVisibleWires, 'grelp'), prop: 'arg.none'}}
+        ]
       }
       const cId = wm.conclusions[0]?.id
       return cId ? [{type: 'tool.reason-render', args: {format: 'rout.explain', verdict: cId, focus: 'arg.none'}}] : []
@@ -362,7 +365,12 @@ test('Commit 1.5B (3): Mandatory Placeholder-Token Parity Test below Reading acr
     ],
     (ti, {wm, allVisibleWires}) => {
       if (ti <= 1) {
-        return [{type: 'tool.reason-assert', args: {rel: 'rel.connected_to', polarity: 'mod.pos', weight: 'wt.all', subject: findLit(allVisibleWires, 'Kessel'), object: findLit(allVisibleWires, 'Dorsk'), prop: 'arg.none'}}]
+        const first = {type: 'tool.reason-assert', args: {rel: 'rel.connected_to', polarity: 'mod.pos', weight: 'wt.all', subject: findLit(allVisibleWires, 'Kessel'), object: findLit(allVisibleWires, 'Dorsk'), prop: 'arg.none'}}
+        if (ti === 0) return [first] // Entity declaration only
+        return [
+          first,
+          {type: 'tool.reason-assert', args: {rel: 'rel.connected_to', polarity: 'mod.pos', weight: 'wt.all', subject: findLit(allVisibleWires, 'Dorsk'), object: findLit(allVisibleWires, 'Ostrow'), prop: 'arg.none'}}
+        ]
       }
       const cId = wm.conclusions[0]?.id
       return cId ? [{type: 'tool.reason-render', args: {format: 'rout.answer', verdict: cId, focus: 'arg.none'}}] : []

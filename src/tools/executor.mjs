@@ -522,7 +522,9 @@ export async function executeSelectedTool(
           if (res.duplicate) anyDuplicate = true
         }
 
+        // Every independent edge needs a separate Decision.
         for (const sib of resolvedAssert.siblingAssertions ?? []) {
+          if (relClean === 'connected_to' || sib.rel === 'rel.connected_to') continue
           const sibRes = applyReasonAssert(rs, sib, {cs: kb?.commonsense, turn: turnIndex})
           rs = sibRes.reason
           if (sibRes.premise) addedPremises.push(sibRes.premise)
@@ -550,7 +552,9 @@ export async function executeSelectedTool(
           items: addedPremises,
           ...(committedDeclaredEntities.length ? {committedDeclaredEntities} : {}),
           ...(committedCompleteDeclaration ? {committedCompleteDeclaration} : {}),
-          ...(committedStorySentences.length ? {committedStorySentences} : {}),
+          // A selected graph edge already has a typed premise. Copying every
+          // sentence into story memory would also store unrelated claims.
+          ...(relClean !== 'connected_to' && committedStorySentences.length ? {committedStorySentences} : {}),
           ...(retractedFactIds.length ? {retractedFactIds} : {}),
           originalHints: {
             rel: call.args?.rel,

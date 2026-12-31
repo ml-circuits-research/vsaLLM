@@ -49,7 +49,7 @@ import {createKnowledgeBase, loadCommonsense} from '../src/kb/index.mjs'
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {COURTESY_PARTICLES, WH_WORDS} from '../src/kb/grammar.mjs'
 import {lemmatiseWord} from '../src/vendor/nlu/morph.mjs'
-import {TARGET_BATCHES, classifyConversation} from './inventory-batches.mjs'
+import {TARGET_BATCHES, GRAPH_COMPOSITION_BATCH, classifyConversation} from './inventory-batches.mjs'
 import mentionTokensList from '../src/vsa/mention-tokens.json' with {type: 'json'}
 
 const lower = s => String(s ?? '').trim().toLowerCase()
@@ -559,7 +559,8 @@ export function verifyReplayedTurnOutcome({
   calls,
   outcomes
 } = {}) {
-  const toolResolutions = outcomes.flatMap(o => (o?.resolutions ?? []).filter(r => !String(r?.evidence ?? '').startsWith('fallback:')))
+  // A fallback resolution can add a premise even with intact argument hints.
+  const toolResolutions = outcomes.flatMap(o => o?.resolutions ?? [])
   const toolCorrected = toolResolutions.length > 0
 
   const stateMutatingTypes = new Set([
@@ -837,6 +838,16 @@ export async function replayConversation(
     }
 
     const readRes = readVisitorMessage(turn.say, reader)
+    if (Array.isArray(turn.partCalls) && turn.partCalls.length > readRes.parts.length) {
+      const reason = 'unallocated-explicit-part-calls'
+      return {
+        ok: false, steps: [], droppedReasons: {[reason]: 1},
+        bindingDetail: {
+          convId: conv.id ?? 'conv', turnIndex, reason,
+          readingParts: readRes.parts.length, targetParts: turn.partCalls.length
+        }
+      }
+    }
     let currentState = {...sessionState, turnIndex}
     let remainingCalls = extractedCalls ? [...extractedCalls] : []
     const turnAllCalls = []
@@ -1657,10 +1668,91 @@ function writeAlignedSections(binPath, metaPath, extraMeta, namedArrays) {
   writeFileSync(metaPath, JSON.stringify({...extraMeta, totalBytes: offset, sections}, null, 2) + '\n')
 }
 
+// The experiment appends three training conversations per graph. Validate the
+// source before applying the ordinary leak, eligibility, limit and diet filters.
+export function parseGraphComposition(raw) {
+  const rows = raw.split('\n').filter(line => line.trim()).map(line => JSON.parse(line))
+  if (!rows.length) throw Error('Empty --graph-composition training file')
+  const variants = new Map()
+  for (const conv of rows) {
+    const match = /^(g9-\d+)-(combined|split|separate)$/.exec(conv?.id)
+    if (!match) throw Error('Invalid --graph-composition conversation ID: ' + conv?.id)
+    if ([conv.split, conv.sourceSplit].some(s => s !== undefined && s !== 'train')) {
+      throw Error('Non-training --graph-composition row: ' + conv.id)
+    }
+    const [, group, variant] = match
+    if (!variants.has(group)) variants.set(group, new Set())
+    const seen = variants.get(group)
+    if (seen.has(variant)) throw Error('Duplicate --graph-composition conversation: ' + conv.id)
+    seen.add(variant)
+  }
+  for (const [group, seen] of variants) {
+    if (seen.size !== 3) throw Error('Incomplete --graph-composition group: ' + group)
+  }
+  return {rows, groups: variants.size, sha256: createHash('sha256').update(raw).digest('hex')}
+}
+
+export function trainingSources(runKind, graphComposition = false) {
+  if (!graphComposition) return TARGET_BATCHES
+  if (runKind !== 'A' && runKind !== 'B') throw Error('--graph-composition requires --run A or B')
+  return [...TARGET_BATCHES, GRAPH_COMPOSITION_BATCH]
+}
+
+export function loadGraphComposition(batchesDir) {
+  const path = join(batchesDir, GRAPH_COMPOSITION_BATCH.name, GRAPH_COMPOSITION_BATCH.trainFiles[0])
+  if (!existsSync(path)) throw Error('Missing --graph-composition training file: ' + path)
+  return parseGraphComposition(readFileSync(path, 'utf8'))
+}
+
+// Match the exact source objects so a different batch with the same ID cannot
+// conceal a missing variant. The optional social cap can reorder conversations.
+export function keepCompositionAtEnd(conversations, composition) {
+  const expected = new Set(composition.rows)
+  const base = []
+  const retained = []
+  for (const conv of conversations) {
+    if (expected.delete(conv)) retained.push(conv)
+    else base.push(conv)
+  }
+  if (expected.size) {
+    const example = expected.values().next().value.id
+    throw Error(`--graph-composition retained ${retained.length}/${composition.rows.length} after filters and --limit, missing ${example}`)
+  }
+  return base.concat(retained)
+}
+
+// Worker offsets are transient. Verify every graph part against the same
+// majority decision as the final shard writer before writing any final shard.
+export function auditCompositionEpisodes(composition, summaries, workerTexts, canonicalSigTarget) {
+  const ids = new Set(composition.rows.map(c => c.id))
+  let conversationsPacked = 0, episodesPacked = 0, decisionsPacked = 0
+  for (const [wi, summary] of summaries.entries()) {
+    for (const {id, start, episodes, decisions} of summary.compositionEpisodes ?? []) {
+      if (!ids.delete(id) || !episodes) throw Error('Unexpected or empty --graph-composition replay: ' + id)
+      for (let ei = start; ei < start + episodes; ei++) {
+        const [sig, target] = workerTexts[wi].signatures[ei]
+        if (canonicalSigTarget.get(sig) !== target) {
+          throw Error(`--graph-composition ${id} would lose part ${ei - start} to a contradictory signature`)
+        }
+      }
+      conversationsPacked++
+      episodesPacked += episodes
+      decisionsPacked += decisions
+    }
+  }
+  if (ids.size) throw Error('Missing --graph-composition replay: ' + ids.values().next().value)
+  return {
+    batch: GRAPH_COMPOSITION_BATCH.name, file: GRAPH_COMPOSITION_BATCH.trainFiles[0],
+    sha256: composition.sha256, groups: composition.groups, conversationsInput: composition.rows.length,
+    conversationsPacked, episodesPacked, decisionsPacked
+  }
+}
+
 // Worker thread implementation: replays an assigned slice of conversations and writes compact binary buffers!
 async function runWorkerShard({
   shardIndex,
   conversations,
+  compositionStart = Infinity,
   outDir,
   chunkerPath,
   wasmPath,
@@ -1734,12 +1826,24 @@ async function runWorkerShard({
   const localTexts = []
   const localTextCounts = []
   const dropped = {}
+  const compositionEpisodes = []
   let conversationsOk = 0
 
-  for (const conv of conversations) {
+  for (const [index, conv] of conversations.entries()) {
     const res = await replayConversation(conv, {config, reader, kb, featureHelper: helper})
     for (const [k, n] of Object.entries(res.droppedReasons)) {
       dropped[k] = (dropped[k] ?? 0) + n
+    }
+    if (index >= compositionStart) {
+      if (!res.ok || !res.steps.length || res.steps.some(step => step.unsupervisedSetupFallback)) {
+        const reason = Object.keys(res.droppedReasons).join(', ') || 'unsupervised or empty part'
+        catalog.close()
+        throw Error(`--graph-composition replay failed for ${conv.id}: ${reason}`)
+      }
+      compositionEpisodes.push({
+        id: conv.id, start: epWorldCounts.length, episodes: res.steps.length,
+        decisions: res.steps.reduce((sum, step) => sum + step.decisions.length, 0)
+      })
     }
     if (!res.ok) continue
     conversationsOk++
@@ -1819,6 +1923,7 @@ async function runWorkerShard({
     shardIndex,
     conversationsInput: conversations.length,
     conversationsOk,
+    ...(compositionEpisodes.length ? {compositionEpisodes} : {}),
     episodesRaw: epWorldCounts.length,
     decisionsRaw: decisionsFlat.length / decStride,
     dropped
@@ -1848,6 +1953,7 @@ export async function packConversationsToBinaryShards(
     outDir,
     numWorkers = 10,
     existingVocab = null,
+    graphComposition = null,
     maxVocab = 16384,
     chunkerPath,
     wasmPath,
@@ -1855,6 +1961,7 @@ export async function packConversationsToBinaryShards(
     catalogDir
   }
 ) {
+  if (graphComposition) conversations = keepCompositionAtEnd(conversations, graphComposition)
   rmSync(outDir, {recursive: true, force: true})
   mkdirSync(outDir, {recursive: true})
 
@@ -1875,6 +1982,7 @@ export async function packConversationsToBinaryShards(
             kind: 'replay-shard',
             shardIndex: w,
             conversations: slice,
+            ...(graphComposition ? {compositionStart: conversations.length - graphComposition.rows.length - w * sliceSize} : {}),
             outDir,
             chunkerPath,
             wasmPath,
@@ -1924,6 +2032,9 @@ export async function packConversationsToBinaryShards(
     canonicalSigTarget.set(sig, bestKey)
   }
 
+  const compositionAudit = graphComposition
+    ? auditCompositionEpisodes(graphComposition, workerSummaries, workerTextsMeta, canonicalSigTarget)
+    : null
   const globalTextMap = new Map()
   const globalTexts = []
   const globalTextFreq = new Map()
@@ -2336,6 +2447,7 @@ export async function packConversationsToBinaryShards(
     },
     conversationsInput: conversations.length,
     conversationsPacked: conversationsOk,
+    ...(compositionAudit ? {graphComposition: compositionAudit} : {}),
     episodesPacked: totalEpisodesPacked,
     decisionsPacked: totalDecisionsPacked,
     uniqueTexts: globalTexts.length,
@@ -2782,7 +2894,15 @@ export async function packPreferencesToBinaryShards(
   return prefManifest
 }
 
-// CLI entry point: `node training/replay-and-pack.mjs --run A|B [--workers 10] [--limit N] [--pref-jsonl PATH] [--out runs/pack-runA]`
+function* readTrainingRows(path) {
+  if (!existsSync(path)) return
+  const raw = path.endsWith('.gz') ? gunzipSync(readFileSync(path)).toString('utf8') : readFileSync(path, 'utf8')
+  for (const line of raw.split('\n')) {
+    if (line.trim()) yield JSON.parse(line)
+  }
+}
+
+// CLI entry point: `node training/replay-and-pack.mjs --run A|B [--graph-composition] [--workers 10] [--limit N] [--pref-jsonl PATH] [--out runs/pack-runA]`
 if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2)
   const opt = (flag, def) => {
@@ -2795,12 +2915,17 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
     throw new Error('--step-wm-refresh true is not enabled on vsaLLM main (use exp/agentic-wm-runc worktree)')
   }
   const prefJsonl = opt('--pref-jsonl', '')
+  if (args.includes('--pref-jsonl') && (!prefJsonl || !existsSync(resolve(prefJsonl)) ||
+      !readFileSync(resolve(prefJsonl), 'utf8').trim())) {
+    throw Error('Expected a nonempty preference file for --pref-jsonl')
+  }
   const limit = Number(opt('--limit', '0')) || Infinity
   const numWorkers = Number(opt('--workers', '10')) || 10
   const withHoldout = opt('--with-holdout', 'true') !== 'false'
   const maxSocialShareRaw = opt('--max-social-share', '')
   const maxSocialShare = maxSocialShareRaw ? Number(maxSocialShareRaw) : null
-  const outDir = resolve(opt('--out', resolve(import.meta.dirname, `../runs/pack-run${runKind}`)))
+  const withComposition = args.includes('--graph-composition')
+  const outDir = resolve(opt('--out', resolve(import.meta.dirname, `../runs/pack-run${runKind}${withComposition ? '-graph-composition' : ''}`)))
   const datasetRoot = resolve(opt('--dataset', resolve(import.meta.dirname, '../../sop-llm-dataset')))
   const chunkerPath = resolve(
     opt('--chunker', resolve(import.meta.dirname, '../../wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz'))
@@ -2816,6 +2941,8 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
   )
   const catalogDir = join(datasetRoot, 'worlds/common/catalog')
   const batchesDir = join(datasetRoot, 'datasets/common/simulation/batches')
+  const trainingBatches = trainingSources(runKind, withComposition)
+  const composition = withComposition ? loadGraphComposition(batchesDir) : null
 
   if (!existsSync(chunkerPath)) {
     throw Error(`Missing required syntacticChunker file at ${chunkerPath} — refusing to pack without chunker-i8.sc.gz`)
@@ -2995,18 +3122,14 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
   let holdoutLeaksExcluded = 0
   let benchmarkLeaksExcluded = 0
   let proposal4LeaksExcluded = 0
-  for (const spec of TARGET_BATCHES) {
+  for (const spec of trainingBatches) {
     for (const relFile of spec.trainFiles) {
       if (rawCandidates.length >= limit) break
       const p = join(batchesDir, spec.name, relFile)
-      if (!existsSync(p)) continue
-      const raw = p.endsWith('.gz') ? gunzipSync(readFileSync(p)).toString('utf8') : readFileSync(p, 'utf8')
+      const rows = spec === GRAPH_COMPOSITION_BATCH ? composition.rows : readTrainingRows(p)
       let rowIdx = 0
-      for (const line of raw.split('\n')) {
-        if (rawCandidates.length >= limit) break
-        if (!line.trim()) continue
+      for (const conv of rows) {
         rowIdx++
-        const conv = JSON.parse(line)
         const keyId = `${spec.name}:${conv.id ?? rowIdx}`
         if (holdoutIds.has(keyId)) {
           holdoutLeaksExcluded++
@@ -3046,6 +3169,7 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
         if (!cls.usable) continue
         if (runKind === 'A' && !cls.inRunA) continue
         rawCandidates.push({conv, batchName: spec.name, relFile})
+        if (rawCandidates.length >= limit) break
       }
     }
   }
@@ -3090,6 +3214,7 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
   const trainPacked = await packConversationsToBinaryShards(filteredTrain, {
     outDir,
     numWorkers,
+    graphComposition: composition,
     chunkerPath,
     wasmPath,
     csPath,
@@ -3137,7 +3262,7 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
   }
 
   let preferencesSummary = null
-  if (prefJsonl && existsSync(resolve(prefJsonl))) {
+  if (prefJsonl) {
     const rawPrefs = readFileSync(resolve(prefJsonl), 'utf8')
       .split('\n')
       .filter(l => l.trim())
@@ -3155,6 +3280,7 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
       }
       return true
     })
+    if (!cleanPrefs.length) throw Error('No preference records survived the overlap checks')
     preferencesSummary = await packPreferencesToBinaryShards(cleanPrefs, {
       outDir: join(outDir, 'prefs'),
       vocab: trainPacked.vocab,
@@ -3164,6 +3290,8 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
       csPath,
       catalogDir
     })
+    if (!preferencesSummary?.preferencesPacked) throw Error('No preference records survived replay')
+    preferencesSummary.sourceSha256 = createHash('sha256').update(readFileSync(resolve(prefJsonl))).digest('hex')
   }
 
   const turnMixPct = Object.fromEntries(
@@ -3189,6 +3317,7 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
     duplicateWmNothings: trainPacked.duplicateWmNothings,
     rawEligibleConversations: rawCandidates.length,
     keptConversationsByBatch: keptByBatch,
+    ...(trainPacked.graphComposition ? {graphComposition: trainPacked.graphComposition} : {}),
     dietDrops,
     leakExclusionsBeforePack: {
       holdoutLeaksExcluded,
