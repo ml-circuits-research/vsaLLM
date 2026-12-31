@@ -10,6 +10,7 @@ import {SOPWORLDS_ROOT} from '../scripts/workspace-root.mjs'
 import {wordsOf} from '../src/vendor/nlu/reader-input.mjs'
 import {parseNumberToken} from '../src/kb/units.mjs'
 import {arithmeticTarget} from '../src/vsa/arithmetic-circuits.mjs'
+import {graphShapes} from './inspect-graph-diversity.mjs'
 
 const key = JSON.stringify
 const words = s => wordsOf(String(s)).map(w=>w.text.normalize('NFKC').toLowerCase())
@@ -31,6 +32,10 @@ function measure(row) {
   if (row.expression) {
     structure = arithmeticTarget(row.expression).id
     answer = row.result
+  } else if (row.edges && row.goal) {
+    for (const e of row.edges) names.push(words(e.subject),words(e.object))
+    structure=[row.goal.rel,graphShapes(row).query]
+    answer=row.answer
   } else if (row.premises) {
     const referents = new Map()
     function id(s) {
