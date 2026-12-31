@@ -1018,6 +1018,7 @@ export async function runJsMiniBrainBestOfKTurn({
   let bestScore = null
   let bestProg = null
   let candidatesEvaluated = 0
+  const candidatePrograms = []
   let visibleExamplesCount = Array.isArray(examples) ? examples.length : 0
 
   for (let k = 0; k < totalK; k++) {
@@ -1053,6 +1054,9 @@ export async function runJsMiniBrainBestOfKTurn({
       candRes.exchange.finalProgram ??
       candRes.exchange.firstCompleteProgram ??
       candRes.sessionState.program
+    if (candProg && findUnfilledHoles(candProg).length === 0 && (candProg.functions?.length ?? 0) > 0) {
+      candidatePrograms.push(cloneProgramGraph(candProg))
+    }
     const candScore = scoreCandidateOnVisibleExamples(candProg, activeExamples)
 
     if (isBetterCandidate(candScore, candRes, bestScore, bestTurnRes)) {
@@ -1122,6 +1126,9 @@ export async function runJsMiniBrainBestOfKTurn({
         repRes.exchange.finalProgram ??
         repRes.exchange.firstCompleteProgram ??
         repRes.sessionState.program
+      if (repProg && findUnfilledHoles(repProg).length === 0 && (repProg.functions?.length ?? 0) > 0) {
+        candidatePrograms.push(cloneProgramGraph(repProg))
+      }
       const repScore = scoreCandidateOnVisibleExamples(repProg, repairExamples)
 
       if (isBetterCandidate(repScore, repRes, bestScore, bestTurnRes)) {
@@ -1151,7 +1158,9 @@ export async function runJsMiniBrainBestOfKTurn({
   const updatedExchange = {
     ...bestTurnRes.exchange,
     elapsedMs: totalElapsedMs,
-    searchStats
+    searchStats,
+    // Read-only candidate list for offline oracle@K vs selected@K diagnostics (never influences selection).
+    candidatePrograms
   }
   return {
     ...bestTurnRes,

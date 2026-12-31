@@ -314,6 +314,8 @@ export async function evaluateSingleArchive({
   const taskTraces = []
   let autonomousFixesDuringConstruction = 0
   let regressionsDuringConstruction = 0
+  let oracleAnyCandidatePassedAll = 0
+  let selectedPassedAllFromSearch = 0
 
   for (const task of devTasks) {
     const visExamples = withExamples ? task.visibleExamples : []
@@ -365,6 +367,12 @@ export async function evaluateSingleArchive({
           ex.finalProgram || ex.finalInstrumentedCode || ex.finalCode,
           task.allTests
         )
+    if (finalAnyScore.passedAll) selectedPassedAllFromSearch++
+    const candProgs = Array.isArray(ex.candidatePrograms) ? ex.candidatePrograms : []
+    const oracleHit =
+      finalAnyScore.passedAll ||
+      candProgs.some(cp => scoreExportedJsOffline(cp, task.allTests).passedAll)
+    if (oracleHit) oracleAnyCandidatePassedAll++
     if (firstScore.previewNativeParity === false || finalAnyScore.previewNativeParity === false) {
       previewNativeDisagreements++
     }
@@ -408,6 +416,12 @@ export async function evaluateSingleArchive({
   let repairAnyPassAll = 0
   let repairPassVisible = 0
   let repairRanChecksFirst = 0
+  let repairWithHiddenTotal = 0
+  let repairWithHiddenSubmittedPass = 0
+  let repairWithHiddenAnyPass = 0
+  let repairVisibleOnlyTotal = 0
+  let repairVisibleOnlySubmittedPass = 0
+  let repairOracleAnyPassedAll = 0
   const repairByKind = {}
 
   for (const repEp of devRepairEpisodes) {
@@ -417,17 +431,30 @@ export async function evaluateSingleArchive({
     if (!repairByKind[kindKey]) repairByKind[kindKey] = {total: 0, repairedPassAll: 0}
     repairByKind[kindKey].total++
 
+    // Astra Review 18 §5: Strictly clear `examples` and `lastCheck` from `prep.state` when `withExamples === false`
+    // so `loop.mjs` cannot recover visible examples or stale check feedback from `sessionState`!
+    const repairInitState = withExamples
+      ? prep.state
+      : {
+          ...prep.state,
+          examples: [],
+          program: {
+            ...prep.state.program,
+            lastCheck: null
+          }
+        }
+
     const turnRes = await runJsMiniBrainTurn({
       text: repEp.prompt,
       examples: withExamples ? repEp.visibleExamples : [],
-      sessionState: prep.state,
+      sessionState: repairInitState,
       history: [],
       policy,
       reader,
       codeKb: activeKb,
       config,
       enableDeduction: withCodeKb,
-      maxDecisions: 24,
+      maxDecisions: Math.min(24, maxDecisions),
       numCandidates,
       maxRepairRounds,
       samplingConfig
@@ -440,7 +467,9 @@ export async function evaluateSingleArchive({
     const firstCall = ex.decisions.find(d => d.call)?.call
     if (firstCall?.type === 'tool.js-run-checks') repairRanChecksFirst++
 
-    const parentTests = allTestsByParentId.get(repEp.parentId) ?? repEp.visibleExamples ?? []
+    const hasParent = Boolean(repEp.parentId && allTestsByParentId.has(repEp.parentId))
+    const parentTests = hasParent ? allTestsByParentId.get(repEp.parentId) : repEp.visibleExamples ?? []
+    const hasHiddenTests = hasParent && parentTests.length > (repEp.visibleExamples?.length ?? 0)
     const subCode = turnRes.sessionState.submittedCode || ''
     const subTarget =
       turnRes.sessionState.submittedProgram ||
@@ -452,6 +481,10 @@ export async function evaluateSingleArchive({
     const subScore = scoreExportedJsOffline(subTarget, parentTests)
     const anyScore = subCode ? subScore : scoreExportedJsOffline(anyTarget, parentTests)
     const visScore = scoreExportedJsOffline(anyTarget, repEp.visibleExamples ?? [])
+    const repCandProgs = Array.isArray(ex.candidatePrograms) ? ex.candidatePrograms : []
+    if (anyScore.passedAll || repCandProgs.some(cp => scoreExportedJsOffline(cp, parentTests).passedAll)) {
+      repairOracleAnyPassedAll++
+    }
 
     if (subScore.previewNativeParity === false || anyScore.previewNativeParity === false) {
       previewNativeDisagreements++
@@ -464,6 +497,14 @@ export async function evaluateSingleArchive({
     if (subScore.passedAll) {
       repairSubmittedPassAll++
       repairByKind[kindKey].repairedPassAll++
+    }
+    if (hasHiddenTests) {
+      repairWithHiddenTotal++
+      if (subScore.passedAll) repairWithHiddenSubmittedPass++
+      if (anyScore.passedAll) repairWithHiddenAnyPass++
+    } else {
+      repairVisibleOnlyTotal++
+      if (subScore.passedAll) repairVisibleOnlySubmittedPass++
     }
   }
 
@@ -528,7 +569,30 @@ export async function evaluateSingleArchive({
       repairedAndSubmittedPassAllTestsPct: pct(repairSubmittedPassAll, devRepairEpisodes.length),
       repairedAnyCompletePassAllTestsCount: repairAnyPassAll,
       repairedAnyCompletePassAllTestsPct: pct(repairAnyPassAll, devRepairEpisodes.length),
+      oracleAnyCandidatePassedAllTestsCount: repairOracleAnyPassedAll,
+      oracleAnyCandidatePassedAllTestsPct: pct(repairOracleAnyPassedAll, devRepairEpisodes.length),
+      withHiddenTests: {
+        episodesTotal: repairWithHiddenTotal,
+        submittedPassAllCount: repairWithHiddenSubmittedPass,
+        submittedPassAllPct: pct(repairWithHiddenSubmittedPass, repairWithHiddenTotal),
+        anyCompletePassAllCount: repairWithHiddenAnyPass,
+        anyCompletePassAllPct: pct(repairWithHiddenAnyPass, repairWithHiddenTotal)
+      },
+      visibleOnlyNoHiddenTests: {
+        episodesTotal: repairVisibleOnlyTotal,
+        submittedPassAllCount: repairVisibleOnlySubmittedPass,
+        submittedPassAllPct: pct(repairVisibleOnlySubmittedPass, repairVisibleOnlyTotal)
+      },
       byMutationKind: repairByKind
+    },
+    searchOracleVsSelected: {
+      numCandidates,
+      maxRepairRounds,
+      maxDecisionsPerAttempt: maxDecisions,
+      synthesisOracleAnyPassedAllCount: oracleAnyCandidatePassedAll,
+      synthesisOracleAnyPassedAllPct: pct(oracleAnyCandidatePassedAll, implTotal),
+      synthesisSelectedPassedAllCount: selectedPassedAllFromSearch,
+      synthesisSelectedPassedAllPct: pct(selectedPassedAllFromSearch, implTotal)
     },
     failureBreakdown: failureCounts,
     decisionsPerTask: summarizeCounts(decisionsPerTask),
