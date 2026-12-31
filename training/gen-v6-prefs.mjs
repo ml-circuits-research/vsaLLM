@@ -343,6 +343,8 @@ export async function generateV6Prefs({
   let socialCount = 0
   let recallSlotCount = 0
   let qNoAckCount = 0
+  let qNoAckReasonQueryCount = 0
+  const minQNoAckReasonQuery = Math.floor(wantQuestionNoAck * 0.35)
   let nonCommCount = 0
   let kbWrongFieldCount = 0
   const maxAtLocSetup = Math.floor(wantSetupPerKind * 0.20)
@@ -387,13 +389,17 @@ export async function generateV6Prefs({
       const allUtts = turns.map(t => String(t?.say ?? ''))
       if (hasLeak(allUtts, leakIdx)) continue
 
-      // 1A. Genuine social turn (`Turn 0` only, pure social acts, strict farewell grammar check)
+      // 1A. Genuine social turn (`Turn 0` only, pure social acts, strict farewell grammar check;
+      //     exclude smalltalk sentences mentioning diagram/graph/node terms so `reason-assert` is never penalized on them!)
       if (socialCount < wantSocial && src.role !== 'setup_and_q') {
         const t0 = turns[0]
         const say0 = String(t0?.say ?? '').trim()
+        const toks0 = new Set(normText(say0).split(' '))
+        const mentionsGraphDomain = ['diagram', 'diagrams', 'node', 'nodes', 'graph', 'graphs', 'edge', 'edges', 'layout', 'board'].some(w => toks0.has(w))
         const ext0 = extractAnyTurnCalls(t0)
         if (
           say0 &&
+          !mentionsGraphDomain &&
           ext0.ok &&
           ext0.calls.length === 1 &&
           ext0.calls[0].type === 'tool.dialog-say' &&
@@ -582,7 +588,16 @@ export async function generateV6Prefs({
           }
 
           // 3. Question never answered with `dialog-say(act.interest | act.plain | act.musing)` (`Opus §3.2`)
-          if (wantThisQAck && proj.isQuestion && ['tool.session-recall', 'tool.reason-query', 'tool.knowledge-find'].includes(chosen0.type)) {
+          //    Reserve >= 35% quota for `tool.reason-query` so graph/logic/comparative queries are represented in `chosen`.
+          const qAckOtherFull =
+            chosen0.type !== 'tool.reason-query' &&
+            qNoAckCount - qNoAckReasonQueryCount >= wantQuestionNoAck - minQNoAckReasonQuery
+          if (
+            wantThisQAck &&
+            proj.isQuestion &&
+            ['tool.session-recall', 'tool.reason-query', 'tool.knowledge-find'].includes(chosen0.type) &&
+            !qAckOtherFull
+          ) {
             const badAct = rng.pick(['act.interest', 'act.plain', 'act.musing'])
             if (addPref({
               id: `pref-qnoack-${qNoAckCount + 1}`,
@@ -597,6 +612,7 @@ export async function generateV6Prefs({
               value_target: 1.0
             })) {
               qNoAckCount++
+              if (chosen0.type === 'tool.reason-query') qNoAckReasonQueryCount++
               tookQAck = true
             }
           }

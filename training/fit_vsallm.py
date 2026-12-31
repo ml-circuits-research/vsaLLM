@@ -1502,6 +1502,7 @@ def fit_from_shards(
         seen_n = 0
         pref_batches = []
         pref_cursor = 0
+        pref_stride = 1
         if pref_ds is not None and len(pref_ds) > 0 and (pref_weight > 0.0 or enable_value_head):
             pref_bsz = max(8, min(len(pref_ds), batch_size // 2))
             p_perm = rng.permutation(len(pref_ds))
@@ -1511,8 +1512,10 @@ def fit_from_shards(
             if is_trial and ep_num == 1:
                 p_by_cost = sorted(pref_batches, key=lambda b: int(pref_ds.index[b, 2].max()), reverse=True)
                 pref_batches = p_by_cost[:min(5, len(p_by_cost))] + pref_batches
+            else:
+                pref_stride = max(1, len(batches) // max(1, len(pref_batches)))
 
-        for b_idx in batches:
+        for step_in_ep, b_idx in enumerate(batches):
             if max_steps > 0 and global_step >= max_steps:
                 break
 
@@ -1538,8 +1541,9 @@ def fit_from_shards(
             step_pref_acc_val = 0.0
             step_pref_gap_val = 0.0
             step_pref_val_loss = 0.0
-            if pref_batches:
-                p_idx = pref_batches[pref_cursor % len(pref_batches)]
+            # Run preference batches at most 1x per SFT epoch (never modulo-cycle 50x/epoch -> 380 epochs!).
+            if pref_batches and (step_in_ep % pref_stride == 0) and (pref_cursor < len(pref_batches)):
+                p_idx = pref_batches[pref_cursor]
                 pref_cursor += 1
                 p_batch = pref_ds.collate_batch(p_idx, const_bundles_gpu, device)
                 with amp_ctx():
@@ -2397,8 +2401,24 @@ def main():
         menu = meta['menu']
         wires = meta['wires']
         const_cells = meta.get('constCells', [])
-        roles = [seed_of('r' + json.dumps([*w, 0], separators=(',', ':'))) for w in wires]
+        with zipfile.ZipFile(args.eval_archive_only, 'r') as zf:
+            arch_man = json.loads(zf.read('manifest.json'))
+        arch_wires = arch_man.get('wires') or wires
+        roles = [seed_of('r' + json.dumps([*w, 0], separators=(',', ':'))) for w in arch_wires]
         val_ds = BinaryShardDataset(args.shards_dir / 'holdout', menu, const_cells)
+        if arch_wires != wires:
+            arch_idx_map = {tuple(w): i + 1 for i, w in enumerate(arch_wires)}
+            lut = np.zeros(len(wires) + 1, dtype=np.int64)
+            for i, w in enumerate(wires):
+                lut[i + 1] = arch_idx_map.get(tuple(w), 0)
+            if len(val_ds.const_edges) > 0:
+                ce = val_ds.const_edges.copy()
+                ce[:, 2] = lut[ce[:, 2]]
+                val_ds.const_edges = ce
+            for sh in val_ds.shards:
+                se = sh['edges'].copy()
+                se[:, 1] = lut[se[:, 1]].astype(se.dtype)
+                sh['edges'] = se
         const_bundles_gpu = bundle_pairs_on_device(
             int(menu['constants']),
             torch.from_numpy(val_ds.const_pair_cell_idx).to(device),
