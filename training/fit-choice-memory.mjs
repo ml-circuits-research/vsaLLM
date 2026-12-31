@@ -15,7 +15,7 @@ export function fitChoices(rows, {seed = 731, passes = 8, rate = 0.12,
   const weights = new Float32Array(width * blocks)
   const squares = new Float32Array(weights.length)
   const model = {blocks, width, weights}
-  const samples = rows.map(({alternatives, targets}) => {
+  const samples = Array.from(rows, ({alternatives, targets}) => {
     assert(targets.length && targets.every(t => t >= 0 && t < alternatives.length))
     return {vectors: alternatives.map(features => encodeChoice(features, model)), targets: new Set(targets)}
   })

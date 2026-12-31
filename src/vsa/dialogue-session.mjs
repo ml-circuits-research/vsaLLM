@@ -1,0 +1,79 @@
+// No raw language, supervision or case identifiers outside the reader.
+// All content decisions on this path belong to one of the three fitted models.
+import {frame, intentChoices, recallChoices, responseChoices} from './dialogue-choices.mjs'
+import {ground} from './relation-grounding.mjs'
+import {choose} from './choice-memory.mjs'
+import {derive,goalView,solveArithmetic} from './specialists.mjs'
+
+export function composeGoal(readings) {
+  const chunks = [], words = []
+  for (const {chunks:parts,words:terms} of readings) {
+    const shift = words.length
+    for (const c of parts) chunks.push({...c,first:c.first+shift,last:c.last+shift})
+    words.push(...terms)
+  }
+  return goalView({words,chunks})
+}
+
+function decide(model,trace,slot,menu) {
+  const choice = choose(model,menu.alternatives)
+  const selected = menu.candidates[choice.best]
+  trace.push({origin:'vsaLLM',slot,candidates:menu.candidates,...choice,selected})
+  return selected
+}
+
+export function dialogueSession({reader,conversation,deduction,procedural,identity}) {
+  const history = [], sessionState = {facts:[],consequences:[]}
+  const {model,library} = conversation
+  return {
+    turn(text) {
+      const current = frame(reader.read(text))
+      const trace = {identity,decisions:[],turn:history.length}
+      const action = decide(model,trace.decisions,'action',intentChoices(history,current))
+      const evidence = {}
+      if (action === 'recall') {
+        const first = decide(model,trace.decisions,'start',recallChoices(history,current))
+        const last = first && decide(model,trace.decisions,'end',recallChoices(history,current,first))
+        if (last) evidence.value = history[first.turn].reading.resolve(first.index,last.index)
+      }
+      if (action === 'solve' || action === 'solveHistory') {
+        const readings = action === 'solve' ? [current] : [...history.map(t=>t.reading),current]
+        const goal = composeGoal(readings)
+        const result = solveArithmetic(procedural,goal)
+        trace.goal = {origin:'vsaLLM',scope:action,amounts:goal.amounts}
+        trace.solution = {origin:'proceduralVSA',...result}
+        evidence.value = result.result
+      }
+      if (action === 'assert' || action === 'query') {
+        const parsed = ground(model,library,current,action)
+        trace.grounding = {origin:'vsaLLM',...parsed}
+        if (action === 'assert' && parsed.facts.length) {
+          // Monotone premises only in this pilot. Distinct observations keep
+          // distinct source references. A derivation never becomes a premise.
+          const before = sessionState.facts.length
+          for (const fact of parsed.facts) sessionState.facts.push({...fact,version:sessionState.facts.length+1,
+            scope:'session',turn:history.length})
+          trace.appended = [before,sessionState.facts.length]
+          if (deduction) {
+            const result = derive(deduction,sessionState.facts)
+            sessionState.consequences = result.derived
+            trace.derivation = {origin:'deductionVSA',...result}
+          }
+        }
+        if (action === 'query') {
+          evidence.query = parsed.facts[0]
+          evidence.facts = sessionState.facts
+          evidence.derived = sessionState.consequences.map(d=>d.result)
+        }
+      }
+      const response = action === 'stop' ? action :
+        decide(model,trace.decisions,'finish',responseChoices(action,evidence))
+      // Terminal actions end this exchange. No repair, second attempt or
+      // unselected reply is substituted when a requested value is missing.
+      const reply = response === 'stop' ? '' : response === 'answer' ? String(evidence.value) : response
+      trace.response = response
+      history.push({reading:current,reply})
+      return {reply,trace}
+    }
+  }
+}

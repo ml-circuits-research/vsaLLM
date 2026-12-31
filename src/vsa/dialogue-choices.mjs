@@ -1,0 +1,96 @@
+// One learned conversation policy. A menu describes legal continuations,
+// never which words to look for. Only Reading supplies linguistic information.
+import {goalView} from './specialists.mjs'
+import {shapeOf} from '../vendor/nlu/chunker.mjs'
+
+const bind = (role,keys) => keys.map(k=>[role,k])
+function menu(role,actions,keys) {
+  return {candidates:actions,alternatives:actions.map(action=>bind(role+'/'+action,keys))}
+}
+
+export function frame(reading) {
+  const {words,chunks,gaps} = reading
+  const {tokens,amounts} = goalView(reading)
+  const slots = new Array(words.length)
+  for (const chunk of chunks) slots.fill(chunk,chunk.first,chunk.last+1)
+  return {words,chunks,gaps,tokens,amounts,slots,
+    resolve:(first,last)=>words.slice(first,last+1).join(' ')}
+}
+
+export function intentChoices(history,current) {
+  const {tokens,amounts,slots,gaps} = current
+  const past = history.flatMap(t=>t.reading.tokens)
+  const keys = new Set(['bias','first='+!past.length,'now='+amounts.length,
+    'given='+history.reduce((n,t)=>n+t.reading.amounts.length,0),'end='+gaps.at(-1)])
+  for (const token of past) keys.add('prior='+token)
+  for (const [i,token] of tokens.entries()) {
+    const c = slots[i]
+    keys.add('word='+token)
+    keys.add('at='+i+'/'+token)
+    keys.add('pair='+tokens[i-1]+'/'+token)
+    keys.add('class='+[c?.kind,c?.role,c?.form,c?.marker,c?.negated].join('/'))
+    keys.add('repeat='+past.includes(token)+'/'+token)
+  }
+  const actions = ['stop','assert','query']
+  if (past.length) actions.push('recall','solveHistory')
+  actions.push('solve')
+  return menu('act',actions,[...keys])
+}
+
+// Candidate references are generated uniformly from the exchange record.
+// The start and end are chosen separately. A span cannot cross a turn.
+export function recallChoices(history,current,anchor=null) {
+  const candidates = [null], role = anchor ? 'finish' : 'start'
+  const alternatives = [[[role,'none']]]
+  const request = new Set(current.tokens)
+  for (const [turn,t] of history.entries()) {
+    if (anchor && anchor.turn !== turn) continue
+    const {words,tokens,slots} = t.reading
+    const age = history.length-turn
+    const matches = tokens.map(w=>request.has(w))
+    const count = matches.filter(Boolean).length
+    for (let i=anchor?.index ?? 0; i<words.length; i++) {
+      const c = slots[i]
+      const from = anchor?.index ?? i
+      const features = ['word='+tokens[i], 'shape='+shapeOf(words[i]), 'age='+age,
+        'before='+tokens[i-1], 'after='+tokens[i+1], 'first='+i, 'last='+(words.length-i),
+        'role='+c?.role, 'kind='+c?.kind, 'marker='+c?.marker, 'fromEnd='+(c?.last-i),
+        'fromStart='+(i-c?.first), 'matches='+count, 'inQuestion='+matches[i],
+        'boundary='+(i===c?.last)+'/'+(i===c?.first), 'length='+(i-from+1)]
+      if (anchor) {
+        features.push('chunk='+(c===slots[from]),'size='+(c?.last-from),
+          'start='+tokens[from]+'/'+(i-from),'left='+tokens[from-1]+'/'+(i-from))
+      } else {
+        for (const w of request) {
+          features.push('cue='+w+'/'+tokens[i-1], 'position='+w+'/'+age, 'type='+w+'/'+shapeOf(words[i]))
+        }
+        for (let j=0;j<tokens.length;j++) if (matches[j]) features.push('shared='+(i-j))
+      }
+      candidates.push({turn,index:i})
+      alternatives.push(bind(role,features))
+    }
+  }
+  return {candidates,alternatives}
+}
+
+// Typed equality is a feature. The model can decline a reading, including
+// one that shares participants with an assertion but reverses their roles.
+export function responseChoices(action,{query,facts=[],derived=[],value}={}) {
+  const keys = new Set(['bias','after='+action,'available='+(value!=null),'question='+query?.rel])
+  if (query) {
+    for (const [source,rows] of [['direct',facts],['derived',derived]]) {
+      for (const f of rows) {
+        const pattern = ['rel','subject','object','prop'].map(k=>+(f[k]===query[k])).join('')
+        const reverse = +(f.subject===query.object && f.object===query.subject)
+        keys.add(source+'='+pattern+'/'+reverse)
+        keys.add(query.rel+'='+pattern+'/'+reverse)
+        keys.add('sign='+pattern+'/'+f.polarity)
+        keys.add('pair='+f.rel+'/'+query.rel+'/'+pattern)
+      }
+    }
+  }
+  const legal = ['stop','unknown']
+  if (query) legal.push('yes','no')
+  if (value!=null) legal.push('answer')
+  return menu('response',legal,[...keys])
+}
