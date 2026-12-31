@@ -16,6 +16,8 @@ See [HANDOFF-STATE-2026-12-31.md](HANDOFF-STATE-2026-12-31.md) for current SHAs,
 ---
 
 ## 2. `jsMiniBrain` Next-Stage Synthesis & World-Modeling Upgrades
+- [ ] **Subproblem decomposition with intermediate testable examples + per-subproblem local repair (owner direction, 2026-12-31):**
+  - Instead of generating a 35–40-node program blind before running the final test, split each task into 3–4 small helper functions (5–8 steps each), attach intermediate input→output examples in `workingMemory`, verify and locally repair each helper on the spot (operating in the **`87%–90%`** local-repair regime where execution feedback works), and freeze verified helpers in `sessionState` before moving to the next subproblem.
 - [ ] **Best-of-`K` (`K=4..8`) / beam rollouts + multi-round self-repair during construction:**
   - Current `jsMiniBrain-v2` (`step-10000`) achieves **`87.1%` (61/70)** auto-repair and **`88.2%` (60/68)** runnable programs, vs **`2.9%` (2/68)** greedy single-shot synthesis because errors compound across ~27 steps.
   - Score `K` sampled candidate SOPLang circuits strictly against the visitor's visible `tool.js-check` I/O tests and run 1–3 rounds of execution-feedback repair before `tool.js-submit`.

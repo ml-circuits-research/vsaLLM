@@ -227,10 +227,11 @@ async function main() {
       nodes = rng.pickN(realGivenNames, 4)
     } else if (roll < 0.85) {
       const dHead = rng.pick(designatorHeads)
-      nodes = [`${dHead} ${rng.int(1, 3)}`, `${dHead} ${rng.int(4, 6)}`, `${dHead} ${rng.int(7, 9)}`, `${dHead} ${rng.int(10, 14)}`]
+      nodes = [`${dHead} ${rng.int(21, 35)}`, `${dHead} ${rng.int(36, 52)}`, `${dHead} ${rng.int(53, 71)}`, `${dHead} ${rng.int(72, 95)}`]
     } else {
       nodes = [0, 1, 2, 3].map(() => syntheticName(rng, used))
     }
+    const edgePhrase = () => rng.pick(['is connected to', 'connects to', 'is linked to', 'links to'])
     const gWord = rng.pick(groupWords)
     const mode = aTries % 4
     const turns = []
@@ -245,11 +246,11 @@ async function main() {
         partCalls: [[{type: 'tool.reason-assert', args: {rel: 'rel.is_a', polarity: 'mod.pos', weight: 'wt.all', subject: nodes[0], object: gWord}}]]
       })
       turns.push({
-        say: `${nodes[0]} is connected to ${nodes[1]}.`,
+        say: `${nodes[0]} ${edgePhrase()} ${nodes[1]}.`,
         partCalls: [[{type: 'tool.reason-assert', args: {rel: 'rel.connected_to', polarity: 'mod.pos', weight: 'wt.all', subject: nodes[0], object: nodes[1]}}]]
       })
       turns.push({
-        say: `${nodes[1]} is connected to ${nodes[2]}.`,
+        say: `${nodes[1]} ${edgePhrase()} ${nodes[2]}.`,
         partCalls: [[{type: 'tool.reason-assert', args: {rel: 'rel.connected_to', polarity: 'mod.pos', weight: 'wt.all', subject: nodes[1], object: nodes[2]}}]]
       })
       turns.push({
@@ -311,7 +312,7 @@ async function main() {
       })
     } else {
       turns.push({
-        say: `${nodes[0]} is connected to ${nodes[1]}. ${nodes[0]} is connected to ${nodes[2]}.`,
+        say: `${nodes[0]} ${edgePhrase()} ${nodes[1]}. ${nodes[0]} ${edgePhrase()} ${nodes[2]}.`,
         partCalls: [[
           {type: 'tool.reason-assert', args: {rel: 'rel.connected_to', polarity: 'mod.pos', weight: 'wt.all', subject: nodes[0], object: nodes[1]}},
           {type: 'tool.reason-assert', args: {rel: 'rel.connected_to', polarity: 'mod.pos', weight: 'wt.all', subject: nodes[0], object: nodes[2]}}

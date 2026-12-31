@@ -1039,11 +1039,13 @@ export async function replayConversation(
         executedCalls[0]?.type === 'tool.dialog-say' &&
         String(executedCalls[0]?.args?.act ?? '') === 'act.interest'
       const partProj = projectPartReading(partReading)
+      const isZeroCallDelegationPart = executedCalls.length === 0
       const unsupervisedSetupFallback = Boolean(
-        isNonSocialMultiTurnConv &&
-          isInterestFallbackOnly &&
-          !partProj.isQuestion &&
-          !partProj.farewellCheck?.isFarewellAct
+        isZeroCallDelegationPart ||
+          (isNonSocialMultiTurnConv &&
+            isInterestFallbackOnly &&
+            !partProj.isQuestion &&
+            !partProj.farewellCheck?.isFarewellAct)
       )
 
       steps.push({
