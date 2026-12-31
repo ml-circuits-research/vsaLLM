@@ -18,6 +18,11 @@ export function scoreOffer(row,{action,menu,evidence,trace}) {
   if (evidence.value==null || row.answer==null || !menu.candidates.includes('answer')) return 'decline'
   if (action==='lookup' && (trace.lookup?.evidence?.id!==row.evidenceId ||
       trace.lookup.lookup?.field!==row.lookup.field)) return 'decline'
+  if (action==='solveRelation') {
+    const selected=trace.goal?.relation
+    if (!selected || !['rel','subject','object'].every(k=>selected[k]===row.goal[k])) return 'decline'
+    return evidence.value===row.answer?'answer':'decline'
+  }
   if (typeof row.answer==='number') {
     const delta = Math.abs(evidence.value-row.answer)
     const tolerance = Number.EPSILON*row.expression.flat(Infinity).length*Math.max(1,Math.abs(row.answer))

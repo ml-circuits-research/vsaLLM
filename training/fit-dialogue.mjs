@@ -49,13 +49,29 @@ assert.equal(procedural.provenance.chunker,chunker)
 assert.equal(procedural.provenance.wasm,wasm)
 const actor = r => !reservedForResponse(r)
 const support = trainKnowledge(knowledge.train.filter(actor),reader)
-const policy = trainGrounding(logic.train.filter(actor),reader)
+const collectionRun = flags.find(f=>f.startsWith('--collections='))?.slice(14)
+const graphs = collectionRun && source('proceduralVSA','graphs-v1')
+if (graphs) {
+  const head = loadFit(join(REPO_ROOT,'runs',collectionRun))
+  assert.equal(head.provenance.model,'proceduralVSA')
+  assert.equal(head.provenance.mode,'collections')
+  assert.equal(head.provenance.checks.sha256,graphs.provenance.checks.sha256)
+  procedural.collectionHead=head
+  provenance.collections={run:collectionRun,sha256:head.sha256,source:graphs.provenance}
+}
+function* relationRows(split) {
+  for (const r of logic[split]) yield {...r,action:'query',answer:r.verdict}
+  for (const r of graphs?.[split]??[]) yield {...r,action:'solveRelation',mode:'solveRelation',
+    premises:r.edges,conclusion:r.goal}
+}
+const relationTrain = [...relationRows('train')].filter(actor)
+const policy = trainGrounding(relationTrain,reader)
 const {library,decisions,coverage} = policy
 const counts = {binding:decisions.length,lookup:support.decisions.length,lookupCoverage:support.coverage,coverage,filteredVariants:0,identicalPrefix:0}
 provenance.trainingCoverage = counts
 const norm = s => s.toLowerCase().normalize('NFKC')
 function* examples(split) {
-  for (const r of logic[split]) yield {...r,action:'query',answer:r.verdict}
+  yield* relationRows(split)
   for (const r of memory[split]) yield r
   for (const r of knowledge[split]) yield r
   for (const r of math[split]) {
@@ -70,7 +86,7 @@ function* examples(split) {
     yield {...r,action:'solveHistory',answer:r.result,turns}
   }
 }
-const heldParents = new Set([logic,math,memory,knowledge].flatMap(d=>d.held.map(r=>r.group)))
+const heldParents = new Set([logic,math,memory,knowledge,graphs].filter(Boolean).flatMap(d=>d.held.map(r=>r.group)))
 const seen = new Set()
 function supervise(slot,menu,targets) {
   assert(targets.length && targets.every(i=>i>=0 && i<menu.candidates.length),slot)
@@ -82,7 +98,7 @@ function* observations() {
   yield* support.decisions
   counts.linking = 0
   if (linkReferences) {
-    for (const step of mentionDecisions(logic.train.filter(actor))) {
+    for (const step of mentionDecisions(relationTrain)) {
       counts.linking++
       yield step
     }
@@ -99,17 +115,25 @@ function* observations() {
       prefix.push(t.say)
       const final = i===row.turns.length-1
       const labeled = row.updates?.some(u=>u.turn===i)
-      const action = final ? row.action : labeled ? 'update' : row.action==='query' ? 'assert' : 'stop'
+      const assertion = row.edges?.some(e=>e.turn===i) || (!final && row.action==='query')
+      const action = assertion ? 'assert' : final ? row.action : labeled ? 'update' : 'stop'
       const key = JSON.stringify([prefix,action])
-      if (!final && (seen.has(key)||row.action==='lookup'||(row.updates && !labeled))) {
+      if (!final && (seen.has(key)||row.action==='lookup'||(row.updates && !labeled)||(row.edges && !assertion))) {
         counts.identicalPrefix++
         history.push({reading:current})
         continue
       }
       seen.add(key)
       if (labeled) counts.updates=(counts.updates??0)+1
-      const choices = intentChoices(history,current,{knowledge:true,updates:!!updateHead})
+      const options = {knowledge:true,updates:!!updateHead,collections:!!graphs}
+      const choices = intentChoices(history,current,options)
       yield supervise('intent',choices,[choices.candidates.indexOf(action)])
+      if (graphs && (assertion || labeled)) {
+        const next = intentChoices(history,current,{...options,completed:[action]})
+        const expected = final ? row.action : 'stop'
+        if (final) counts.multiple=(counts.multiple??0)+1
+        yield supervise('continuation',next,[next.candidates.indexOf(expected)])
+      }
       if (action==='recall' && !updateHead) {
         const tokens = wordsOf(row.answer).map(w=>norm(w.text))
         const starts = recallChoices(history,current)
@@ -131,10 +155,11 @@ function* observations() {
   }
 }
 
-const training = {get length(){return counts.linking+counts.binding+counts.lookup+counts.intent+(counts.start??0)+(counts.end??0)},
+const training = {get length(){return counts.linking+counts.binding+counts.lookup+counts.intent+(counts.start??0)+(counts.end??0)+(counts.continuation??0)},
   [Symbol.iterator]:observations}
 async function finish(conversation) {
   const heads = {lookupLibrary:support.library}
+  if (graphs) heads.continueAfterWrite=true
   const settings = {reader,deduction,procedural,linkReferences,kb}
   if (updateHead) {
     heads.updateHead=updateHead
@@ -192,7 +217,7 @@ async function evaluate(conversation) {
           values[link.version-1]?.start===row.support.start &&
           values[link.version-1]?.exclusiveEnd===row.support.exclusiveEnd) changes.answerWithSupport++
     }
-    const action = last.trace.decisions[0].selected
+    const action = last.trace.finalAction??last.trace.decisions[0].selected
     const group = groups[row.lookup?.field ?? row.action] ??= {total:0,declined:0,finalAction:0,empty:0,right:0,byAction:{}}
     group.total++
     group.byAction[action] = (group.byAction[action]??0)+1
@@ -200,6 +225,7 @@ async function evaluate(conversation) {
     if (last.trace.response==='decline') group.declined++
     if (row.answer==null) group.right+=+(last.trace.response==='decline')
     else if (!last.reply) group.empty++
+    else if (row.edges) group.right+=+(String(row.answer)===last.reply)
     else if (typeof row.answer==='number') {
       const error = Math.abs(Number(last.reply)-row.answer)
       group.right+=+(error<=Number.EPSILON*row.expression.flat(Infinity).length*Math.max(1,Math.abs(row.answer)))

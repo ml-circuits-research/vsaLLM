@@ -18,7 +18,7 @@ export function offerChoices(action,evidence,trace) {
   const options = base.candidates.filter(o=>o!=='unknown'||evidence.query)
   options.push('decline')
   const cues = ['action='+action,'count='+trace.decisions.length,
-    'available='+(evidence.value!=null),'goal='+trace.goal?.amounts.length,
+    'available='+(evidence.value!=null),'goal='+trace.goal?.amounts?.length,
     'support='+trace.lookup?.status,'field='+trace.lookup?.lookup?.field,
     'calls='+trace.solution?.calls?.length,'outcome='+trace.solution?.status]
   function add(role,x) {

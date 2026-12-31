@@ -96,7 +96,7 @@ function profile(model, name, expectedSha) {
       'Archive size or hash mismatch')
     check(isDeepStrictEqual(p,JSON.parse(gunzipSync(archive)).provenance), 'Archive provenance mismatch')
     const trainer = {vsaLLM:'dialogue', deductionVSA:'deduction',
-      proceduralVSA:p.mode === 'composition' ? 'composition' : 'procedural'}[model]
+      proceduralVSA:p.mode === 'collections' ? 'collections' : p.mode === 'composition' ? 'composition' : 'procedural'}[model]
     const trainerSha256 = sha(show(REPO_ROOT,p.codeCommit,'training/fit-' + trainer + '.mjs'))
     const record = {name,model,bytes:archive.length,sha256:fit.profile.sha256,fitReportSha256:sha(info),
       steps:fit.steps,settings:fit.settings,decisions:fit.decisions,...source(p),trainerSha256,
@@ -118,6 +118,10 @@ function profile(model, name, expectedSha) {
         'The embedded update head differs from the isolated fit')
       record.updates = {run,sha256,alignment,counts,source:source(batch),
         trainedFrom:source(learned.provenance),givenTurns:result.metrics,actorRollout:fit.metrics.changes}
+    }
+    if (p.mode==='collections') {
+      record.search=p.trainingCoverage
+      record.typedOnly=fit.metrics
     }
     profiles.set(name,{record, p})
   }
@@ -153,6 +157,13 @@ function runtimeProfiles(report) {
     }
   }
   if (p.catalog) identity.catalog = p.catalog
+  if (p.collections) {
+    const head=profile('proceduralVSA',p.collections.run,p.collections.sha256)
+    check(head.p.mode==='collections' && head.record.source===p.collections.source.checks.sha256,
+      'Unexpected collection head')
+    identity.collections=head.record.sha256
+    active.collections=head.record.name
+  }
   return {active,identity,deduction,links:Boolean(report.enableLinks && p.linkReferences)}
 }
 

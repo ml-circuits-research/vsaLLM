@@ -4,6 +4,7 @@ import {lookup} from './knowledge-choices.mjs'
 import {offerChoices} from './response.mjs'
 import {shapeOf} from '../vendor/nlu/chunker.mjs'
 import {solveComposed} from './composition.mjs'
+import {solveCollection} from './collection-choices.mjs'
 import {frame, intentChoices, recallChoices, responseChoices} from './dialogue-choices.mjs'
 import {linkMentions} from './mention-choices.mjs'
 import {ground} from './relation-grounding.mjs'
@@ -40,15 +41,44 @@ export function dialogueSession({reader,conversation,deduction,procedural,identi
     async turn(text) {
       const current = frame(reader.read(text))
       const trace = {identity,decisions:[],turn:history.length}
-      const action = decide(model,trace.decisions,'action',intentChoices(history,current,
-        {knowledge:!!conversation.lookupLibrary,updates:!!conversation.updateHead}))
+      const completed = []
+      const next = () => decide(model,trace.decisions,'action',intentChoices(history,current,
+        {knowledge:!!conversation.lookupLibrary,updates:!!conversation.updateHead,
+          collections:!!procedural?.collectionHead,completed}))
+      let action = next()
       const evidence = {}
-      if (action==='update') {
-        const head = conversation.updateHead
-        const output = updateProposals(head.model,head.library,current,sessionState.values)
-        const commit = applyUpdates(sessionState.values,history.length,current,head.library,output)
-        trace.update = {...output,commit}
+      function bindRelation(mode) {
+        const parsed = ground(model,library,current,mode)
+        trace.grounding = {origin:'vsaLLM',...parsed}
+        const links = linkReferences ? linkMentions(model,sessionState.facts,parsed.facts) : parsed
+        if (linkReferences) trace.references = links.trace
+        return links.facts
       }
+      while (action==='update' || action==='assert') {
+        if (action==='update') {
+          const head = conversation.updateHead
+          const output = updateProposals(head.model,head.library,current,sessionState.values)
+          const commit = applyUpdates(sessionState.values,history.length,current,head.library,output)
+          trace.update = {...output,commit}
+        } else {
+          const facts = bindRelation(action)
+          if (facts.length) {
+            const before = sessionState.facts.length
+            for (const fact of facts) sessionState.facts.push({...fact,version:sessionState.facts.length+1,
+              scope:'session',turn:history.length})
+            trace.appended = [before,sessionState.facts.length]
+            if (deduction) {
+              const result = derive(deduction,sessionState.facts)
+              sessionState.consequences = result.derived
+              trace.derivation = {origin:'deductionVSA',...result}
+            }
+          }
+        }
+        if (!conversation.continueAfterWrite) break
+        completed.push(action)
+        action = next()
+      }
+      if (conversation.continueAfterWrite) trace.finalAction=action
       if (action === 'recall') {
         const selector = conversation.recallHead ?? model
         const state = sessionState.values
@@ -81,26 +111,18 @@ export function dialogueSession({reader,conversation,deduction,procedural,identi
         trace.solution = {origin:'proceduralVSA',...result}
         evidence.value = result.result
       }
-      if (action === 'assert' || action === 'query') {
-        const parsed = ground(model,library,current,action)
-        trace.grounding = {origin:'vsaLLM',...parsed}
-        const links = linkReferences ? linkMentions(model,sessionState.facts,parsed.facts) : parsed
-        if (linkReferences) trace.references = links.trace
-        if (action === 'assert' && links.facts.length) {
-          // Monotone premises only in this pilot. Distinct observations keep
-          // distinct source references. A derivation never becomes a premise.
-          const before = sessionState.facts.length
-          for (const fact of links.facts) sessionState.facts.push({...fact,version:sessionState.facts.length+1,
-            scope:'session',turn:history.length})
-          trace.appended = [before,sessionState.facts.length]
-          if (deduction) {
-            const result = derive(deduction,sessionState.facts)
-            sessionState.consequences = result.derived
-            trace.derivation = {origin:'deductionVSA',...result}
+      if (action === 'query' || action==='solveRelation') {
+        if (trace.grounding) trace.assertion={grounding:trace.grounding,references:trace.references}
+        const [goal] = bindRelation(action)
+        if (action==='solveRelation') {
+          trace.goal = {origin:'vsaLLM',scope:action,relation:goal}
+          if (goal) {
+            const result = solveCollection(procedural.collectionHead,sessionState.facts,goal)
+            trace.solution = {origin:'proceduralVSA',...result}
+            evidence.value = result.result
           }
-        }
-        if (action === 'query') {
-          evidence.query = links.facts[0]
+        } else {
+          evidence.query = goal
           evidence.facts = sessionState.facts
           evidence.derived = sessionState.consequences.map(d=>d.result)
         }

@@ -17,7 +17,7 @@ export function frame(reading) {
     resolve:(first,last)=>words.slice(first,last+1).join(' ')}
 }
 
-export function intentChoices(history,current,{knowledge=false,updates=false}={}) {
+export function intentChoices(history,current,{knowledge=false,updates=false,collections=false,completed=[]}={}) {
   const {tokens,amounts,slots,gaps} = current
   const past = history.flatMap(t=>t.reading.tokens)
   const keys = new Set(['bias','first='+!past.length,'now='+amounts.length,
@@ -36,6 +36,14 @@ export function intentChoices(history,current,{knowledge=false,updates=false}={}
   actions.push('solve')
   if (knowledge) actions.push('lookup')
   if (updates) actions.push('update')
+  if (collections) actions.push('solveRelation')
+  // A write enumerates its own full set of bindings. Reissuing that same
+  // whole-turn operation would duplicate a transaction. STOP competes with
+  // every remaining legal continuation, including other kinds of writes.
+  if (completed.length) {
+    for (const kind of completed) keys.add('done='+kind)
+    return menu('next',actions.filter(a=>!completed.includes(a)),[...keys])
+  }
   return menu('act',actions,[...keys])
 }
 

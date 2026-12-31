@@ -43,3 +43,15 @@ test('no specialist runs on an inert policy, including after a numerical input',
     assert.equal(trace.derivation,undefined)
   }
 })
+
+test('the conversation policy retains STOP and alternative continuations after a write',()=>{
+  const q=read('First statement. Which one?')
+  const options={collections:true,updates:true,knowledge:true}
+  const initial=intentChoices(history,q,options)
+  const follow=intentChoices(history,q,{...options,completed:['assert']})
+  assert.deepEqual(follow.candidates,initial.candidates.filter(a=>a!=='assert'))
+  assert(follow.candidates.includes('stop') && follow.candidates.includes('solveRelation'))
+  assert(follow.candidates.includes('update'))
+  assert(!intentChoices(history,q).candidates.includes('solveRelation'))
+  assert.notDeepEqual(follow.alternatives[0],initial.alternatives[0])
+})

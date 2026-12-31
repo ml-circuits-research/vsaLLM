@@ -72,6 +72,14 @@ export async function loadRuntime({run,enableDeduction=true,enableLinks=true,pro
   assert.equal(procedural.provenance.wasm,wasm)
   identity.proceduralVSA = procedural.sha256
   identity.procedureMode = procedural.provenance.mode ?? 'atomic'
+  if (p.collections) {
+    const head = loadFit(join(dirname(run),p.collections.run))
+    assert.equal(head.provenance.model,'proceduralVSA')
+    assert.equal(head.provenance.mode,'collections')
+    assert.equal(head.sha256,p.collections.sha256)
+    procedural.collectionHead=head
+    identity.collections=head.sha256
+  }
   const deduction = enableDeduction ? specialist('deductionVSA') : null
   const linkReferences = enableLinks && Boolean(p.linkReferences)
   const kb = p.catalog ? await openCatalog(p.catalog) : null
