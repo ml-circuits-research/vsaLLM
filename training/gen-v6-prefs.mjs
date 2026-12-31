@@ -672,7 +672,7 @@ export async function generateV6Prefs({
           const chosenStep1 = lastStep?.decisions?.[1]?.call
           if (wantThisKb && chosen0.type === 'tool.knowledge-find' && chosenStep1?.type === 'tool.knowledge-get' && chosenStep1.args?.field) {
             const kbField = String(chosenStep1.args.field)
-            const kbRivals = ['kb.capital', 'kb.population', 'kb.country', 'kb.birth_year', 'kb.death_year', 'kb.antonym', 'kb.other'].filter(f => f !== kbField)
+            const kbRivals = ['kb.legs', 'kb.eats', 'kb.habitat', 'kb.sound', 'kb.baby', 'kb.population', 'kb.capital', 'kb.country', 'kb.next', 'kb.currency', 'kb.other'].filter(f => f !== kbField)
             if (addPref({
               id: `pref-kbfield-${kbWrongFieldCount + 1}`,
               family: 'non_commutative_and_kb_grounded',
