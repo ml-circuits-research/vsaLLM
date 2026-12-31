@@ -2,6 +2,8 @@
 
 Based on the project-wide Cognitive Architecture (29 December 2026), specialized for `vsaLLM` as a single standalone `smallBrain` with zero diagram or personality-profiling state.
 
+This document describes the existing four stores. The [proposed revision](CIRCUITS.md) adds `proceduralMemory`, a distinct collection of versioned methods, and a record of unfinished goals in `sessionState`. A proposed `proceduralVSA` retrieval component ranks methods. Only vsaLLM selects calls and STOP. These additions have not shipped.
+
 ## 1. Four Kinds of Information
 
 | Component | Question Answered | Contents & Lifetime in `vsaLLM` |

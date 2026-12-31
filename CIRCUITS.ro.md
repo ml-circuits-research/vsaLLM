@@ -1,12 +1,78 @@
-# Cum poate vsaLLM să construiască o funcție și apoi să o folosească drept primitivă
+# vsaLLM și memoria procedurală
 
-[Algoritmii generali și exemplul de planificare cu resurse limitate](#8-algoritmii-generali-și-locul-unde-se-termină-traducerea-automată)
+[English](CIRCUITS.md) · Propunere de arhitectură · 31 decembrie 2026 · Neimplementată în demo
 
-[English](CIRCUITS.md) · Propunere pentru review · 31 decembrie 2026 · Fără schimbări de model sau de execuție
+**Ideea centrală este să învățăm două lucruri diferite.** Din soluții verificate extragem proceduri pe care le putem refolosi. Din enunțuri și conversații învățăm când se potrivește fiecare procedură, ce argumente primește și când trebuie schimbată strategia. Cu cât sistemul are mai multă experiență, cu atât mai puține lucruri ar trebui să construiască de la zero.
 
-**Propun să păstrăm un singur vsaLLM.** Îl învățăm să răspundă repetat la aceeași întrebare, la orice nivel al planului. „Ce circuit poate produce rezultatul de care am nevoie aici și de unde îi iau argumentele?”
+Un circuit SOP Lang reprezintă o funcție. Când îl folosim într-un plan mai mare, modelul îl poate alege ca întreg. O funcție nouă devine disponibilă printr-o referință în memorie. Rețeaua trebuie să învețe să aleagă după sens și condiții de aplicare, inclusiv când n-a mai întâlnit numele funcției.
 
-O funcție este un circuit SOP Lang cu intrări declarate și un rezultat. După ce e definită, poate fi folosită printr-o singură referință, la fel ca o operație elementară. Modelul poate alege o funcție creată cu două replici înainte, chiar dacă numele ei n-a apărut în antrenare. **Acesta este lucrul pe care trebuie să-l demonstrăm.**
+### Ce se schimbă în arhitectura cognitivă
+
+| Memorie | Întrebarea la care răspunde | Exemplu |
+|---|---|---|
+| `knowledgeBase` | Ce știm despre lume? | Ce înseamnă o durată, o dependență și o unitate de măsură. |
+| **`proceduralMemory`** | Cum am putea rezolva problema? | Circuite pentru ordonarea lucrărilor, verificarea unui plan și căutarea între alternative. |
+| `sessionState` | Care este situația actuală și ce mai avem de făcut? | Doi oameni disponibili, B a început, mai trebuie explicată întârzierea. |
+| `history` | Ce s-a întâmplat efectiv? | Cererea inițială, planul calculat, obiecția utilizatorului și corecția. |
+| `workingMemory` | Ce este relevant pentru alegerea curentă? | Scopul activ, premisele, două proceduri posibile și motivul pentru care una nu se aplică. |
+
+`proceduralMemory` este o colecție distinctă de circuite SOP Lang. `knowledgeBase` rămâne sursa faptelor și a conceptelor la care se referă circuitele. Pot folosi aceeași infrastructură de stocare. O procedură descrie intrările și rolurile lor, rezultatul promis, condițiile de aplicare, corpul executabil, versiunea, proveniența, verificările și modurile cunoscute de eșec. Păstrăm separat experiența unei execuții și regula care se poate generaliza din ea.
+
+### Cum rezolvăm o cerere
+
+1. **Reading** păstrează cererea, relațiile și referințele din firele soplang-nlu.
+2. **Retrieval** caută în paralel ce știm și ce știm să facem. Propunem un model mic, `proceduralVSA`, care ordonează procedurile candidate. Indică potriviri posibile între roluri și date. Originea fiecărei sugestii rămâne vizibilă.
+3. **Deduction** folosește premisele disponibile pentru a evidenția consecințe, contradicții și condiții încă necunoscute. O condiție necunoscută rămâne deschisă.
+4. **Decision** aparține vsaLLM. Poate folosi o procedură, adapta argumentele, combina proceduri, cere o informație sau deschide un subscop. Caută din nou pentru fiecare subscop. Construiește doar partea care lipsește. Aceasta este strategia pe care vrem să o învețe, fără o succesiune obligatorie impusă prin cod.
+5. **Execution** rulează circuitul ales cu argumentele alese, verifică tipurile și produce rezultatul, dovezile și eventualele limite.
+6. **Update** păstrează efectele autorizate și leagă rezultatul de scopul pentru care a fost calculat. Următoarea decizie vede ce s-a rezolvat, ce trebuie comunicat și ce a rămas deschis.
+
+### Cu ce începem efectiv
+
+**Prima colecție vine din codul pe care îl avem.** Separăm calculele generale de interpretarea cererii. Nu toate funcțiile din cod devin proceduri.
+
+| Ce există | Ce recuperăm | Ce rămâne separat |
+|---|---|---|
+| Calcule cu cantități, durate și ore | Operații tipizate de adunare, diferență, conversie și comparație | Unitățile și relațiile dintre ele sunt fapte în `knowledgeBase`. Modelul alege operația, ordinea și sursele argumentelor. |
+| Raționament pe grafuri | Verificarea unei legături, parcurgerea, numărarea vecinilor, drumul cu cele mai puține legături și drumul cu cost minim | Alegerea întrebării și a extremităților aparține vsaLLM. Verificarea costurilor și a informațiilor lipsă rămâne obligatorie. |
+| Vechiul jsMiniBrain | Interpretorul pur și operațiile pe colecții, ramificații, funcții și iterații | Interpretorul este mecanism de execuție. Instrucțiunile lui elementare sunt materialul din care construim procedurile. |
+| Dialog, memorie și corecții | Verificări pure, de exemplu compararea unei valori cu un fapt activ | Citirea sintactică, alegerea persoanei, confirmarea, salvarea și anularea rămân operații distincte. Nicio procedură recuperată nu primește drept implicit de scriere. |
+
+Un calcul existent poate fi inițial o primitivă implementată în JavaScript, cu o semnătură SOP Lang și un executor identificat. În inventar îl marcăm drept **predefinit**. Un circuit compus din alte operații, extras și verificat din date, este **învățat din exemple**. O definiție creată în conversație are **origine locală**. Păstrăm această diferență inclusiv în evaluări.
+
+**Exemplu pentru verificarea întregului mecanism.** Într-o rețea complet descrisă, A–C costă 9, A–B costă 2, B–C costă 3.
+
+- „Pe unde trec prin cele mai puține legături?” între A și C cere drumul direct, o legătură.
+- „Și cel mai ieftin?” păstrează extremitățile, schimbă obiectivul și dă A–B–C, cost 5.
+- „Dacă nu știm costul B–C?” lasă disponibil drumul direct. Nu mai avem dovada că el este cel mai ieftin. Nici nu ștergem prețul confirmat din sesiune pentru o ipoteză.
+
+Pentru acest exemplu `proceduralVSA` trebuie să poată propune ambele proceduri. vsaLLM alege metoda, extremitățile și datele folosite. Executorul nu poate decide că simpla prezență a costurilor înseamnă că utilizatorul cere cost minim.
+
+### Ce producem dintr-un lot de antrenare
+
+1. **Proceduri.** Refolosim ce există deja și extragem din programe numai părțile generale care lipsesc. Verificăm fiecare circuit în mai multe soluții. O formulare nouă a aceleiași probleme poate da date de antrenare fără să dubleze biblioteca.
+2. **Exemple pentru căutare.** Din starea vizibilă la un pas, ce proceduri puteau contribui? Ce procedură asemănătoare încalcă o condiție? Acestea sunt etichetele pentru `proceduralVSA`. O metodă potrivită, dar absentă din lista propusă, este un exemplu util pentru corectarea căutării.
+3. **Exemple pentru decizie.** Cu lista pe care a returnat-o efectiv căutarea, ce apeluri pot duce la o soluție verificată, ce legături sunt justificate și ce rezultat a produs executorul? Păstrăm toate continuările verificate. O țintă imposibil de indicat din memoria vizibilă nu intră în antrenarea vsaLLM. Refacem pasul după ce reparăm cauza.
+
+Mai întâi fixăm versiunea bibliotecii predefinite și verificăm că putem învăța alegerea pe ea. Apoi adăugăm proceduri extrase din date și repetăm comparația pe aceleași familii independente. Astfel aflăm dacă am câștigat printr-o căutare mai bună, o bibliotecă mai utilă sau decizii mai bune.
+
+### Piesa care lipsește cel mai mult
+
+**Controlul executiv** înseamnă aici să păstrăm scopul când ne întrerupe ceva, să putem abandona o strategie nepotrivită și să știm unde trebuie să revenim. Îi dăm lui vsaLLM o evidență explicită a scopurilor în `sessionState.goals`. Aceasta face parte din starea sesiunii. Nu adăugăm un al treilea model care să decidă în locul lui.
+
+> „Spune-mi când terminăm proiectul și de ce.”
+>
+> „Câți oameni sunt disponibili?”
+>
+> „Înainte de asta, ce înseamnă drumul critic?”
+>
+> „Este un lanț de lucrări care depind una de alta. Cel mai lung astfel de lanț ne spune cât va dura proiectul cel puțin.”
+>
+> „Suntem doi.”
+
+Ultima replică trebuie să completeze problema inițială. Explicația despre drumul critic a întrerupt-o temporar. Avem de livrat și o durată, și o justificare. Un calcul reușit poate rezolva prima parte lăsând-o pe a doua încă deschisă. La fel, în „Hello! I am Max! Who are you?”, memorarea numelui nu răspunde întrebării despre asistent.
+
+[Exemplul complet cu resurse limitate](#8-algoritmii-generali-și-locul-unde-se-termină-traducerea-automată) · [Cum traducem codul în date de antrenare](#7-cum-traducem-automat-codul-în-exemple-pentru-arhitectura-cognitivă)
 
 ## 1. Un singur exemplu, de la cerere până la răspuns
 
@@ -24,7 +90,7 @@ Presupunem că următoarele date sunt deja disponibile în sesiune. Dacă lipses
 
 ### De sus în jos, planificăm ce rezultat trebuie produs
 
-1. Modelul alege să numere clienții care îndeplinesc o condiție. A găsit în `knowledgeBase` un circuit general care primește o colecție și o funcție de verificare. Știe să numere orice fel de obiecte.
+1. Modelul alege să numere clienții care îndeplinesc o condiție. A găsit în `proceduralMemory` un circuit general care primește o colecție și o funcție de verificare. Știe să numere orice fel de obiecte.
 2. Leagă prima intrare de clienții din sesiune. A doua cere o funcție care primește un client și spune dacă se califică. Aici avem prima problemă mai mică.
 3. Modelul alege să combine două condiții. Clientul trebuie să fie din România și să fie valoros. Prima se poate construi din comparația a două valori. Pentru a doua, modelul folosește definiția dată de interlocutor.
 4. Definește un circuit reutilizabil pentru „valoros”. Identifică separat numărul minim de comenzi, pragul de cheltuieli și cele două comparații. Egalitatea se acceptă numai la numărul de comenzi.
@@ -77,7 +143,7 @@ Aceeași abordare deservește discuția cu Max. „Dar al tău?” păstrează p
 | Apelul | Referința la versiune și legătura explicită a fiecărui parametru cu un argument | Alt prag produce alt apel, fără să rescrie definiția. |
 | Execuția | Apelul, versiunea datelor, rezultatul și dovezile sau eroarea | O rulare nouă primește o identitate proprie. Putem explica rezultatul vechi. |
 
-Rețeaua învață **să aleagă între circuitele pe care le vede**. Meniul de tooluri rămâne stabil. `Retrieval` aduce din `knowledgeBase` și `sessionState` descrieri scurte ale circuitelor relevante. `workingMemory` include și definițiile tocmai construite. O descriere spune ce face circuitul, ce intrări cere, ce condiții aplică și de unde provin. Corpul complet se deschide când trebuie construit, explicat sau corectat.
+Rețeaua învață **să aleagă între circuitele pe care le vede**. Meniul de tooluri rămâne stabil. `Retrieval` aduce din `proceduralMemory` și din definițiile locale din `sessionState` descrieri scurte ale circuitelor relevante. `knowledgeBase` oferă concepte și relații. `workingMemory` include și definițiile tocmai construite. O descriere spune ce face circuitul, ce intrări cere, ce condiții aplică și de unde provin. Corpul complet se deschide când trebuie construit, explicat sau corectat.
 
 Tipurile singure sunt insuficiente. „Client valoros” și „client cu datorii” pot avea exact aceleași tipuri de intrare și ieșire. Modelul trebuie să vadă criteriul care le deosebește. În vsaLLM actual, o referință primește o adresă internă. Adresa singură nu transmite sensul funcției. Trebuie să legăm alegerea de conținutul descrierii și de firele sursă, inclusiv la antrenare.
 
@@ -140,18 +206,50 @@ La evaluare separăm reluările rețelei, alegerile de circuite, alegerile de ar
 
 Un circuit de calcul nu poate salva pe ascuns date despre utilizator, răspunde în locul modelului sau declanșa alte unelte cu efecte externe. Salvarea se face printr-un apel explicit, cu subiectul și valoarea indicate. Dacă lipsesc cheltuielile unui client eligibil după celelalte criterii, răspunsul arată ce se știe și ce rămâne incert.
 
-## 5. Când ar merita alte modele
+## 5. Cum învățăm să alegem o procedură
 
-| Variantă | Ce problemă ar rezolva | Decizia propusă |
-|---|---|---|
-| Un vsaLLM folosit la toate nivelurile | Aceeași operație de a alege și lega circuite se repetă la fiecare nivel. | Prima opțiune. Schimbăm informația prezentată rețelei când intră într-un subplan. |
-| Aceeași rețea, cu ieșiri specializate | Modelul alege bine circuitul, dar confundă argumentele sau nu știe când a terminat. | Separăm predicția circuitului, a argumentelor și a opririi, cu aceeași reprezentare învățată. |
-| vsaLLM și un constructor specializat | Modelul înțelege bine cererea și scopurile, însă pierde sistematic construcția locală chiar cu toate informațiile disponibile. | De analizat numai după izolarea acestei pierderi. Constructorul ar primi un subscop explicit și ar propune un circuit verificabil. |
-| Planificator și constructor noi | Ambele sarcini se încurcă reciproc în rețeaua comună, iar separarea aduce un câștig demonstrabil. | Deocamdată nu văd motiv să duplicăm rolul de planificare al vsaLLM. |
+**Propun două roluri învățate, cu o singură politică de decizie.** `proceduralVSA` răspunde la „Ce metode cunoscute s-ar potrivi aici?”. vsaLLM răspunde la „Ce aleg să fac, cu ce argumente și când mă opresc?”. Putem începe cu o reprezentare comună și o ieșire pentru căutare. Merită un model separat de căutare numai dacă regăsește mai bine procedurile pe probleme noi, la un cost acceptabil. Nu propun o a doua politică de rezolvare.
 
-Orice politică suplimentară ar cere o decizie explicită privind regulile proiectului și o evaluare sub nume propriu. Executorul determinist nu necesită un model neuronal.
+### 5.1 Cum funcționează căutarea
 
-Pentru a localiza dificultatea putem furniza, numai la diagnostic, pe rând subscopurile corecte, circuitul corect sau legăturile corecte. Dacă rezolvarea reușește imediat ce primește subscopurile, atunci problema este descompunerea cererii. Un constructor separat ar trata altă problemă. Rezultatele cu ajutor nu se raportează ca reușite ale modelului.
+O cerere precum „Care este planul **cel mai rapid**?” poate semăna aproape perfect cu „Dă-mi **un plan posibil**”. Un algoritm care găsește o soluție fezabilă poate răspunde la a doua. Pentru prima trebuie să știm și dacă există o soluție mai bună. Invers, alocarea unor oameni la lucrări și a unor utilaje la comenzi pot avea aceeași structură, deși vocabularul diferă. În cercetările despre analogie, asemănarea aparentă a ajutat la reamintire, iar relațiile comune au contat mai mult în aprecierea validității transferului. [Gentner, Rattermann și Forbus](https://pubmed.ncbi.nlm.nih.gov/8243045/)
+
+- **Găsire.** Codificăm o dată descrierea fiecărei proceduri. Pentru cerere folosim citirea curentă, scopul disponibil, ce rezultat trebuie să primească apelantul și referințele vizibile. La prima trecere, scopul poate fi încă necunoscut. Nu îl furnizăm din soluția de referință.
+- **Verificarea potrivirii.** Comparăm rolurile, relațiile, unitățile, ipotezele, efectele permise și garanția rezultatului. Oferim modelului alternative, condiții neîndeplinite și posibilitatea că niciuna nu servește scopului. O sugestie de argument nu autorizează folosirea lui.
+- **Alegere.** vsaLLM selectează procedura și toate legăturile cu sursele. Poate să ceară alte informații, să caute din nou pentru un subscop sau să compună o soluție. Memorarea unui fapt, acceptarea unei propuneri și răspunsul direct rămân alegeri explicite, fără program de calcul obligatoriu.
+- **Învățare.** Dintr-o stare de antrenare obținem exemple pozitive pentru fiecare procedură verificată care a contribuit la soluție. O metodă asemănătoare cu o condiție demonstrabil încălcată constituie un contraexemplu. O procedură pe care n-am încercat-o rămâne neetichetată. Ascundem numele, schimbăm domeniul și folosim și cereri pentru care nu se potrivește nicio procedură disponibilă.
+
+### 5.2 Ce lipsește din mecanismele cognitive
+
+Folosim cercetarea despre memorie ca inspirație. Distincția dintre fapte, evenimente și deprinderi susține separarea rolurilor. Un circuit pe care îl putem inspecta și edita este însă o alegere inginerească. [Cercetări despre sistemele de memorie](https://pubmed.ncbi.nlm.nih.gov/23964880/)
+
+**1. Controlul executiv și reluarea scopurilor.** Memoria de lucru, inhibarea reacției nepotrivite și flexibilitatea sunt funcții executive importante. Reactivarea unei intenții întrerupte depinde și de indiciile disponibile ulterior. [Diamond](https://pubmed.ncbi.nlm.nih.gov/23020641/) · [Altmann și Trafton](https://doi.org/10.1207/S15516709COG2601_2)
+
+Pentru fiecare scop ales de model păstrăm cererea sursă, rezultatul promis, părintele, dependențele, ce așteptăm de la interlocutor, dovada obținută și ce i-am comunicat. O întrebare despre numărul de oameni rămâne legată de scopul ei chiar după o întrerupere. Dacă apar două întrebări la care „doi” ar fi un răspuns posibil, modelul le vede pe ambele și poate cere o precizare. `STOP` încheie deciziile curente. Un scop blocat poate aștepta până la o replică ulterioară.
+
+Există o limită importantă. Un registru păstrează numai scopurile observate de model. Pentru omisiuni de la prima citire, modelul trebuie să vadă și fragmentele rămase fără o legătură cu un efect sau cu un răspuns. Îl antrenăm să distingă o întrebare omisă de o explicație care nu cere nicio acțiune. Nu inventăm scopuri automat din fiecare propoziție.
+
+**2. Monitorizarea rezultatului, o parte din metacogniție.** Încrederea și corectitudinea pot fi diferite. [Fleming](https://pubmed.ncbi.nlm.nih.gov/37722748/)
+
+La planificarea din secțiunea 8, un plan de 13 ore poate fi valid, deși există unul de 10. Verificăm separat dacă procedura se aplică, dacă a rulat, dacă rezultatul respectă constrângerile și dacă justifică exact afirmația cerută. Oprirea căutării din lipsă de resurse lasă optimul nedemonstrat. O nouă încercare care repetă aceeași alegere pe aceleași date trebuie să fie vizibilă ca atare. vsaLLM decide dacă schimbă metoda, cere date sau comunică limita.
+
+**3. Memoria sursei.** Pentru a folosi corect o amintire contează și de unde provine. [Johnson, Hashtroudi și Lindsay](https://pubmed.ncbi.nlm.nih.gov/8346328/)
+
+„Dacă B a început deja?” produce o simulare. „B a început deja” poate actualiza situația reală. „Ai presupus greșit că B a început” contestă o premisă. Păstrăm separat sursa și statutul fiecărei afirmații. Când se schimbă o premisă, invalidăm numai concluziile care și-au pierdut sprijinul. În prima etapă folosim `history` pentru experiențele concrete și evităm un al doilea jurnal.
+
+### 5.3 Ce rămâne deducție și ce devine procedură
+
+`Deduction` poate stabili din premise că între două orașe există o legătură printr-un al treilea. Dacă utilizatorul cere traseul cel mai rapid sau cel mai ieftin, criteriul de optimizare trebuie să fie ales de vsaLLM. Verificarea condițiilor și execuția pot refolosi același cod pur. Nicio procedură arbitrară recuperată din memorie nu pornește automat în `Deduction`. Uneltele nu au voie să înlocuiască obiectivul selectat.
+
+Astăzi există o singură întrebare deschisă generală în sesiune, mai multe propuneri de corecție și un calcul al acoperirii după oprire. La anumite întrebări despre grafuri, codul poate identifica obiectivul și executa calculul înainte de `Decision`. În evaluarea viitoare separăm rezultatele pregătite de deducție de alegerile efective ale vsaLLM. Aceste constatări provin din citirea codului. Nu avem încă o măsurătoare a efectului lor.
+
+### 5.4 Cum acumulăm experiență
+
+O soluție construită în sesiune poate fi salvată local printr-o decizie explicită. Pentru colecția comună, învățăm din date de antrenare permise, extragem partea reutilizabilă, verificăm intrările, condițiile și eșecurile în alte situații, apoi publicăm o versiune controlată a procedurii. Păstrăm rezultate agregate pe tipuri de probleme. Conversațiile private, soluțiile de evaluare și răspunsurile gata calculate rămân în afara colecției comune. La evaluare înghețăm versiunile procedurilor și ale modelelor.
+
+### 5.5 Ce măsurăm separat
+
+Urmărim dacă exista o metodă potrivită, dacă a fost găsită, dacă modelul a ales-o și a legat corect argumentele, dacă a obținut dovada necesară și dacă a răspuns tuturor cerințelor fără modificări necerute. Comparăm cu și fără căutare învățată pe aceeași colecție și cu aceeași politică de decizie. Verificăm explicit întreruperi, ipoteze, corecții și metode familiare care nu se mai aplică. O metodă absentă din memorie cere altă intervenție decât o metodă vizibilă pe care modelul a ignorat-o.
 
 ## 6. Cum vom ști că ideea este bună
 
@@ -183,7 +281,7 @@ Compilatorul poate demonstra ordinea operanzilor, legătura dintre rezultate și
 | Ce se întâmplă | Ce folosim pentru antrenare |
 |---|---|
 | `Reading` citește cererea cu soplang-nlu. | Verificăm dacă sunt vizibile ambele durate, unitățile și legătura fiecărei durate cu etapa sa. |
-| `Retrieval` caută în `knowledgeBase`, `sessionState` și `history`. `Deduction` poate pregăti conversia. | Păstrăm exact ce a ajuns în `workingMemory`, inclusiv alternativele. Codul de referință rămâne în afara acestei memorii. |
+| `Retrieval` caută în `knowledgeBase`, `proceduralMemory`, `sessionState` și `history`. `Deduction` poate pregăti conversia. | Păstrăm exact ce a ajuns în `workingMemory`, inclusiv alternativele. Codul de referință rămâne în afara acestei memorii. |
 | Construim eticheta pentru `Decision`. | Dacă există conversia în minute, o putem folosi. Dacă există numai relația dintre unități, putem construi conversia folosind-o. Dacă nu avem o sursă vizibilă pentru 60, marcăm lipsa. |
 | `Execution` execută apelul de referință în mediul de antrenare. | Următoarea decizie poate indica rezultatul real de 120 de minute. Scăderea folosește 120 ca primul argument și 95 ca al doilea. |
 | Verificăm rezultatul și aplicăm `Update`. | Rezultatul trebuie să fie 25 de minute. O operație de calcul nu autorizează salvarea vreunei preferințe personale. |
@@ -261,7 +359,7 @@ O submulțime poate lăsa resurse libere. Poate fi chiar vidă când există luc
 
 **Acest algoritm este exemplul de tradus.** Un compilator nu deduce automat această formulare din orice soluție echivalentă. Dacă programul sursă folosește un optimizator extern, avem nevoie de semantica operațiilor sale sau marcăm traseul ca indisponibil.
 
-### 8.3 Descoperirea automată a bibliotecii de circuite
+### 8.3 Cum extragem circuitele pentru `proceduralMemory`
 
 Comparăm soluții de antrenare din probleme diferite. În exemplu avem o căutare între stări. Într-o altă problemă poate apărea aceeași structură de căutare, cu alte reguli de trecere între stări.
 

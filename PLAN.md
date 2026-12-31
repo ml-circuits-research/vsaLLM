@@ -1,6 +1,6 @@
-# One policy for conversation and executable SOP Lang solutions
+# Procedural memory and a single decision policy for vsaLLM
 
-**Current design under review** · [Reusable circuits](CIRCUITS.md) · [Propunerea în română](CIRCUITS.ro.md). The design below is a research agenda. Implementation, experiments and fitting are on hold while the circuit interface is being settled.
+**Current design under review** · [Procedural memory](CIRCUITS.md) · [Propunerea în română](CIRCUITS.ro.md). The design below is a research agenda. Implementation, experiments and fitting are on hold while the circuit interface is being settled.
 
 Owner direction, 31 December 2026. This is a research plan. The published V6c has no program construction tools. Separate jsMiniBrain model development ends here. The old branch and published artifacts remain historical controls. JavaScript export is outside the critical path.
 
@@ -8,7 +8,15 @@ Owner direction, 31 December 2026. This is a research plan. The published V6c ha
 
 A follow-up can preserve an operation and change one argument, preserve arguments and change the operation, or change a persistent fact. “And yours?” after a question about a name changes the subject. “And at 12?” after a calculation changes a parameter. “Remember 12 as my new limit” requires a separate, intentional session write. Train on these distinctions across domains. Measure whether joint training improves both directions over matched single-domain controls.
 
-Keep the [six-step loop](COGNITIVE-ARCHITECTURE.md). Reading uses soplang-nlu. Retrieval and Deduction expose grounded candidates from sessionState, history and knowledgeBase. The single vsaLLM Decision policy selects every call, reference, retry, clarification, response and STOP. Execution returns typed outcomes. Update commits authorized effects. No keyword routing, hidden subplanner, automatic repair, independent coding policy, answer lookup or hidden-test feedback.
+Keep the [six-step loop](COGNITIVE-ARCHITECTURE.md). Reading uses soplang-nlu. Retrieval and Deduction expose grounded candidates from sessionState, history, knowledgeBase and the proposed proceduralMemory. The single vsaLLM Decision policy selects every call, reference, retry, clarification, response and STOP. Execution returns typed outcomes. Update commits authorized effects. No keyword routing, hidden subplanner, automatic repair, independent coding policy, answer lookup or hidden-test feedback.
+
+## Work order after design review
+
+1. Inventory existing typed computations, separate their contracts from request interpretation and version them as predefined procedures. Keep the SOP Lang knowledgeBase authoritative for sourced facts. A shared storage engine is compatible with separate logical stores.
+2. Trace competing procedures over the same inputs. In particular, `src/cognitive/working-memory.mjs` can compute a graph objective before Decision, and `src/tools/reasoning.mjs` may resolve it again. Separate the useful algorithms in `src/cognitive/datalog-strategy.mjs` from objective selection. Require attribution before counting learned decisions.
+3. Preserve interrupted goals and distinguish an executed operation, a verified result and a delivered answer. Track source spans without selected actions as potential omissions. Keep irrelevant context in the comparison. Neither STOP nor a high score establishes goal completion.
+4. Train retrieval and choice on a frozen predefined library first. Compare a structural retrieval baseline with the proposed `proceduralVSA` ranking component using the same library, visible evidence, candidate budget and decision policy. Credit candidate recall to the retriever and choices to the policy. No fallback on a retrieval miss.
+5. Extract reusable candidate circuits from training sources, verify them across families and refresh the two kinds of supervision separately. Compare library versions with a fixed retriever and policy before measuring retraining. Hold out entire program families and include examples requiring no procedure.
 
 ## 1. Can the policy see the distinction?
 
