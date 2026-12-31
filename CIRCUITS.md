@@ -27,14 +27,14 @@ Assume the session already contains the following data. Missing evidence needs a
 The following is explanatory pseudocode. It does not introduce a second wire format or customer-specific operators.
 
 ```text
-valuable(customer, minimumOrders, threshold) =
-    customer.orders >= minimumOrders AND customer.spending > threshold
+valuableRule(minimumOrders, threshold) =
+    customer ↦ customer.orders >= minimumOrders AND customer.spending > threshold
 
-eligible(customer, country, minimumOrders, threshold) =
-    customer.country = country AND valuable(customer, minimumOrders, threshold)
+selectionRule(country, minimumOrders, threshold) =
+    customer ↦ customer.country = country AND valuableRule(minimumOrders, threshold)(customer)
 
 report(customers, country, minimumOrders, threshold) =
-    countWhere(customers, customer ↦ eligible(customer, country, minimumOrders, threshold))
+    countWhere(customers, selectionRule(country, minimumOrders, threshold))
 ```
 
 The interpreter validates dependencies, starts at the selected root and evaluates the needed expressions on demand. Values flow back to callers. Preserve lazy branches. The result is **two, Ana and Vera**. The same predicate applies to each element without a new neural decision per customer. Real execution cost still depends on the input.
@@ -71,7 +71,8 @@ These are proposed semantics. Wire names and schemas remain undecided.
 | Action | Learned decision | Deterministic result |
 |---|---|---|
 | `use` | Choose a destination in the plan and an existing circuit. | A call site with separately addressable inputs for that signature. |
-| `define` | Choose where a new function is needed, its formal parameters and requested output. | A scoped draft with a body to construct using the same actions. |
+| `define` | Choose where a new function is needed and its requested output. | A scoped draft with a body to construct using the same actions. |
+| ↳ `param` | Declare each formal parameter's type and role source, as part of definition. | A distinct formal reference scoped to this draft. Repeat as needed. |
 | `bind` | Select a specific input and a source such as a formal parameter, value, result or function. | A validated edge or a localized diagnostic. |
 | `run` | Select a completed invocation to evaluate. | Typed result, missing evidence or execution error. |
 
@@ -100,11 +101,11 @@ A single visible candidate may be wrong because Retrieval missed an alternative.
 
 Report forward passes, circuit choices, argument choices and deterministic work separately. Bundling choices can reduce exposure to sequential errors while making each prediction harder.
 
-A slot expecting a function receives a definition. A slot expecting a value can receive a call result. Distinguish a declared formal parameter, a missing real-world value and an unfilled planning slot. Every argument edge names the exact parameter and source. Preserve order for same-type operands. An inner predicate can explicitly refer to a threshold in its enclosing scope. Capture values or parameter identities with their scope and version, never an implicit “latest”. Enforce lexical scope and type and unit compatibility. Reject accidental dependency cycles. Explicit recursive calls require defined call semantics and resource accounting.
+`bind` passes the chosen reference itself, including a definition when its full signature matches. `use` always creates an invocation whose result fills the destination. Its result may itself be a function. `run` requests evaluation. Distinguish a declared formal parameter, a missing real-world value and an unfilled planning slot. Every argument edge names the exact parameter and source. Preserve order for same-type operands. Reusable definitions are closed over declared parameters, constants and explicitly referenced definitions. A returned function binds the exact versions of its arguments. No free references to a different call frame or automatic promotion of a captured value into a parameter. Enforce lexical scope and type and unit compatibility. Reject accidental dependency cycles. Explicit recursive calls require defined call semantics and resource accounting.
 
-The collection operation passes the current customer to the predicate. The predicate obtains country, minimum orders and threshold from the surrounding report invocation through explicit links. A different report that uses the same rule will provide its own arguments. A subgoal can wait for the definition of a function or for the value of a particular invocation. Those are different dependencies.
+The collection operation passes the current customer to a unary predicate. In a second report, `selectionRule(France, 3, €2000)` returns a new predicate for the same general rule. Summing spending for qualifying customers gives €2,200. Its inputs do not reference the first report's stack.
 
-A complete definition becomes a local candidate mechanically. Executing it still requires Decision to select a run. A repair targets a particular edge or subgraph by using or binding a replacement in a new revision. Revalidate affected dependents and preserve prior runs. A check is an execution with public examples and a typed comparison. Hidden inputs remain entirely outside Decision.
+A complete definition becomes a local candidate mechanically. Executing it still requires Decision to select a run. Once Decision selects a definition for inspection, Retrieval exposes its body in workingMemory. Revising a binding copies the affected path to the root. Replacing an operator requires explicit operands, even when the old operands would fit. Preserve prior runs. Saving a new definition through a session write, using the new version in a report and running that report are separate, policy-selected effects. A check is an execution with public examples and a typed comparison. Hidden inputs remain entirely outside Decision.
 
 The four actions describe semantics, not a promise of four network passes. Support a compact call with explicit bindings selected together where possible. Longer signatures can use repeated parameter and source selections. A draft can declare its parameters incrementally. Count all predictions and forward passes. Reject the design if the policy has to replay the entire definition of a known function to use it.
 

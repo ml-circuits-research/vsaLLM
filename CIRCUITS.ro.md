@@ -34,15 +34,17 @@ Planul poate rămâne incomplet cât timp modelul se ocupă de una dintre intră
 Mai jos este o reprezentare pentru cititor a circuitelor propuse. Numele sunt alese pentru explicație. Modelul ar indica fire SOP Lang prin referințe.
 
 ```text
-valoros(client, minimComenzi, prag) =
-    client.comenzi >= minimComenzi ȘI client.cheltuieli > prag
+regulaValorii(minimComenzi, prag) =
+    client ↦ client.comenzi >= minimComenzi ȘI client.cheltuieli > prag
 
-eligibil(client, țară, minimComenzi, prag) =
-    client.țară = țară ȘI valoros(client, minimComenzi, prag)
+regulaSelecției(țară, minimComenzi, prag) =
+    client ↦ client.țară = țară ȘI regulaValorii(minimComenzi, prag)(client)
 
 raport(clienți, țară, minimComenzi, prag) =
-    numărăDacă(clienți, client ↦ eligibil(client, țară, minimComenzi, prag))
+    numărăDacă(clienți, regulaSelecției(țară, minimComenzi, prag))
 ```
+
+Semnul `↦` introduce funcția care verifică un singur client. `regulaValorii` este definiția generală. `regulaValorii(3, 1000 €)` produce o funcție configurată pentru aceste două valori. `numărăDacă` furnizează pe rând clienții funcției de selecție.
 
 Executorul verifică mai întâi dacă definițiile se potrivesc. Apoi pornește de la `raport` și cere valorile de care are nevoie. Condiția se aplică fiecărui client. Rezultatele urcă spre apelant. O ramură condițională nefolosită nu se execută.
 
@@ -81,20 +83,23 @@ Folosirea imediată a unei funcții create în sesiune și învățarea neuronal
 
 ## 3. Ce decide modelul și ce face executorul
 
-Propun o interfață cu patru acțiuni pentru construcție și execuție. Acestea sunt semnificațiile acțiunilor, încă nu o schemă definitivă.
+Propun patru acțiuni și o declarație explicită pentru fiecare parametru al unei funcții noi. Acestea sunt semnificațiile acțiunilor, încă nu o schemă definitivă.
 
 | Acțiune | Ce alege vsaLLM | Ce întoarce executorul |
 |---|---|---|
 | `use` | Locul din plan și circuitul existent pe care îl va folosi acolo | Un apel cu intrările circuitului, fiecare cu identitate proprie. |
-| `define` | Locul unde e nevoie de o funcție nouă, parametrii ei și rezultatul cerut | O definiție locală în lucru. Modelul îi construiește corpul tot prin aceste acțiuni. |
+| `define` | Locul unde e nevoie de o funcție nouă și rezultatul cerut | O definiție locală în lucru. |
+| ↳ `param` | Tipul fiecărei intrări și sursa care îi explică rolul | O intrare identificabilă în definiție. Se poate repeta de câte ori este nevoie. |
 | `bind` | Intrarea exactă și sursa valorii, care poate fi un parametru, o dată, un rezultat sau chiar o funcție | Legătura verificată sau motivul precis al respingerii. |
 | `run` | Apelul complet pe care dorește să îl evalueze | Rezultat verificabil, informație lipsă sau eroare localizată. |
 
-O intrare care așteaptă o funcție poate primi `valoros`. O intrare care așteaptă o valoare poate primi rezultatul unui apel al acelei funcții. Parametrul declarat `prag` este intenționat variabil. O valoare absentă din date este necunoscută. O intrare încă necompletată reprezintă lucru rămas. Cele trei situații trebuie să ajungă distinct la model.
+`bind` poate transmite funcția însăși, dacă se potrivește cu tipul cerut. `use` construiește un apel al cărui rezultat va ajunge la destinație. Rezultatul poate fi la rândul lui o funcție. `run` pornește evaluarea. Parametrul declarat `prag` este intenționat variabil. O valoare absentă din date este necunoscută. O intrare încă necompletată reprezintă lucru rămas. Cele trei situații trebuie să ajungă distinct la model.
 
 **Concret, pentru a număra**, modelul alege `use(numărăDacă)`, leagă lista, deschide `define` pentru condiția care lipsește, apoi folosește aceleași operații în interior. Când definiția este completă și validă, modelul o poate alege ca întreg. Un apel complet rămâne disponibil până când modelul cere execuția. Pentru o corecție, modelul indică legătura sau subcircuitul înlocuit. Se creează o versiune nouă și se refac numai rezultatele dependente.
 
-Funcția care verifică un client primește clientul de la `numărăDacă`. Țara, pragul și numărul minim de comenzi provin din apelul exterior al funcției `raport`. Aceste legături rămân explicite când trecem la nivelul următor. Dacă modelul alege să refolosească `valoros` într-un alt raport, el decide de unde vin noile argumente.
+**Ce se întâmplă la al doilea raport?** Modelul poate cere suma cheltuielilor în Franța folosind `regulaSelecției(Franța, 3, 2000 €)`. Din tabel rezultă 2.200 €. Definiția reutilizabilă depinde numai de intrările declarate și de circuitele indicate explicit. Funcția configurată își păstrează argumentele proprii. Nu rămâne nicio trimitere la o variabilă temporară din primul raport.
+
+**Cum corectăm?** Când modelul indică o definiție pentru revizie, `Retrieval` îi expune corpul în `workingMemory`. Modelul alege comparația de înlocuit și îi specifică operanzii. Executorul copiază doar partea afectată până la rădăcină. Păstrează intacte versiunile folosite inițial. Modelul trebuie să aleagă explicit atât salvarea regulii noi în `sessionState`, cât și folosirea ei într-un nou apel, dacă ambele sunt cerute.
 
 ### Cât prezice rețeaua dintr-o dată
 
@@ -113,7 +118,7 @@ C = ambele(V, R)
 N = numărăDacă(clienți, C)
 ```
 
-În acest exemplu, modelul alege ce proprietate, comparație și parametru intră în fiecare apel. `V` folosește parametrii exteriori ai regulii „valoros”. Alegerea lor ca parametri, valorile inițiale 3 și 1.000 €, asocierea regulii cu formularea utilizatorului și decizia de a executa sunt de asemenea ale modelului. Cele șase rânduri arată expresiile construite. Nu sunt o măsurătoare a numărului de decizii.
+În acest exemplu, modelul alege ce proprietate, comparație și parametru intră în fiecare apel. `V` este rezultatul funcției `regulaValorii` pentru parametrii declarați. Alegerea lor ca parametri, valorile inițiale 3 și 1.000 €, asocierea regulii cu formularea utilizatorului și decizia de a executa sunt de asemenea ale modelului. Cele șase rânduri arată expresiile construite. Nu sunt o măsurătoare a numărului de decizii.
 
 Dacă `V` este deja definit, primele trei expresii dispar din sarcina curentă. Dacă utilizatorul spune „peste media tuturor clienților”, reperul devine un subplan de calcul. Modelul construiește doar partea nouă. Corectarea lui „peste” în „cel puțin” poate indica expresia prin fragmentul de origine. Dacă există mai multe potriviri, alegerea rămâne la model.
 
