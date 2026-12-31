@@ -47,6 +47,7 @@ import {byDependency} from '../src/vsa/propagation.mjs'
 import {buildWireKeyList} from '../src/vsa/network.mjs'
 import {createKnowledgeBase, loadCommonsense} from '../src/kb/index.mjs'
 import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
+import {SOPWORLDS_ROOT} from '../scripts/workspace-root.mjs'
 import {COURTESY_PARTICLES, WH_WORDS} from '../src/kb/grammar.mjs'
 import {lemmatiseWord} from '../src/vendor/nlu/morph.mjs'
 import {TARGET_BATCHES, GRAPH_COMPOSITION_BATCH, classifyConversation} from './inventory-batches.mjs'
@@ -1228,8 +1229,8 @@ export async function replayConversationsAndAudit(
   const activeConfig = config ?? (await compileVsaLlmMenu())
   let activeReader = reader
   if (!activeReader) {
-    const defaultChunker = resolve(import.meta.dirname, '../../wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
-    const defaultWasm = resolve(import.meta.dirname, '../../wireVM-webmeet/models/common/assets/kernels.wasm')
+    const defaultChunker = resolve(SOPWORLDS_ROOT, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
+    const defaultWasm = resolve(SOPWORLDS_ROOT, 'wireVM-webmeet/models/common/assets/kernels.wasm')
     activeReader = await openSyntaxReader(
       existsSync(defaultChunker) ? readFileSync(defaultChunker) : null,
       {
@@ -1238,7 +1239,12 @@ export async function replayConversationsAndAudit(
       }
     )
   }
-  const activeKb = kb ?? createKnowledgeBase()
+  // Short replay must use the same lexical frames as the full training pack.
+  const csPath = resolve(SOPWORLDS_ROOT, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz')
+  const activeKb = kb ?? createKnowledgeBase({
+    catalog: openNodeCatalog(resolve(SOPWORLDS_ROOT, 'sop-llm-dataset/worlds/common/catalog')),
+    commonsense: existsSync(csPath) ? await loadCommonsense(readFileSync(csPath)) : null
+  })
   const featureHelper = createEpisodeFeatureExtractor(activeConfig)
 
   const replayedEpisodes = []
