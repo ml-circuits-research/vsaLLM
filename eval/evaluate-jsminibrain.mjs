@@ -264,7 +264,10 @@ export async function evaluateSingleArchive({
   devRepairEpisodes = [],
   withExamples = true,
   withCodeKb = true,
-  maxDecisions = 48
+  maxDecisions = 48,
+  numCandidates = 1,
+  maxRepairRounds = 0,
+  samplingConfig = null
 }) {
   const tLoad0 = performance.now()
   const rawBuf = readFileSync(archivePath)
@@ -325,7 +328,10 @@ export async function evaluateSingleArchive({
       codeKb: activeKb,
       config,
       enableDeduction: withCodeKb,
-      maxDecisions
+      maxDecisions,
+      numCandidates,
+      maxRepairRounds,
+      samplingConfig
     })
 
     const ex = turnRes.exchange
@@ -421,7 +427,10 @@ export async function evaluateSingleArchive({
       codeKb: activeKb,
       config,
       enableDeduction: withCodeKb,
-      maxDecisions: 24
+      maxDecisions: 24,
+      numCandidates,
+      maxRepairRounds,
+      samplingConfig
     })
 
     const ex = turnRes.exchange
@@ -550,7 +559,10 @@ async function runEvalWorkerJob(jobSpec) {
     devRepairEpisodes: jobSpec.devRepairEpisodes,
     withExamples: jobSpec.withExamples ?? true,
     withCodeKb: jobSpec.withCodeKb ?? true,
-    maxDecisions: jobSpec.maxDecisions ?? 48
+    maxDecisions: jobSpec.maxDecisions ?? 48,
+    numCandidates: jobSpec.numCandidates ?? 1,
+    maxRepairRounds: jobSpec.maxRepairRounds ?? 0,
+    samplingConfig: jobSpec.samplingConfig ?? null
   })
 }
 
@@ -597,7 +609,10 @@ function spawnEvalWorker(jobSpec) {
 export async function runFullJsMiniBrainEvaluation({
   versionTag = 'v2',
   packDir = resolve(ROOT, 'runs/pack-jsminibrain-v2'),
-  outPath = resolve(ROOT, 'runs/jsminibrain-v2-eval-report.json')
+  outPath = resolve(ROOT, 'runs/jsminibrain-v2-eval-report.json'),
+  archiveOverride = null,
+  numCandidates = 1,
+  maxRepairRounds = 0
 } = {}) {
   const corpusPath = resolve(ROOT, 'runs/jsminibrain-verified-corpus.json')
   const valEpisodesPath = resolve(packDir, 'holdout/validation-episodes.jsonl')
@@ -626,13 +641,15 @@ export async function runFullJsMiniBrainEvaluation({
   const reader = await openSyntaxReader(readFileSync(chunkerPath), {wasm: wasmBytes})
   const codeKb = createCodeKnowledgeBase({sopText: readFileSync(kJsCatalogPath, 'utf8')})
 
-  const checkpoints = [
-    ['best', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-best.zip`)],
-    ['last', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-last.zip`)],
-    ['soup', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-soup.zip`)],
-    ['step-10000', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-ckpts/step-10000.zip`)],
-    ['step-14000', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-ckpts/step-14000.zip`)]
-  ].filter(([, p]) => existsSync(p))
+  const checkpoints = archiveOverride
+    ? [[`custom-k${numCandidates}-r${maxRepairRounds}`, resolve(archiveOverride)]]
+    : [
+        ['best', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-best.zip`)],
+        ['last', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-last.zip`)],
+        ['soup', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-soup.zip`)],
+        ['step-10000', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-ckpts/step-10000.zip`)],
+        ['step-14000', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-ckpts/step-14000.zip`)]
+      ].filter(([, p]) => existsSync(p))
 
   const ckptOutputs = await Promise.all(
     checkpoints.map(([name, path]) =>
@@ -641,7 +658,9 @@ export async function runFullJsMiniBrainEvaluation({
         archivePath: path,
         devTasks,
         mbppDevUnimplementedCount: mbppDevUnimpl,
-        devRepairEpisodes
+        devRepairEpisodes,
+        numCandidates,
+        maxRepairRounds
       })
     )
   )
@@ -748,7 +767,21 @@ export async function runFullJsMiniBrainEvaluation({
 }
 
 if (!IS_EVAL_CHILD && import.meta.url === `file://${process.argv[1]}`) {
-  const rep = await runFullJsMiniBrainEvaluation()
+  const args = process.argv.slice(2)
+  const opt = (flag, def) => {
+    const i = args.indexOf(flag)
+    return i >= 0 ? args[i + 1] : def
+  }
+  const numCandidates = Number(opt('--num-candidates', '1')) || 1
+  const maxRepairRounds = Number(opt('--max-repair-rounds', '0')) || 0
+  const archiveOverride = opt('--archive', null)
+  const outOverride = opt('--out', null)
+  const rep = await runFullJsMiniBrainEvaluation({
+    ...(outOverride ? {outPath: resolve(outOverride)} : {}),
+    ...(archiveOverride ? {archiveOverride} : {}),
+    numCandidates,
+    maxRepairRounds
+  })
   const summarizeCkpt = c => ({
     archiveBytes: c.archiveBytes,
     archiveSha256: c.archiveSha256,

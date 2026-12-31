@@ -14,6 +14,8 @@ import {createCodeKnowledgeBase} from '../src/jsminibrain/kb-code.mjs'
 import {createEmptyProgramGraph, applyProgramEdit} from '../src/jsminibrain/ir.mjs'
 import {runNativeExportOnInput} from '../src/jsminibrain/runner.mjs'
 import {unpack} from '../src/vsa/index.mjs'
+import {mulberry32, sampleTopKSoftmax} from '../src/vsa/calls.mjs'
+import {createEmptyJsSessionState, runJsMiniBrainTurn} from '../src/jsminibrain/loop.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const SYNTAX_ASSETS = resolveSharedSyntaxAssetPaths(import.meta.dirname)
@@ -351,4 +353,116 @@ test('Full-fit jsminibrain-v2 parity (2283/2283), evaluation report, canonical t
     assert.equal(msgs[0]?.passedCount, 3)
     assert.equal(msgs[0]?.failedCount, 0)
   }
+})
+
+test('Policy-sampled Best-of-K keeps greedy parity at K=1, is deterministic with seed at K=4, and only scores visible examples', async () => {
+  // 1. PRNG & Top-K Softmax deterministic behavior
+  const r1 = mulberry32(42)
+  const r2 = mulberry32(42)
+  assert.deepEqual([r1(), r1(), r1()], [r2(), r2(), r2()])
+
+  const entries = [
+    {index: 10, score: 0.9},
+    {index: 20, score: 0.8},
+    {index: 30, score: 0.7},
+    {index: 40, score: -0.5}
+  ]
+  assert.equal(sampleTopKSoftmax(entries, 0, 4, r1), 10)
+  assert.equal(sampleTopKSoftmax(entries, 0.2, 4, null), 10)
+
+  const seenA = []
+  const seenB = []
+  const rngA = mulberry32(999)
+  const rngB = mulberry32(999)
+  for (let i = 0; i < 20; i++) {
+    seenA.push(sampleTopKSoftmax(entries, 0.25, 3, rngA))
+    seenB.push(sampleTopKSoftmax(entries, 0.25, 3, rngB))
+  }
+  assert.deepEqual(seenA, seenB)
+  assert(seenA.every(idx => idx !== 40), 'topK=3 must exclude lowest-scoring 4th entry')
+
+  // 2. End-to-end Best-of-K on a mock policy verifying greedy K=1 parity, K=4 determinism, and visible-only scoring
+  const config = await compileJsMiniBrainMenu()
+  const reader = await openSyntaxReader(readFileSync(SYNTAX_ASSETS.chunkerPath), {
+    wasm: existsSync(SYNTAX_ASSETS.wasmPath) ? readFileSync(SYNTAX_ASSETS.wasmPath) : null
+  })
+  const codeKb = createCodeKnowledgeBase({
+    sopText: readFileSync(resolve(ROOT, 'src/jsminibrain/schemas/k-js/catalog.sop'), 'utf8')
+  })
+
+  const samplingCalls = []
+  const makeMockPolicy = () => ({
+    mode: 'jsMiniBrain',
+    manifest: {argConditioning: 'successive'},
+    untrained: false,
+    begin(meta) {
+      samplingCalls.push(Boolean(meta?.sampling && meta.sampling.temperature > 0))
+      const plan = [
+        {type: 'tool.js-fn-def', args: {kind: 'fnkind.entry', returnType: 'type.num'}},
+        {type: 'tool.js-param-add', args: {fn: 'fn.1', ptype: 'type.num'}},
+        {type: 'tool.js-node-add', args: {fn: 'fn.1', op: 'op.arith_add', a: 'var.1', b: 'var.1', c: 'arg.none'}},
+        {type: 'tool.js-node-add', args: {fn: 'fn.1', op: 'op.return', a: 'node.1', b: 'arg.none', c: 'arg.none'}}
+      ]
+      let i = 0
+      return () => {
+        if (i < plan.length) return {call: plan[i++], stop: false, metrics: null, latencyMs: 0.1}
+        return {call: null, stop: true, metrics: null, latencyMs: 0.1}
+      }
+    }
+  })
+
+  const visExamples = [{inputs: [2], output: 4}, {inputs: [5], output: 10}]
+  const greedyRes = await runJsMiniBrainTurn({
+    text: 'Double the number n.',
+    examples: visExamples,
+    sessionState: createEmptyJsSessionState({exportName: 'solve'}),
+    policy: makeMockPolicy(),
+    reader,
+    codeKb,
+    config,
+    numCandidates: 1,
+    maxRepairRounds: 0
+  })
+  assert.equal(greedyRes.exchange.searchStats, undefined, 'K=1, R=0 must preserve exact single-pass greedy path')
+  assert.deepEqual(samplingCalls, [false])
+
+  samplingCalls.length = 0
+  const bestOf4Res = await runJsMiniBrainTurn({
+    text: 'Double the number n.',
+    examples: visExamples,
+    sessionState: createEmptyJsSessionState({exportName: 'solve'}),
+    policy: makeMockPolicy(),
+    reader,
+    codeKb,
+    config,
+    numCandidates: 4,
+    maxRepairRounds: 2,
+    samplingConfig: {seed: 2026}
+  })
+  assert.equal(bestOf4Res.exchange.searchStats.numCandidates, 4)
+  assert.equal(bestOf4Res.exchange.searchStats.candidatesEvaluated, 1, 'Should exit early when greedy passes all visible examples')
+  assert.equal(bestOf4Res.exchange.searchStats.repairRoundsUsed, 0)
+  assert.equal(bestOf4Res.exchange.searchStats.visibleExamplesCount, 2)
+  assert.equal(bestOf4Res.exchange.searchStats.bestVisibleStatus, 'all_passed')
+  assert.deepEqual(samplingCalls, [false])
+
+  // Failing visible example triggers all K=4 rollouts + R=2 repair rounds, never touching any hidden test object
+  samplingCalls.length = 0
+  const wrongExamples = [{inputs: [2], output: 999}]
+  const failRes = await runJsMiniBrainTurn({
+    text: 'Double the number n.',
+    examples: wrongExamples,
+    sessionState: createEmptyJsSessionState({exportName: 'solve'}),
+    policy: makeMockPolicy(),
+    reader,
+    codeKb,
+    config,
+    numCandidates: 4,
+    maxRepairRounds: 2,
+    samplingConfig: {seed: 2026}
+  })
+  assert.equal(failRes.exchange.searchStats.candidatesEvaluated, 4)
+  assert.equal(failRes.exchange.searchStats.repairRoundsUsed, 2)
+  assert.equal(failRes.exchange.searchStats.bestVisibleStatus, 'failed')
+  assert.deepEqual(samplingCalls, [false, true, true, true, false, true])
 })
