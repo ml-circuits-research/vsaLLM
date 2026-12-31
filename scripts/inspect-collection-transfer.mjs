@@ -10,6 +10,7 @@ import {solveCollection} from '../src/vsa/collection-choices.mjs'
 import {source} from '../training/specialist-run.mjs'
 import {loadFit, loadRuntime} from './circuit-runtime.mjs'
 import {REPO_ROOT} from './workspace-root.mjs'
+import {bySegment} from './reading-units.mjs'
 
 const layouts = ['combined', 'split', 'separate', 'split-reversed']
 const group = (rows, field) => Object.groupBy(rows, row => row[field])
@@ -23,7 +24,7 @@ function observeWrite(facts, trace, turn) {
   const [first, end] = trace.appended
   const {grounding, references} = trace.assertion ?? trace
   assert(first === facts.length && end === first + grounding.facts.length)
-  for (const fact of grounding.facts) facts.push({...fact, turn})
+  for (const fact of grounding.facts) facts.push({...fact, turn, inputTurn:trace.turn??turn})
   for (const {index, role, selected} of references ?? []) {
     assert(Number.isInteger(index) && index >= 0 && first + index < end)
     assert(role === 'subject' || role === 'object')
@@ -39,7 +40,10 @@ async function play(createSession, turns) {
     for (const [turn, {say}] of turns.entries()) {
       last = await session.turn(say)
       if (typeof last?.reply !== 'string' || !last.trace || typeof last.trace !== 'object') return null
-      observeWrite(facts, last.trace, turn)
+      if (last.trace.parts) {
+        for (const part of last.trace.parts) observeWrite(facts,part.trace,turn)
+        last={...last,trace:last.trace.parts.at(-1).trace}
+      } else observeWrite(facts, last.trace, turn)
     }
     return {facts, trace:last.trace, reply:last.reply}
   } catch {
@@ -76,7 +80,7 @@ function classify(row, played, typed) {
   const exactGoal = goalRelation && goalRoles
   const support = solution?.support
   const exactSupport = exactFacts && support?.length === facts.length && support.every((s,i) =>
-    s.index === i && s.scope === 'session' && s.version === i + 1 && s.turn === facts[i].turn)
+    s.index === i && s.scope === 'session' && s.version === i + 1 && s.turn === facts[i].inputTurn)
   const declined = trace.response === 'decline'
   const missing = !!played && !declined && !reply.trim()
   const right = !declined && reply === String(answer)
@@ -149,7 +153,7 @@ export async function inspectTransfer({held, createSession, solveTyped}) {
 }
 
 async function main() {
-  const {values} = parseArgs({options:{run:{type:'string'}}})
+  const {values} = parseArgs({options:{run:{type:'string'},runtime:{type:'string'},'by-segment':{type:'boolean'}}})
   assert(values.run, 'Require --run runs/<conversation>')
   const run = realpathSync(values.run)
   const root = realpathSync(join(REPO_ROOT,'runs')) + sep
@@ -164,11 +168,14 @@ async function main() {
   assert.equal(head.provenance.model, 'proceduralVSA')
   assert.equal(head.provenance.mode, 'collections')
   const {held, provenance} = source('proceduralVSA', 'graph-contrasts-v1')
-  const {createSession} = await loadRuntime({run})
+  const loader=values.runtime?(await import(pathToFileURL(realpathSync(values.runtime)))).loadRuntime:loadRuntime
+  const loaded = await loader({run})
+  const segmented=!!values['by-segment']
+  const createSession=segmented?async()=>bySegment(await loaded.createSession()):loaded.createSession.bind(loaded)
   const result = await inspectTransfer({held, createSession,
     solveTyped:(facts, goal) => solveCollection(head, facts, goal)})
   console.log(JSON.stringify({diagnostic:'controlled structural transfer, seen language forms',
-    split:'held', provenance, conversation:conversation.sha256, collections:head.sha256,
+    split:'held', segmented,provenance, conversation:conversation.sha256, collections:head.sha256,
     right:'literal final response, excluding declines',
     supportedRight:'correct answer selected from the returned result with exact facts, support and goal',
     typedRight:'separate call with supplied typed facts and goal only',

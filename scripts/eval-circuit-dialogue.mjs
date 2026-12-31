@@ -7,6 +7,7 @@ import {basename, dirname, join, resolve, sep} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {parseArgs} from 'node:util'
 import {REPO_ROOT, SOPWORLDS_ROOT} from './workspace-root.mjs'
+import {bySegment} from './reading-units.mjs'
 
 const suite = join(SOPWORLDS_ROOT, 'nlu-demo/benchmarks/webmeet/cases/vsallm-dev')
 const scorer = join(suite, 'score-vsallm-dev.mjs')
@@ -69,7 +70,8 @@ export async function evaluateDialogue({cases, createSession}) {
 
 async function main() {
   const path = {type: 'string'}
-  const {values} = parseArgs({options: {runtime: path, 'procedure-run':path, run: path, out: path, 'without-links': {type:'boolean'}, 'without-deduction': {type:'boolean'}}})
+  const {values} = parseArgs({options: {runtime: path, 'procedure-run':path, run: path, out: path,
+    'by-segment':{type:'boolean'},'without-links': {type:'boolean'}, 'without-deduction': {type:'boolean'}}})
   assert(values.runtime && values.run && values.out, 'Require --runtime PATH --run PATH --out runs/FILE.json')
   const runtime = realpathSync(values.runtime)
   const run = realpathSync(values.run)
@@ -94,8 +96,12 @@ async function main() {
   const enableDeduction = !values['without-deduction']
   const loaded = await loadRuntime({root: REPO_ROOT, run, enableDeduction,enableLinks,procedureRun})
   const loadMs = performance.now() - started
-  const result = await evaluateDialogue({cases, createSession: loaded.createSession.bind(loaded)})
+  const segmented=!!values['by-segment']
+  const createSession=segmented?async()=>bySegment(await loaded.createSession()):loaded.createSession.bind(loaded)
+  const result = await evaluateDialogue({cases,createSession})
   const report = {benchmark: 'vsallm-dev', casesSha256, scorerSha256,
+    segmented,evaluatorSha256:hash(readFileSync(new URL(import.meta.url))),
+    ...(segmented && {adapterSha256:hash(readFileSync(new URL('./reading-units.mjs',import.meta.url)))}),
     enableDeduction, enableLinks, procedureRun, runtime, runtimeSha256: hash(readFileSync(runtime)), run, loadMs, ...result}
   writeFileSync(out, JSON.stringify(report) + '\n', {flag: 'wx'})
   console.log(JSON.stringify({out, overall: result.overall, byKind: result.byKind,

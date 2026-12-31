@@ -200,11 +200,20 @@ function verify(report, suite, {identity,links,deduction}) {
     } else {
       check(count === row.count && pred.reply === pred.steps.at(-1).reply, 'Partial or mismatched prediction')
     }
+    let position=0
     for (const [index,{reply,trace}] of pred.steps.entries()) {
       check(typeof reply === 'string' && trace.turn === index && isDeepStrictEqual(trace.identity,identity),
         'Turn counter or runtime identity mismatch')
-      check(Boolean(trace.references) === Boolean(links && trace.grounding) && (deduction || !trace.derivation),
-        'Trace differs from enabled steps')
+      if (report.segmented) {
+        check(trace.parts?.length && trace.unit==='soplang-nlu/segment' &&
+          reply===trace.parts.map(p=>p.reply).filter(Boolean).join('\n'),'Incorrect aggregate reply')
+      }
+      for (const part of report.segmented?trace.parts:[{trace}]) {
+        const t=part.trace
+        check(t.turn===position++ && isDeepStrictEqual(t.identity,identity),'Unit identity mismatch')
+        check(Boolean(t.references) === Boolean(links && t.grounding) && (deduction || !t.derivation),
+          'Trace differs from enabled steps')
+      }
     }
     completed += count
   }
@@ -242,7 +251,10 @@ function main() {
     const raw = Buffer.from(predictions.map(p => JSON.stringify(p) + '\n').join(''))
     const compressed = gzipSync(raw,{level:9})
     outputs.set(file,compressed)
+    if(report.segmented) check(report.adapterSha256===sha(readFileSync(join(REPO_ROOT,'scripts/reading-units.mjs'))),
+      'Segment adapter differs from the recorded version')
     summary[key] = {casesSha256,scorerSha256,runtimeSha256,...runtimeRevision(runtimeSha256),
+      segmented:report.segmented,adapterSha256:report.adapterSha256,evaluatorSha256:report.evaluatorSha256,
       savedReportSha256:sha(bytes),enableDeduction,enableLinks,linkReferences:bound.links,deduction:bound.deduction,
       activeProfiles:bound.active,runtimeIdentity:bound.identity,loadMs,
       scheduledTurns,completedTurns,failedSessions,overall,byKind,file,sha256:sha(compressed),
