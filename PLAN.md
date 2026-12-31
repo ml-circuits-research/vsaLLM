@@ -1,5 +1,7 @@
 # One policy for conversation and executable SOP Lang solutions
 
+**Current design under review** · [Reusable circuits](CIRCUITS.md) · [Propunerea în română](CIRCUITS.ro.md). The design below is a research agenda. Implementation, experiments and fitting are on hold while the circuit interface is being settled.
+
 Owner direction, 31 December 2026. This is a research plan. The published V6c has no program construction tools. Separate jsMiniBrain model development ends here. The old branch and published artifacts remain historical controls. JavaScript export is outside the critical path.
 
 ## What should transfer
@@ -28,14 +30,9 @@ The old coding input could merge (10,4)→6 and (11,3)→8 with (2,4)→6 and (3
 - Verify `session-remember`, `session-recall`, `session-offer-correction`, `session-apply-correction`, `dialog-say` and `reason-render` by replaying reference actions outside model scoring. Check read-only equality and the subject of a pending offer first. Extend a contract only when an effect is missing. A single selected assertion cannot authorize other clauses.
 - Test explicit source references and action outcomes before adding prediction heads. `src/cognitive/loop.mjs` constructs workingMemory per part. Expose newly created typed results to later choices in that same part. Keep stable references to claims, participants, open issues and versions of results. A failed action must remain distinguishable from a fulfilled goal. Do not calculate an intention checklist from text in the runtime.
 - If calibrated data still leaves omissions, compare the current decoder with learned source selection and auxiliary prediction of remaining effects from the executed prefix. Allow repeated selection of a fragment, links across fragments and spans with no action. Only training gets reference coverage. Measure early STOP separately from wrong references and exhausted limits.
-- For programs, reuse the pure graph semantics in `exp/jsminibrain@a189800` under `src/jsminibrain/{ir.mjs,preview.mjs,schemas/js-ir/}`. Keep decomposition offline. Audit sourced concepts before reuse in the existing knowledgeBase. No second runtime catalog, source execution, native runner, JavaScript compiler or legacy weights on the inference path.
+- For programs, reuse the pure graph semantics in `exp/jsminibrain@a189800` under `src/jsminibrain/{ir.mjs,preview.mjs,schemas/js-ir/}`. Keep the legacy decomposition script offline. At runtime the same vsaLLM selects its own decomposition. Audit sourced concepts before reuse in the existing knowledgeBase. No second runtime catalog, source execution, native runner, JavaScript compiler or legacy weights on the inference path.
 
-Proposed interface for the experiment, subject to reference replay
-
-1. Bind typed parameters to source references. Represent scoped iteration variables and function parameters explicitly. Lists keep their order and identity.
-2. `program.node(op, operands, scope)` returns an immutable expression reference. The model chooses the operator, dependency edges and scope. Replacing a dependency creates a new expression. No task-specific operators.
-3. `program.run(root, bindings)` validates types, arity, scopes, dependency cycles and resource limits, then evaluates using the pure interpreter. Return a typed result or diagnostic with source and version. Keep interpreter limits separate from policy STOP. The program has no session-write or external I/O capability.
-4. Decision may render a result, change an expression, request clarification, explicitly store a supported fact, or stop. A subsequent request can bind new values to a prior expression. Invalidate dependent results on correction. Preserve a trace for the original answer.
+The [circuit design](CIRCUITS.md#3-a-small-interface-for-arbitrary-composition) supersedes the earlier node editor proposal. Track definitions, invocations and runs separately. Preserve parameter identity and lexical capture, and make intermediate definitions selectable at the next decision.
 
 Version `src/tools/menu.mjs` and verify the archive contract in `src/vsa/network.mjs`. Repack and refit the one policy for a changed menu. Preserve the exact V6c comparison path.
 
@@ -48,8 +45,11 @@ For a list of charges and threshold t, sum the individual excesses. With [8,12,1
 | A | Scalar operations per item | Execute one selected operation |
 | B | General collection operators and operands | Apply each selected operator immediately and return values |
 | C | The same operators on parameter references, then run | Evaluate the composed expression on bound values and allow later reuse |
+| D | Existing reasoning tools, including direct calculations | Execute their current contracts on supported problems |
 
-A versus B isolates moving repetition into primitives. B versus C tests deferred composition and reuse. Give B equal access to past operations, results and data. Keep training families, parameter capacity, example access, candidate sources, splits, seeds and inference opportunities matched. Report supervision volume, training compute and sensitivity to budget. Avoid forcing A to fail at the default eight calls. First compare where all reference solutions fit, then report actual resource curves, unsupported cases and truncations. Include direct existing reasoning tools where applicable.
+A versus B changes both the available operations and the number of decisions. Compare matched decision counts where possible and report curves over input length separately. B and C must share the same operators, including higher-order operations. Give B a reference to its past call sequence as a unit with explicit argument replacement. Distinguish reuse of an earlier call from selection of a new function as a child of an unrelated parent. Match follow-up budgets, example access, candidate sources, model capacity, splits and seeds. Report supervision volume, training compute and sensitivity to budget. Avoid forcing A to fail at the default eight calls. Compare where all reference solutions fit, then report actual resource curves, unsupported cases and truncations.
+
+Include changes to a nonfinal parameter, operation changes, distracting values, hypothetical versus persistent updates and turns requiring no calculation. Keep every worked example here and in the design document in development only. Report visible-example successes that fail on fresh inputs separately.
 
 Compare first answers, fresh inputs, longer lists, unseen compositions and changed goals separately. Count neural decisions, interpreter steps, elapsed time and memory. Check behavior on independent inputs, allowing equivalent programs. If B explains the gain, prefer B for one-shot questions. If C helps only on reuse, limit the claim accordingly. If neither helps, inspect the earliest divergence before generating more data.
 
