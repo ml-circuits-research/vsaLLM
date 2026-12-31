@@ -62,6 +62,9 @@ export async function stageJsMiniBrainWebBundle({
   wasmPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
 } = {}) {
   assertSafeTargetDir(targetDir)
+  const demo = join(SOPWORLDS, 'nlu-demo')
+  const navigation = resolve(targetDir) === join(demo, 'docs/jsMiniBrain')
+    ? await import(join(demo, 'scripts/demo-nav.mjs')) : null
   rmSync(targetDir, {recursive: true, force: true})
   mkdirSync(join(targetDir, 'assets'), {recursive: true})
 
@@ -111,6 +114,7 @@ export async function stageJsMiniBrainWebBundle({
   const standaloneSrc = readFileSync(join(targetDir, 'standalone-runner-worker.mjs'), 'utf8')
   assert(!standaloneSrc.includes('./src/'), 'standalone-runner-worker.mjs must remain 100% standalone with zero src/ imports')
 
+  navigation?.installDemoNav(targetDir, 'jsMiniBrain')
   const files = inventoryDir(targetDir)
   for (const relPath of Object.keys(files)) {
     for (const forbidden of [
