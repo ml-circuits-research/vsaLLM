@@ -9,9 +9,9 @@ Created to preserve complete context across subscription reset (owner directive,
 
 | Repo / Worktree | Branch | HEAD SHA | Push Status | State / Notes |
 | --- | --- | --- | --- | --- |
-| `/home/salboaie/work/sopworlds/vsaLLM` | `main` | `73bcdb0` | `=== origin/main` | Stage 1 + Stage 2A..2E-3 (`e35eb10`) + Track 4 lazy-indexed 180k KB (`421c8c0`, `77b8fd7`, `f0a46db`, `73bcdb0`). **`108/108` tests PASS**, `npm run audit` PASS. |
-| `/home/salboaie/work/sopworlds/sop-llm-dataset` | `main` | `85af492f` | `=== origin/main` | WordNet 3.1 (`language-1`), VerbNet 3.4 (`procedures-1`), and `k.encyclopedia` (`180,118` YAGO 4.6 + PubChem records: `places-3`, `biography-1`, `general-1`, `general-2`; `0` schema/circuit errors). |
-| `/home/salboaie/work/sopworlds/nlu-demo` | `main` | `23fc29c` | `=== origin/main` | Stage 2E staged in `docs/vsaLLM/`. **NEVER touch** pre-existing modified `tests/comparison-browser.mjs`, untracked reviewer files, or frozen `WebMeet` root (`b6037059d6701cd8`, `323` files, `69` assets). |
+| `/home/salboaie/work/sopworlds/vsaLLM` | `main` | `d0c56d0` | `=== origin/main` | Stage 1 + Stage 2A..2E-3 (`e35eb10`) + Track 4 lazy-indexed 180k KB (`73bcdb0`) + `v6`/`v7` generators (`9a27823`) + packer `partCalls`/farewell/`--max-social-share` (`1e74d99`, `5552e60`) + `TODO-next.md` (`1cb59aa`) + single-KB `verify-py-js-parity.mjs` (`d0c56d0`, **`13,931/13,931 = 100.00%`**). |
+| `/home/salboaie/work/sopworlds/sop-llm-dataset` | `main` | `3c34a3f1` | `=== origin/main` | WordNet 3.1 (`language-1`), VerbNet 3.4 (`procedures-1`), `k.encyclopedia` (`180,118` records, `85af492f`), `vsallm-generic-v6` (`8,000/800`) + `vsallm-public-train-v7` (`3,774/257`, `b9d91ec4`), and compressed `jsminibrain-v2` (`1.10 MiB`, `7,093` episodes / `84,592` decisions, `3c34a3f1`). All `check-batch.py` = `ok` (`0` leaks). |
+| `/home/salboaie/work/sopworlds/nlu-demo` | `main` | `6745a3d8` | `=== origin/main` | Stage 2E staged in `docs/vsaLLM/` (`23fc29c`) + **`jsMiniBrain-v2` (`step-10000.zip`) staged in `docs/jsMiniBrain/`** + `benchmarks/webmeet/cases/jsminibrain-dev/` + `results/jsminibrain-dev/` (`6745a3d8`). **NEVER touch** pre-existing modified `tests/comparison-browser.mjs`, untracked reviewer files, or frozen `WebMeet` root (`432` files, digest `69afdab5136844ea`). |
 | `/home/salboaie/work/sopworlds/wireVM-webmeet` | `main` | `9b163c85` | **FROZEN** | **DO NOT TOUCH.** |
 | `.worktrees/vsallm-agentic-runc` | `exp/agentic-wm-runc` | `756c7b6` | local only | `Run C2` ready on top of `73bcdb0`: **`112/112` tests PASS**, `npm run audit` PASS. Intra-turn `@wm.delta.*` refresh + `1:1` balanced declarative-setup (`rejected: STOP` & `rejected: dialog-say`) vs genuine-social contrasts + `--enable-value-head false`. |
 | `.worktrees/vsallm-jsminibrain` | `exp/jsminibrain` | `454e487` | local only | `jsMiniBrain-v2` trained (`gpu-f47707a4cb26`, `28m09s`) & evaluated (`runs/jsminibrain-v2-eval-report.json`), **`111/111` tests PASS**, direct SOPLang `preview.mjs` primary + clean human-readable JS exporter + `/nlu-demo/jsMiniBrain/` workspace (`web-jsminibrain/`). Dataset export to `sop-llm-dataset/.../batches/jsminibrain-v2/authored/train.jsonl.gz` in progress via `7ef58472`. |
@@ -80,17 +80,23 @@ Created to preserve complete context across subscription reset (owner directive,
 
 ---
 
-## 4. Exact Resume Runbook (Copy-Paste Steps)
+## 4. Live Autonomous `pworker` GPU Queue & Exact Resume Runbook
 
-1. **Finish & Push Compressed Datasets (`sop-llm-dataset` `main`, strictly serial commits):**
-   - Verify `jsminibrain-v2` batch: `sop-llm-dataset/datasets/common/simulation/batches/jsminibrain-v2/authored/train.jsonl.gz` + `README.md` + `manifest.json` + `sources.json`; `python3 wireVM-webmeet/tools/check-batch.py` (`exit 0`).
-   - Copy/compress `.worktrees/vsallm-v5-data/runs/batches/vsallm-generic-v6/` and `vsallm-public-train-v7/` into `sop-llm-dataset/datasets/common/simulation/batches/`, run `check-batch.py` against all suites (`vsallm-dev`, `jsminibrain-dev`, `reasoning`, `dialogue`, `context`), commit, and SSH-push `sop-llm-dataset` `main`.
-   - *(Optional later)*: Paraphrase `external-data/scriptahub-world-as-a-system/splits/train-700.jsonl` via `Hydrogen` or local `Qwen4-35B-A3B` (`dev-150` / `sealed-150` untouched!) into `vsallm-world-system-v8`.
-2. **Pack `runs/pack-r5` on `vsaLLM` `main` (`73bcdb0` + `v6`/`v7` scripts):**
-   - Include `vsallm-public-train-v7` + `vsallm-generic-v6` + `v1..v5` + `reasoning*` + `moved-objects-v53` + `smalltalk-coherence186`.
-   - Exclude the `971` audited noisy multi-clause `act.farewell` rows AND cap pure-social `smalltalk*` `["tool.dialog-say"]`-only turns to `<= 20%`.
-   - Verify `Stage 2E-3` strict `verifyReplayedTurnOutcome` + 30-step GPU trial (`try-v5`) + `node scripts/verify-py-js-parity.mjs` (`100.00%` Float32 & WASM).
-3. **Run Controlled `V5` GPU Fits via `pworker` (strictly 1 GPU job at a time, `SOP_GPU_MEM_FRACTION=0.38`, `< /dev/null`):**
+**Active `pworker` GPU jobs (running autonomously on `runs/pack-r5` — `112,156` episodes, `316,493` decisions, `13,931` holdout, `0` leaks/contradictions/collisions, `dialog-say = 4.9%`, `try-v5` parity `13,931/13,931 = 100.00%` Float32 & WASM):**
+- **`fit-v5-none`:** **`gpu-1de41c5f4901`** (state: `running`, passed step `500`, `8.28 GiB`, `192d/4L/768ff`, `7` epochs, `none`, `margin=0.0`) -> `runs/fits/v5-none-{best,last,soup}.zip`
+- **`fit-v5-successive`:** **`gpu-55550c08dec5`** (state: `queued` behind `gpu-1de41c5f4901`, `192d/4L/768ff`, `7` epochs, `successive`, `margin=0.15`) -> `runs/fits/v5-succ-{best,last,soup}.zip`
+- *Note for `Run C2` (optional Arm 3 from `.worktrees/vsallm-agentic-runc` @ `756c7b6`):* `gen-vsallm-runc-prefs.mjs --per-slice 75` generated all balanced pairs with `0` `vsallm-dev` leaks, needing only `manifest.json` written before line `2224`'s `check-batch.py` call (or `--write`!).
+
+**When the two GPU jobs finish (check via `pworker gpu-job show <id>`):**
+
+1. **All datasets are ALREADY committed & pushed to `sop-llm-dataset` `origin/main` (`3c34a3f1`):**
+   - `jsminibrain-v2` (`1.10 MiB` `train.jsonl.gz`), `vsallm-generic-v6` (`8,000/800`), `vsallm-public-train-v7` (`3,774/257`), and `k.encyclopedia` (`180,118` records).
+   - `docs/jsMiniBrain/` (`step-10000.zip`) is already committed & pushed in `nlu-demo` (`6745a3d8`).
+2. **Pack `runs/pack-r5` (already built on disk; reproducible command):**
+   ```bash
+   node training/replay-and-pack.mjs --run B --max-social-share 0.20 --workers 10 --out runs/pack-r5
+   ```
+3. **Resubmit / Run `V5` GPU Fits (reference commands — already queued!):**
    ```bash
    export PWORKER_HOME=/home/salboaie/work/sopworlds/.pworker-home
    # Arm 1: V5-none (~26-28 min)
