@@ -92,3 +92,28 @@ The script also round-trips one authored program through SOP Lang and checks six
 2. Split entire conversations, worlds and normalized solution families before paraphrasing. Hold out both unfamiliar wording and novel operator compositions separately. Use state and intended effect to commission natural requests. Verify resulting labels by execution and independently check wording against intent. Use actual policy states for recovery episodes. Keep reference traces out of inference.
 3. Compare existing data to contrastive data with fixed representation. Then change one representation choice under fixed data. Run data checks before fits and use pworker for heavy jobs. Evaluate supervised replay, actual choices and final outcomes separately. Keep the browser path identical.
 4. Compare dialogue alone, computation alone as an experimental control, and joint training of the same architecture. Include mixed turns, subsequent corrections and ordinary conversation where no program should run. Keep separate attribution for each specialist and vsaLLM. Report answers, persistent state, omissions, forbidden actions, unresolved questions, resource failures and losses by family. No aggregate substitute for those measures.
+
+## 5. First calibration on existing training programs
+
+Run from this repository with the clean archived worktree at `a189800`. The command only reads `jsminibrain-v2/authored/train.jsonl.gz` in the dataset repository. It checks the batch manifest and does not read evaluation sets, fit a model or change a dataset.
+
+```sh
+node scripts/inspect-circuit-reuse.mjs ../.worktrees/vsallm-jsminibrain
+```
+
+**What this checks.** Can a fragment derived from multiple training programs replace part of a different known solution, with the new arguments and the original wiring intact? This is a structural calibration with the entire reference program visible. It cannot measure whether a model can find the right procedure from a request. Both sources below use their training partitions and are seen development material for this calibration.
+
+- From 2,619 construction episodes, use the 703 original APPS and 174 original MBPP IDs. Leave out 1,337 rephrasings and 405 synthetic constructions. Replay the recorded edits with the archived graph implementation. All 877 reproduced their 1,732 visible examples. These examples were provided with the source solutions.
+- Exclude expressions that only build constants. This removes 3,236 of 11,192 APPS non-return nodes and 523 of 2,973 MBPP nodes. Search within a function over arithmetic, comparisons, logic, conditionals, indexing, field access and length. Grow rooted fragments one dependency layer at a time. Keep fan-out across consumers and captures as explicit boundary inputs. Normalize IDs by first reference and retain operand order, repeated references, declared types and dependency on data. This has no coverage claim for entire loops or recursive algorithms.
+- Discover only on APPS. Require recurrence across distinct parent operation sequences, grouped per function after removing constant-only work. Freeze the resulting dictionary. Of 174 MBPP programs, 19 share an APPS parent sequence and remain outside the transfer tally. This coarse grouping can merge distinct programs and cannot establish independence of algorithm families.
+- Match structural candidates before looking at the probe execution. Prefer larger non-overlapping fragments. Expand the APPS definitions with MBPP bindings, assert exact graph equality and replay the supplied examples. A witnessed match requires all its operations in one recorded call frame. The archived interpreter records a bounded prefix of frames. A missed observation does not establish that a branch is unreachable.
+
+| Dictionary from APPS | Fragments | MBPP programs with a structural match / 155 | With a witnessed match / 155 | With multiple witnessed matches / 155 |
+| --- | ---: | ---: | ---: | ---: |
+| Repeated structure | 189 | 95 | 78 | 43 |
+| Also witnessed in distinct APPS parent shapes | 158 | 81 | 80 | 42 |
+| Same, excluding logic and conditional operations | 82 | 25 | 25 | 2 |
+
+The last two controls were added after inspecting initial matches. Greedy replacement can obscure a smaller executed match behind a larger unexecuted one. That explains why a smaller dictionary can score more witnessed matches. The compiler emits conditionals for overloaded addition and loop control. Removing them also removes genuine logic. The difference is **not** a count of compiler artifacts. The last control found 24 two-node occurrences and three three-node occurrences. None of the fragments are installed in proceduralMemory or accepted as training labels.
+
+**Next check.** Recover the graph before editor expansion and record the origin of compiler-generated nodes. Compare the same original problem IDs. Count useful substitutions only after varying inputs, checking outputs against independent evidence and testing an unseen parent composition. Keep semantic selection and conversational transfer as separate questions. Do not scale by duplicating these traces.
