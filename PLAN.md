@@ -216,3 +216,33 @@ node scripts/eval-circuit-dialogue.mjs --runtime scripts/circuit-runtime.mjs --r
 node scripts/inspect-circuit-state.mjs R32=runs/r32-eval-1.json
 node scripts/inspect-collection-transfer.mjs --run runs/r32-dialogue-1
 ```
+
+## 8. R33 paired reading experiment, 31 December 2026
+
+Both reviewers independently identified reading and scope as the next experiment. The only intervention here was to pass the complete source slices from soplang-nlu to the same trained R32 session in order. Each slice went through the entire policy without an assigned role. All nonempty replies were retained and joined, including incompatible ones. The official benchmark still scored one final reply per conversation. The 2,509 input turns generated 3,771 policy inputs. This diagnostic changes the granularity of history and the number of decisions as well as what each decision sees.
+
+| Known development results | R32 | R33 |
+|---|---:|---:|
+| Correct / wrong / declined / empty | 100 / 210 / 247 / 48 | 111 / 201 / 244 / 49 |
+| Correct among answers graded right or wrong | 32.3% | 35.6% |
+| Correct single outputs other than a decline | 84 | 91 |
+| Correct graph conversations | 13 / 55 | 23 / 55 |
+| Correct graph conversations with a single output | 13 / 55 | 19 / 55 |
+| Exact supporting facts and correct final reply on the combined graph contrast layout | 82 / 180 | 180 / 180 |
+
+Across all categories, 25 previously missed conversations became right and 14 previously right conversations regressed. R33 produced several replies on the final turn of 22 conversations. Four received credit, all on graphs. Both runs received credit for 16 justified declines. See [the reply audit](https://github.com/ml-circuits-research/nlu-demo/blob/main/benchmarks/webmeet/results/vsallm-dev/vsallm-r33-replies.json). The [paired diagnostic](https://github.com/ml-circuits-research/nlu-demo/blob/main/benchmarks/webmeet/results/vsallm-dev/vsallm-r33-structural-transfer.json) reached all 180 problems in all four layouts with exact facts. Identical wording across layouts makes it possible for split input to become the same sequence. This tests reading boundaries on familiar language. It gives no independent estimate of language generalization. No public model changed.
+
+Reproduce with scripts at 341da2c and the saved R32 profiles. The adapter was checked against the same reader revision. Use pworker for both rollouts. The final report script is at efa28b4.
+
+```sh
+export SOPWORLDS_ROOT="$(dirname "$PWD")"
+mkdir runs/r32-control-snapshot
+git archive 34ee78c src scripts/circuit-runtime.mjs scripts/workspace-root.mjs | tar -C runs/r32-control-snapshot -xf -
+node scripts/eval-circuit-dialogue.mjs --run runs/r32-dialogue-1 --runtime runs/r32-control-snapshot/scripts/circuit-runtime.mjs --by-segment --out runs/r33-segments.json
+node scripts/inspect-collection-transfer.mjs --run runs/r32-dialogue-1 --runtime runs/r32-control-snapshot/scripts/circuit-runtime.mjs --by-segment
+node scripts/inspect-circuit-replies.mjs runs/r32-eval-1.json runs/r33-segments.json
+```
+
+Two changes deliberately excluded from this comparison need fresh measurement. 42de0b3 projects sourced fields before legacy answer rendering can hide conflicts. 5f9ab0c keeps article tokens for intent and marks their quantity readings as implicit candidates in arithmetic. Across 2,887 arithmetic training rows, 1,105 contained an article candidate and none required it as the sole mention of one. Distinct occurrences of equal explicit quantities still have shared usage flags. Earlier fits and later representations must be distinguished.
+
+The next decision is how to keep the scope of a statement separate from the scope of the reply. A visitor turn may contain many statements or goals. Preserve the original turn, its source positions and all offered results. Learn which requests need answers before rendering. Do not discard inconvenient replies or silently prioritize the final clause. Test this on the prior data before further scaling. Then extend typed reference binding to previously absent entity-valued goals and make the evidence available to all three policies.
