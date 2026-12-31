@@ -20,6 +20,20 @@
 
 **Ce învățăm din conversații?** Pentru `deductionVSA` putem folosi ca semnal de antrenare faptul că o concluzie corectă a contribuit ulterior la o rezolvare. Modelul primește numai ce era disponibil atunci. Faptul că o concluzie a rămas nefolosită într-o conversație nu dovedește că este inutilă. Pentru `proceduralVSA` știm deja scopul și urmărim contribuția la soluție. Cele două colecții din `proceduralMemory` pot folosi aceleași subcircuite învățate.
 
+## Primul prototip și datele celor trei modele
+
+[Planul de implementare și rezultatele verificării inițiale](PLAN.md) separă descoperirea procedurilor de folosirea lor într-o discuție. În [depozitul de date](https://github.com/ml-circuits-research/sop-llm-dataset/tree/main/datasets/common/simulation/batches/vsaLLM) păstrăm loturi separate pentru fiecare model. V6c rămâne doar pentru comparație. Nu îi preluăm ponderile, predicțiile, deciziile sau răspunsurile ca etichete.
+
+**Cum obținem multe exemple cu cost mic.** O problemă rezolvată conține mai multe alegeri verificabile. Din program recuperăm operațiile, valorile care trec între ele și argumentele care pot varia. Dintr-o demonstrație recuperăm premisele comune și concluziile intermediare. Încercăm întâi procedurile învățate. Comparăm fragmentele rămase între probleme diferite, facem parametri din diferențele permise și desfacem fiecare apel ca să verificăm dacă reconstituie calculul. Apoi schimbăm datele, ordinea argumentelor și condițiile. Verificăm rezultatele independent când avem probe suplimentare. Variantele unei probleme rămân împreună. În Git păstrăm exemplele canonice comprimate. Refacem local combinațiile, candidații și istoricul de calcul.
+
+**Ce poate dovedi prima probă.** Am regăsit calcule comune între programe de antrenare APPS și MBPP. O parte din asemănări țin de compilator. Această probă vede soluția. Următoarea cere alegerea procedurii și a argumentelor fără soluția de referință. Verificăm separat ce poate deduce primul model din fapte și ce poate calcula al doilea dintr-un scop. Urmează o probă cu text liber, în care modelul de conversație stabilește el însuși sensul cererii. Pentru comparația cu Qwen3 1.7B folosim aceleași 605 conversații din demo, inclusiv cazurile dificile.
+
+**Când se schimbă o afirmație.** Înainte de decizia vsaLLM folosim conținutul nou doar provizoriu. O ipoteză sau un citat nu schimbă faptele. După ce vsaLLM autorizează o actualizare, verificăm din nou consecințele afectate. Păstrăm o concluzie cât timp are cel puțin o justificare completă, bazată pe premise încă valide. Un cerc de concluzii care se susțin numai între ele nu e o justificare.
+
+**Când lipsește ceva.** Memoria de lucru indică dacă mai există referințe neafișate. Modelul poate cere extinderea selecției. Dacă o implicație nu a fost calculată încă, vsaLLM poate solicita o deducție orientată spre relația lipsă. În timpul unei rezolvări, proceduralVSA întoarce ce îi lipsește și unde poate relua calculul. Același rezultat obținut pe două căi păstrează justificările distincte, cu versiunile premiselor. La antrenare verificăm că două continuări diferite ale aceluiași dialog nu modifică intrările disponibile înaintea lor.
+
+**Cine salvează o definiție.** Construirea sau revizuirea unei funcții poate fi chiar scopul delegat prin `solve`. proceduralVSA întoarce definiția ca rezultat. vsaLLM decide separat dacă o păstrează în sesiune și dacă o folosește acum.
+
 ## Prioritatea actuală
 
 **Vrem ca sistemul să poată învăța metode noi și să le combine, fără să-i schimbăm codul pentru fiecare clasă de probleme.** Primul lucru pe care trebuie să-l construim este procesul complet prin care mai multe rezolvări dau naștere unei proceduri reutilizabile. Aceasta poate deveni apoi o parte din altă procedură învățată prin același proces.
@@ -112,7 +126,7 @@ Aceste relații se pot combina la orice nivel. Le reprezentăm prin referințe l
 
 **Cum alegem o combinație coerentă.** Legăturile pot depinde una de alta. Dacă două intrări trebuie să descrie același obiect, alegerea sursei pentru prima restrânge sursele valide pentru a doua. Propun ca modelul să vadă legăturile deja alese când o prezice pe următoarea. Astfel poate construi treptat un apel fără să enumerăm toate combinațiile posibile. Când mai multe variante rămân plauzibile, le păstrăm separat până avem suficiente informații pentru a decide.
 
-**Cum evităm să depindem de prima alegere.** Modelul poate deschide un subscop precizând ce rezultat lipsește, pentru ce subiect și în ce rol, chiar dacă metoda nu e încă disponibilă. Poate selecta mai multe încercări de calcul izolate. Executorul verifică numai variantele alese și întoarce dovezi ori erori. vsaLLM decide ce păstrează, dacă mai caută sau se oprește. Încercările nu pot produce efecte în sesiune. Epuizarea resurselor nu dovedește că nu există soluție.
+**Cum evităm să depindem de prima alegere.** Modelul poate deschide un subscop precizând ce rezultat lipsește, pentru ce subiect și în ce rol, chiar dacă metoda nu e încă disponibilă. Poate selecta mai multe încercări de calcul izolate. Executorul verifică numai variantele alese și întoarce dovezi ori erori. proceduralVSA decide ce încercări interne continuă. vsaLLM decide dacă mai cere o rezolvare sau încheie turul. Încercările nu pot produce efecte în sesiune. Epuizarea resurselor nu dovedește că nu există soluție.
 
 **Ce păstrăm între decizii.** Starea de execuție păstrează graful apelurilor și rezultatele. `workingMemory` prezintă pentru alegerea curentă scopul, intrările deschise, rezultatele relevante și metodele disponibile. După un rezultat nou putem relua căutarea pentru ce a rămas de rezolvat. Modelul poate cere detalii prin referințe, fără să primească din nou toate datele procesate. `sessionState` păstrează scopurile care continuă în conversație și informațiile confirmate. `history` păstrează ce s-a întâmplat. O valoare intermediară nu devine automat un fapt despre lume.
 
@@ -377,7 +391,7 @@ Există o limită importantă. Un registru păstrează numai scopurile observate
 
 **2. Monitorizarea rezultatului, o parte din metacogniție.** Încrederea și corectitudinea pot fi diferite. [Fleming](https://pubmed.ncbi.nlm.nih.gov/37722748/)
 
-La planificarea din secțiunea 8, un plan de 13 ore poate fi valid, deși există unul de 10. Verificăm separat dacă procedura se aplică, dacă a rulat, dacă rezultatul respectă constrângerile și dacă justifică exact afirmația cerută. Oprirea căutării din lipsă de resurse lasă optimul nedemonstrat. O nouă încercare care repetă aceeași alegere pe aceleași date trebuie să fie vizibilă ca atare. vsaLLM decide dacă schimbă metoda, cere date sau comunică limita.
+La planificarea din secțiunea 8, un plan de 13 ore poate fi valid, deși există unul de 10. Verificăm separat dacă procedura se aplică, dacă a rulat, dacă rezultatul respectă constrângerile și dacă justifică exact afirmația cerută. Oprirea căutării din lipsă de resurse lasă optimul nedemonstrat. O nouă încercare care repetă aceeași alegere pe aceleași date trebuie să fie vizibilă ca atare. proceduralVSA poate schimba metoda pentru același scop. vsaLLM decide dacă cere date sau comunică limita.
 
 **3. Memoria sursei.** Pentru a folosi corect o amintire contează și de unde provine. [Johnson, Hashtroudi și Lindsay](https://pubmed.ncbi.nlm.nih.gov/8346328/)
 

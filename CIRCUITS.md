@@ -20,6 +20,20 @@
 
 **What can we learn from conversations?** Later use of a supported implication supplies a possible training signal for `deductionVSA`. Its input contains only information available at the time. Non-use in one conversation does not prove irrelevance. For `proceduralVSA` a goal is already available and we can track actual contribution to the solution. Both collections in `proceduralMemory` can reuse learned subcircuits.
 
+## First prototype and the three training sets
+
+The [implementation plan and calibration](PLAN.md) distinguish discovering a reusable procedure from choosing it during a conversation. Keep [versioned training batches](https://github.com/ml-circuits-research/sop-llm-dataset/tree/main/datasets/common/simulation/batches/vsaLLM) separate by policy. V6c is strictly a comparison. Never initialize from its weights or use its predictions, choices or answers as supervision.
+
+**Low-cost supervision.** Each solved problem can supply multiple verified choices. Recover data dependencies from the program and premise dependencies from proofs. Try existing procedures first. Compare remaining fragments across different problems, parameterize admissible differences, expand the new calls and check the original computation. Vary inputs, operand order and conditions. Verify results independently where additional evidence exists. Keep related variants together. Track only compressed canonical examples in Git. Rebuild candidates, combinations and execution histories locally.
+
+**Scope of the pilot.** The APPS to MBPP training probe sees reference solutions and detects some compiler artifacts. Next require a method and its arguments without the reference solution. Measure deduction from given facts separately from computation with a given goal. In the conversation experiment vsaLLM must infer the request from natural language. Use the unchanged 605 demo conversations for comparison to Qwen3 1.7B.
+
+**Evidence changes.** Treat new clauses as provisional before vsaLLM decides their status. A quote or hypothesis cannot change confirmed facts. After an authorized update, recheck affected consequences. Retain a conclusion only with at least one complete justification rooted in valid premises. Self-supporting cycles are insufficient.
+
+**Missing evidence.** Expose truncation and let the model request a wider view. When an implication was never computed, vsaLLM may request a focused derivation of a missing relation. Within a solution proceduralVSA returns outstanding inputs and a continuation. Equivalent claims from both paths retain distinct versioned justifications. Check that different future continuations of the same dialogue prefix leave current inputs and candidate sets unchanged.
+
+**User definitions.** Building or revising a function can itself be the goal delegated through `solve`. proceduralVSA returns the definition as a pure value. vsaLLM decides separately whether to save it and whether to apply it now.
+
 ## Current priority
 
 **The system should learn and compose new methods without changing its code for each problem family.** First build the full process through which multiple solutions yield a reusable procedure. That procedure can become part of another one learned through the same process.
@@ -112,7 +126,7 @@ These relations compose at every level through references to results and their s
 
 **Consistent combinations.** Bindings can depend on one another. When two inputs must describe the same subject, selecting the first source restricts the valid sources of the second. Condition each dependent binding on previous choices. This allows incremental construction without enumerating every possible tuple. Preserve plausible alternatives separately until evidence resolves them.
 
-**Beyond the first choice.** Within `solve`, `proceduralVSA` may open a subgoal by identifying a missing result, subject and role even without an available producer. It can select multiple isolated pure trials. Execution checks only the selected branches and returns evidence or errors. vsaLLM chooses which to keep, whether to search further and when to stop. No trial may commit session effects. Resource exhaustion does not prove impossibility.
+**Beyond the first choice.** Within `solve`, `proceduralVSA` may open a subgoal by identifying a missing result, subject and role even without an available producer. It can select multiple isolated pure trials. Execution checks only the selected branches and returns evidence or errors. proceduralVSA chooses internal retries. vsaLLM decides whether to delegate again or end the turn. No trial may commit session effects. Resource exhaustion does not prove impossibility.
 
 **Between decisions.** Execution state holds the graph and its results. `workingMemory` shows the current goal, open inputs, relevant results and candidate methods. Each new result can refresh the search for unresolved work. The neural input need not contain the entire history or every processed item. `sessionState` holds ongoing goals and confirmed information. `history` records what happened. Intermediate values never become assertions about the world by default.
 
@@ -364,7 +378,7 @@ A goal record can track only what the policy noticed. Also surface source fragme
 
 **Monitoring results.** Confidence can diverge from task performance. [Fleming](https://pubmed.ncbi.nlm.nih.gov/37722748/)
 
-The scheduling example below admits a feasible 13-hour plan and a better 10-hour one. Record applicability, execution outcome, constraint satisfaction and evidence for the requested claim separately. Exhausted search alone cannot establish optimality. A repeated failed attempt with unchanged inputs should be visible to Decision. vsaLLM chooses whether to switch strategy, seek information or communicate uncertainty.
+The scheduling example below admits a feasible 13-hour plan and a better 10-hour one. Record applicability, execution outcome, constraint satisfaction and evidence for the requested claim separately. Exhausted search alone cannot establish optimality. A repeated failed attempt with unchanged inputs should be visible to Decision. proceduralVSA can change methods within the same goal. vsaLLM chooses whether to seek information or communicate uncertainty.
 
 **Source monitoring.** Using a remembered claim depends on attributing its origin correctly. [Johnson, Hashtroudi and Lindsay](https://pubmed.ncbi.nlm.nih.gov/8346328/)
 
