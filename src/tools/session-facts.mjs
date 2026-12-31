@@ -29,6 +29,7 @@ import {
   LEADING_ART,
   PREPOSITIONS,
   FIRST_PERSON,
+  FIRST_PERSON_PRONOUNS,
   MODALS,
   SECOND_PERSON,
   WH_WORDS,
@@ -582,21 +583,41 @@ async function findInheritedUnitInClauses(clauses, targetClause, kb) {
   return null
 }
 
+function bareProperNominal(proj, clause, comp) {
+  if (comp?.kind !== 'nominal' || comp.marker || comp.negated || comp.trailingModifier ||
+      comp.possessorTokens?.length || comp.ofTokens?.length) return false
+  const nominal = proj.nominalMentions.find(m =>
+    m.sentIdx === clause.sentIdx && m.chunkId === comp.chunkId)
+  return nominal?.isProper && nominal.text === nominal.cleanText && nominal.text === comp.text
+}
+
+// The agent gives the theme a designation. Only a matching catalog frame and
+// two distinct syntactic arguments support this reading of a polysemous verb.
+function designationBinding(proj, clause, profile) {
+  if (clause.negated || clause.isQuestion || !profile?.vnFrames?.some(frame =>
+    frame.predicates.includes('has_designation') &&
+    frame.roles.includes('theme') && frame.roles.includes('result'))) return null
+  const direct = clause.complements.filter(c => c.kind === 'nominal' && !c.marker)
+  if (direct.length !== 2) return null
+  const [theme, result] = direct
+  if (theme.negated || theme.tokenCount !== 1 || !bareProperNominal(proj, clause, result)) return null
+  const party = FIRST_PERSON_PRONOUNS.has(theme.firstTokenLow) ? 'user'
+    : SECOND_PERSON.has(theme.firstTokenLow) ? 'assistant' : null
+  return party && {party, result}
+}
+
 // Classify the relation expressed by the clause, not just the type of its value.
 // A proper name may also occur in a geographic, calendar or occupation catalog.
 // Candidate construction and literal execution must use the same evidence.
-async function complementSemantics({kb, proj, clause, subject, comp, value, modifier}) {
-  const nominal = comp && proj.nominalMentions.find(m =>
-    m.sentIdx === clause.sentIdx && m.chunkId === comp.chunkId)
+async function complementSemantics({kb, proj, clause, subject, comp, value, modifier, designation}) {
   const participant = clause.subjectNP?.isFirstPerson || clause.subjectNP?.isSecondPerson
   const bareIdentity = participant && !subject.attributeField &&
     clause.predicate?.kind === 'copular' && !clause.negated &&
-    comp?.kind === 'nominal' && !comp.marker && !comp.negated &&
-    nominal?.isProper && nominal.text === nominal.cleanText && nominal.text === value &&
-    !comp.possessorTokens?.length && !comp.ofTokens?.length && !comp.trailingModifier
-  if (subject.attributeField === 'name' || bareIdentity) {
+    bareProperNominal(proj, clause, comp) && comp.text === value
+  if (designation || subject.attributeField === 'name' || bareIdentity) {
     return {field: 'name', category: 'name', compatibleFields: ['name'], normalizedValue: value,
-      evidence: bareIdentity ? 'syntactic-participant-identity' : 'syntactic-attribute-head'}
+      evidence: designation ? 'kb-designation-result' :
+        bareIdentity ? 'syntactic-participant-identity' : 'syntactic-attribute-head'}
   }
   if (!kb?.classifyValueSemantics) {
     return {category: 'other', field: subject.attributeField || null, unit: '', normalizedValue: value}
@@ -751,7 +772,12 @@ async function resolveSyntacticToldFact({
       .filter(c => c !== valueComp && c.marker && ['for', 'by', 'as'].includes(c.marker))
       .map(c => `${c.marker} ${c.text}`.trim())
       .join(' ')
-  const sem = await complementSemantics({kb, proj: projectPartReading(reading), clause,
+  const proj = projectPartReading(reading)
+  const designation = designationBinding(proj, clause, vProf)
+  if (designation && (valueComp !== designation.result || resolvedValue !== designation.result.text)) {
+    return {rejected: 'unbound-designation-result'}
+  }
+  const sem = await complementSemantics({kb, proj, clause, designation,
     subject: subjInfo, comp: valueComp, value: resolvedValue, modifier: siblingLivelihoodMod})
 
   if (
@@ -767,7 +793,7 @@ async function resolveSyntacticToldFact({
   // --- Step B: Resolve `owner` (`role`) & `aliases` from syntactic subject NP or unified-store correction target ---
   let resolvedRole = String(rawRole ?? '').trim()
   let resolvedAliases = []
-  let resolvedSubject = subjInfo.isAssistant ? 'assistant' : subjectHint
+  let resolvedSubject = designation?.party ?? (subjInfo.isAssistant ? 'assistant' : subjectHint)
   let matchedExisting = null
   const hasExplicitCorrectionAct = Boolean(clause.isFragment || clause.isExplicitMeanCorrection || clause.hasCorrectionCue)
   const hasVisitorOrAssistantOwner = Boolean(
@@ -862,7 +888,7 @@ async function resolveSyntacticToldFact({
             : lower(f.field) === lower(fieldHint))
       ) ?? null
     }
-  } else if (isImplicitOrAnaphoricCorrection && !resolvedRole) {
+  } else if (isImplicitOrAnaphoricCorrection && !resolvedRole && !designation) {
     // Implicit / anaphoric / elliptical correction ("Actually, it is on Friday.", "Sorry, I meant Turku.", "No, 10:30.")
     // Find the latest fact/premise in the unified store whose semantic category fits `sem.category`!
     if (sem.category && sem.category !== 'other' && sem.category !== 'unknown') {
@@ -912,19 +938,12 @@ async function resolveSyntacticToldFact({
   if (subjInfo.attributeField && resolvedField !== fieldHint) {
     resolutions.push({slot: 'field', from: fieldHint, to: resolvedField, evidence: 'strong:syntactic-attribute-head'})
   }
-  if (subjInfo.isAssistant && resolvedSubject !== subjectHint) {
-    resolutions.push({slot: 'subject', from: subjectHint, to: 'assistant', evidence: 'strong:second-person-possessive-or-pronoun'})
+  if (resolvedSubject !== subjectHint && (designation || subjInfo.isAssistant)) {
+    resolutions.push({slot: 'subject', from: subjectHint, to: resolvedSubject, evidence:
+      designation ? 'strong:kb-designation-theme' : 'strong:second-person-possessive-or-pronoun'})
   }
-  const subjLastWord = lower(clause.subjectNP?.rawText ?? '').split(/\s+/).at(-1) || ''
-  const isExplicitNamingContext =
-    resolvedField === 'name' &&
-    !resolvedRole &&
-    (subjInfo.attributeField === 'name' ||
-      ['call', 'name', 'rename'].includes(clause.verbLemma || '') ||
-      (subjLastWord === 'name' && ['be', ''].includes(clause.verbLemma || '')) ||
-      ((subjInfo.isAssistant || resolvedSubject === 'assistant') &&
-        fieldHint === 'name' &&
-        ['call', 'name', 'rename', 'let'].includes(clause.verbLemma || '')))
+  const isExplicitNamingContext = resolvedField === 'name' && !resolvedRole &&
+    (subjInfo.attributeField === 'name' || designation)
   if (matchedExisting?.field) {
     // Preserve the exact field name of the slot being corrected so recall on that field sees the update!
     if (resolvedField !== matchedExisting.field) {
@@ -951,7 +970,7 @@ async function resolveSyntacticToldFact({
     !isExplicitNamingContext &&
     subjInfo.attributeField !== 'name' &&
     !clause.isFragment &&
-    !['be', 'call', 'name'].includes(clause.verbLemma || '')
+    clause.predicate?.kind !== 'copular'
   ) {
     const vProf = clause.verbLemma && kb?.verbSemanticProfile ? await kb.verbSemanticProfile(clause.verbLemma) : null
     if (vProf?.isPreferenceOrEnjoyment) {
@@ -965,7 +984,7 @@ async function resolveSyntacticToldFact({
     resolvedField === 'name' &&
     !resolvedRole &&
     subjInfo.attributeField !== 'name' &&
-    !['call', 'name'].includes(clause.verbLemma || '') &&
+    !designation &&
     /^[a-z]/.test(String(resolvedValue ?? '').trim())
   ) {
     resolutions.push({slot: 'field', from: 'name', to: '', evidence: 'strong:lowercase-common-word-not-personal-name'})
@@ -1005,7 +1024,7 @@ async function resolveSyntacticToldFact({
       ? sem.category
       : FIELD_TO_CATEGORY[resolvedField] || ''
 
-  const deltaInfo = deltaVerb
+  const deltaInfo = deltaVerb && !designation
     ? {deltaSign: deltaVerb.sign, deltaRole: deltaVerb.role, verb: clause.verbLemma}
     : null
 
@@ -1508,7 +1527,7 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
   let lastClauseQuant = null // for inherited unit / countNoun across coordinated or consecutive clauses
 
   for (const cl of clauses) {
-    if ((!startsHedgedDeclarative && (cl.form === 'interrogative' || cl.isQuestion)) || cl.form === 'imperative' || cl.isEntityDeclaration) continue
+    if ((!startsHedgedDeclarative && (cl.form === 'interrogative' || cl.isQuestion)) || cl.isEntityDeclaration) continue
     if (cl.negated && !cl.hasCorrectionCue && !cl.isFragment) continue
     if (!cl.complements?.length) continue
 
@@ -1545,6 +1564,8 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
     }
 
     const vProf = cl.verbLemma && kb?.verbSemanticProfile ? await kb.verbSemanticProfile(cl.verbLemma) : null
+    const designation = designationBinding(proj, cl, vProf)
+    if (cl.form === 'imperative' && !designation) continue
     const deltaVerb = vProf && vProf.polarityDelta !== 0 ? {sign: vProf.polarityDelta, role: vProf.deltaRole} : null
     const nonPlaceComps = cl.complements.filter(
       c => !(cl.verbLemma === 'take' && !c.marker && c.text.trim().toLowerCase() === 'place')
@@ -1588,7 +1609,7 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
           .filter(c => c !== comp && c.marker && ['for', 'by', 'as'].includes(c.marker))
           .map(c => `${c.marker} ${c.text}`.trim())
           .join(' ')
-      const sem = await complementSemantics({kb, proj, clause: cl, subject: subjInfo,
+      const sem = await complementSemantics({kb, proj, clause: cl, subject: subjInfo, designation,
         comp, value: valText, modifier: siblingMod})
 
       let field = subjInfo.attributeField || sem.field || ''
@@ -1637,7 +1658,7 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
         }
       }
 
-      let subjectParty = subjInfo.isAssistant ? 'assistant' : 'user'
+      let subjectParty = designation?.party ?? (subjInfo.isAssistant ? 'assistant' : 'user')
       let role = subjInfo.owner || ''
       let aliases = [...(subjInfo.aliases ?? [])]
 
@@ -1661,7 +1682,7 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
         (subjInfo.isAnaphor && !isExpletiveWeatherOrRemark) ||
         (cl.hasCorrectionCue && (!role || subjInfo.isUser))
 
-      if (!role && isImplicitCorr && unifiedFacts.length) {
+      if (!role && !designation && isImplicitCorr && unifiedFacts.length) {
         const targetGroup = semanticSlotGroup(field, category)
         const matched =
           [...unifiedFacts].reverse().find(f => semanticSlotGroup(f.field, f.semanticCategory) === targetGroup) ??
@@ -1729,7 +1750,7 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
               canonicalValue: pq.canonicalValue
             }
           : {}),
-        ...(deltaVerb ? {deltaSign: deltaVerb.sign, deltaRole: deltaVerb.role} : {}),
+        ...(deltaVerb && !designation ? {deltaSign: deltaVerb.sign, deltaRole: deltaVerb.role} : {}),
         ...(workVerb ? {workVerb} : {}),
         summary: [ownerDisplay, ...aliases, field, cleanVal, unit && unit !== 'clock' ? unit : ''].filter(Boolean).join(' '),
         polarity: 'pos',
@@ -1742,6 +1763,10 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
       })
     }
 
+    if (designation) {
+      await emitCandidateFromComp(designation.result)
+      continue
+    }
     const directComps = nonPlaceComps.filter(c => !c.marker)
     const ppComps = nonPlaceComps.filter(c => Boolean(c.marker))
     if (directComps.length >= 1 && ppComps.length >= 1 && subjInfo.isUser) {
@@ -1965,6 +1990,7 @@ export async function executeSessionRemember(
         ? resolveWireText(call.args.unit)
         : ''
 
+  if (resolved.rejected) return {status: 'rejected', reason: resolved.rejected, origin: 'tool.session-remember'}
   if (resolved.isOwnerlessRemark) {
     return {
       status: 'rejected',
@@ -1998,12 +2024,9 @@ export async function executeSessionRemember(
   }
   if (field === 'name' && !role && /^[a-z]/.test(String(value ?? '').trim())) {
     const rProj = Array.isArray(reading) && reading.length ? projectPartReading(reading) : null
-    const hasExplicitNameIntro =
-      rProj?.clauses?.some(
-        cl =>
-          ['call', 'name'].includes(cl.verbLemma || '') ||
-          parseSubjectOwnerAndAliases(cl.subjectNP).attributeField === 'name'
-      ) ?? false
+    const hasExplicitNameIntro = rProj?.clauses?.some(cl =>
+      parseSubjectOwnerAndAliases(cl.subjectNP).attributeField === 'name' &&
+      cl.complements.some(c => c.text === value))
     if (!hasExplicitNameIntro) {
       return {
         status: 'rejected',

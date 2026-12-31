@@ -59,3 +59,28 @@ test('a prepositional complement, an article or another subject changes the inte
     assert.ok(!wm.preparedFacts.some(f => f.field === 'name'), text)
   }
 })
+
+test('the recipient of a designation is independent of the grammatical subject and catalog sense', async () => {
+  for (const [message, name, party] of [
+    ['You can call me Paris.', 'Paris', 'user'],
+    ['I will call you Paris.', 'Paris', 'assistant'],
+    ['Call me June.', 'June', 'user'],
+    ['I name you Nova.', 'Nova', 'assistant']
+  ]) {
+    const context = await prepare(message)
+    const candidates = context.wm.preparedFacts
+    assert.deepEqual(candidates.map(f => [f.subjectKey, f.value, f.field]), [[party, name, 'name']], message)
+    for (const ref of [candidates[0].id, 'literal.' + name]) {
+      const {fact} = await store(context, ref, 'name', party)
+      assert.deepEqual([fact.subject, fact.semanticCategory, fact.value], [party, 'name', name])
+    }
+  }
+})
+
+test('other senses, questions and negated clauses cannot supply a positive designation candidate', async () => {
+  for (const text of ['I will call you this Friday.', 'I called you yesterday.', 'I told you June.',
+    'Can I call you Paris?', 'I will not call you Paris.']) {
+    const {wm} = await prepare(text)
+    assert.ok(!wm.preparedFacts.some(f => f.field === 'name'), text)
+  }
+})
