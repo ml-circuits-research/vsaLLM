@@ -96,7 +96,30 @@ O intrare care așteaptă o funcție poate primi `valoros`. O intrare care aște
 
 Funcția care verifică un client primește clientul de la `numărăDacă`. Țara, pragul și numărul minim de comenzi provin din apelul exterior al funcției `raport`. Aceste legături rămân explicite când trecem la nivelul următor. Dacă modelul alege să refolosească `valoros` într-un alt raport, el decide de unde vin noile argumente.
 
-Nu vrem să reintroducem editorul de cod sub alte nume. La un circuit cunoscut, modelul trebuie să poată alege circuitul și argumentele împreună. Putem reprezenta aceasta ca o decizie cu mai multe legături explicite. Alegerea unui circuit cu zece parametri poate cere mai multe predicții. Vom număra toate predicțiile și toate trecerile prin rețea.
+### Cât prezice rețeaua dintr-o dată
+
+În prima versiune, modelul trebuia să decidă pe rând ce nod deschide și ce leagă la fiecare intrare. Am ajuns la 11 pași doar pentru o parte din exemplu. **Unitatea pe care vrem să o prezică este apelul unui circuit cu argumentele lui.** Cele patru acțiuni descriu ce se poate face. Legăturile noi pot fi alese odată cu apelul. `bind` rămâne util când ceva se poate completa abia ulterior.
+
+Cum putem face asta cu aceeași rețea? Întâi alege circuitul. Apoi, pentru fiecare parametru al lui, aceeași parte a rețelei primește descrierea parametrului, cererea și sursele disponibile. Prezice de unde ia valoarea sau indică faptul că are nevoie de un subplan. Se pot calcula în paralel alegerile independente. În felul acesta nu trebuie să modificăm rețeaua când apare o funcție cu mai mulți parametri. Aceasta este o modificare propusă pentru vsaLLM. Astăzi fiecare tool are o listă fixă de argumente.
+
+De exemplu, o funcție generală `comparăDupă` primește o proprietate, o comparație și un reper. Întoarce o funcție care verifică un obiect. `ambele` primește două asemenea funcții și întoarce o funcție care cere ca ambele verificări să reușească. Acestea se pot defini o dată ca circuite de uz general.
+
+```text
+A = comparăDupă(comenzi, ≥, minimComenzi)
+B = comparăDupă(cheltuieli, >, prag)
+V = ambele(A, B)
+R = comparăDupă(țară, =, țaraCerută)
+C = ambele(V, R)
+N = numărăDacă(clienți, C)
+```
+
+În acest exemplu, modelul alege ce proprietate, comparație și parametru intră în fiecare apel. `V` folosește parametrii exteriori ai regulii „valoros”. Alegerea lor ca parametri, valorile inițiale 3 și 1.000 €, asocierea regulii cu formularea utilizatorului și decizia de a executa sunt de asemenea ale modelului. Cele șase rânduri arată expresiile construite. Nu sunt o măsurătoare a numărului de decizii.
+
+Dacă `V` este deja definit, primele trei expresii dispar din sarcina curentă. Dacă utilizatorul spune „peste media tuturor clienților”, reperul devine un subplan de calcul. Modelul construiește doar partea nouă. Corectarea lui „peste” în „cel puțin” poate indica expresia prin fragmentul de origine. Dacă există mai multe potriviri, alegerea rămâne la model.
+
+Un rezultat cu un singur candidat vizibil poate fi totuși greșit. `Retrieval` poate rata funcția potrivită. De aceea nici alegerea argumentelor, nici pornirea execuției nu devin automate când rămâne un singur candidat. Executorul poate urma o legătură deja aleasă și valida o semnătură. Nicio regulă scrisă de mână nu transformă formularea vizitatorului într-un program gata rezolvat.
+
+La evaluare separăm reluările rețelei, alegerile de circuite, alegerile de argumente și munca mecanică a executorului. Mai puține apeluri succesive pot reduce propagarea greșelilor. Pot și să concentreze prea multe alegeri dificile într-un singur pas.
 
 ## 4. Cine coordonează nivelurile
 
@@ -120,6 +143,8 @@ Un circuit de calcul nu poate salva pe ascuns date despre utilizator, răspunde 
 | Planificator și constructor noi | Ambele sarcini se încurcă reciproc în rețeaua comună, iar separarea aduce un câștig demonstrabil. | Deocamdată nu văd motiv să duplicăm rolul de planificare al vsaLLM. |
 
 Orice politică suplimentară ar cere o decizie explicită privind regulile proiectului și o evaluare sub nume propriu. Executorul determinist nu necesită un model neuronal.
+
+Pentru a localiza dificultatea putem furniza, numai la diagnostic, pe rând subscopurile corecte, circuitul corect sau legăturile corecte. Dacă rezolvarea reușește imediat ce primește subscopurile, atunci problema este descompunerea cererii. Un constructor separat ar trata altă problemă. Rezultatele cu ajutor nu se raportează ca reușite ale modelului.
 
 ## 6. Cum vom ști că ideea este bună
 

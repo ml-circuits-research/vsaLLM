@@ -75,23 +75,30 @@ These are proposed semantics. Wire names and schemas remain undecided.
 | `bind` | Select a specific input and a source such as a formal parameter, value, result or function. | A validated edge or a localized diagnostic. |
 | `run` | Select a completed invocation to evaluate. | Typed result, missing evidence or execution error. |
 
-A concrete trace for the top of the example, with local symbols for readability
+### Predict a call with its arguments
+
+The first draft needed eleven steps just to specify part of this report if each edge was predicted separately. **The intended prediction unit is a call including its bindings.** The four actions describe semantics. A `use` or `define` can include explicit bindings, and `bind` can complete a deferred input later.
+
+After choosing a circuit, reuse one learned binding function across its formal parameters. Condition each query on the selected definition, parameter description, current goal and accessible sources. Predict an explicit source reference or a request to construct a subgoal. Score independent parameter queries in parallel when possible. This keeps the number of learned output classes independent of a new definition's arity. Current tool domains alone cannot express this.
+
+Use higher-order circuits as general building blocks. For example `compareBy` takes a field projection, a comparison and a reference value and returns a predicate on an object. `both` takes two predicates and returns their conjunction. These can be defined once as domain-independent circuits.
 
 ```text
-use(answer, countWhere)                       → call K
-bind(K.collection, customers@v1)
-define(K.predicate, customer → truth)         → draft P
-use(P.body, and)                              → call A
-use(A.left, equal)                            → call E
-bind(E.left, customer.country)
-bind(E.right, report.country)
-use(A.right, valuable@v1)                     → call V
-bind(V.customer, P.customer)
-bind(V.minimumOrders, report.minimumOrders)
-bind(V.threshold, report.threshold)
+A = compareBy(orders, >=, minimumOrders)
+B = compareBy(spending, >, threshold)
+V = both(A, B)
+R = compareBy(country, =, requestedCountry)
+C = both(V, R)
+N = countWhere(customers, C)
 ```
 
-Here `answer` is the body of the enclosing report, `customer.country` abbreviates a field projection chosen by the model, and `valuable@v1` is assumed to have just been constructed. If unavailable, the policy must select or define that subcircuit first. The trace is partial. Nothing in the runtime supplies this plan.
+Each line shows an expression. The model chooses the circuit and the binding for each role. It also chooses which values to parameterize, the original arguments 3 and €1,000, the link from V to the visitor's definition, and when to run. V here is the unary predicate inside the enclosing scope of the valuable rule. The six lines are not a measured decision count.
+
+With an existing valuable definition, the first three expressions are replaced by a reference with the selected bindings. With “over the average for all customers”, the comparison operand becomes a new subgoal. Construct only the missing part. Link each comparison to its source span. To change “over” to “at least”, select that source and the replacement. Ambiguous targets require a decision.
+
+A single visible candidate may be wrong because Retrieval missed an alternative. Never force selection or execution based on candidate count or plan completeness. The interpreter may follow a previously selected edge, check a signature or return a diagnostic. No hand-built clause compiler chooses a predicate, emits the plan or converts words to tool calls.
+
+Report forward passes, circuit choices, argument choices and deterministic work separately. Bundling choices can reduce exposure to sequential errors while making each prediction harder.
 
 A slot expecting a function receives a definition. A slot expecting a value can receive a call result. Distinguish a declared formal parameter, a missing real-world value and an unfilled planning slot. Every argument edge names the exact parameter and source. Preserve order for same-type operands. An inner predicate can explicitly refer to a threshold in its enclosing scope. Capture values or parameter identities with their scope and version, never an implicit “latest”. Enforce lexical scope and type and unit compatibility. Reject accidental dependency cycles. Explicit recursive calls require defined call semantics and resource accounting.
 
