@@ -1,5 +1,7 @@
 # Cum poate vsaLLM să construiască o funcție și apoi să o folosească drept primitivă
 
+[Algoritmii generali și exemplul de planificare cu resurse limitate](#8-algoritmii-generali-și-locul-unde-se-termină-traducerea-automată)
+
 [English](CIRCUITS.md) · Propunere pentru review · 31 decembrie 2026 · Fără schimbări de model sau de execuție
 
 **Propun să păstrăm un singur vsaLLM.** Îl învățăm să răspundă repetat la aceeași întrebare, la orice nivel al planului. „Ce circuit poate produce rezultatul de care am nevoie aici și de unde îi iau argumentele?”
@@ -199,3 +201,99 @@ Dacă rețeaua primește deja o concluzie justificată de 25 de minute, putem ve
 **Nu toate perechile text–cod au aceeași valoare.** Un comentariu și o funcție pot ajuta la căutare. Un program cu teste poate ajuta la verificarea unui circuit. Un dialog cu interogări executabile ajută la istoric și schimbarea cererii. Dintr-o singură funcție nu putem deduce că vizitatorul a acceptat o propunere, a cerut o explicație sau a autorizat memorarea.
 
 În lotul vechi erau 877 de probleme originale MBPP și APPS între cele 2.619 construcții. Celelalte erau reformulări, exerciții auxiliare și exemple sintetice. Pentru noul lot vom raporta separat problemele originale, soluțiile, structurile de circuit distincte, cazurile verificate, conversațiile și deciziile de antrenare. [Surse candidate, cifre, riscuri și traseul tehnic](CIRCUITS.md#8-automatic-training-data-from-existing-programs). Nu am importat date noi.
+
+## 8. Algoritmii generali și locul unde se termină traducerea automată
+
+O pereche enunț–cod ne dă două capete. La un capăt avem ce a cerut omul, la celălalt un program care ar trebui să rezolve problema. **Legătura dintre fragmentele cererii, cunoștințele necesare și subcircuitele programului este informația lipsă.** O parte se calculează exact, o parte se învață din multe probleme, iar o parte poate rămâne nedeterminată.
+
+### 8.1 Un exemplu în care un plan valid poate fi greșit
+
+O echipă de doi oameni trebuie să termine lucrările cât mai repede. Odată începută, o lucrare nu se întrerupe. Lucrările pot începe la ora zero, imediat ce sunt îndeplinite toate condițiile.
+
+| Lucrare | Durată | Oameni necesari simultan | După ce lucrare |
+|---|---:|---:|---|
+| A | 2 ore | 1 | — |
+| B | 5 ore | 1 | — |
+| C | 3 ore | 2 | A |
+| D | 5 ore | 1 | C |
+
+Dacă pornim A și B la ora zero, C așteaptă până la ora 5, apoi D se termină la ora 13. Dacă pornim doar A, putem face C între orele 2 și 5, apoi B și D simultan între 5 și 10. Lanțul A–C–D cere oricum 10 ore. Avem atât un plan realizabil, cât și dovada că **10 ore este minimul**.
+
+Acum utilizatorul precizează „B a început deja și mai are cinci ore.” Cu aceleași durate și dependențe, soluția devine **13 ore**. Dacă propoziția începe cu „Și dacă…”, este o simulare. Dacă e o corectare a situației reale, trebuie actualizat faptul vizat. Un program de optimizare, singur, nu ne spune care dintre cele două replici a fost rostită.
+
+### 8.2 Compilarea programului cu bucle și stare
+
+Presupunem că autorul soluției explorează posibilitățile de a porni lucrări. Un program poate ține starea în mai multe liste, poate modifica listele în loc și apoi anula modificările la întoarcerea din recursie.
+
+1. **Construim graful de control.** Din cod identificăm blocurile de instrucțiuni, ramurile, apelurile și revenirile. Legăm fiecare citire de operațiile care au produs valoarea citită. Din rezultatul cerut mergem înapoi pe aceste legături, inclusiv prin condițiile care au decis dacă o instrucțiune s-a executat.
+2. **Facem starea explicită.** Fiecare actualizare produce o versiune a valorii. O buclă devine un circuit care primește starea la intrarea într-o iterație și produce starea următoare. Dacă două variabile desemnează aceeași listă, păstrăm identitatea memoriei comune. Dacă nu putem reprezenta efectele în siguranță, marcăm limita. Copierea naivă ar putea produce un alt program.
+3. **Separăm definiția de execuția ei.** Fiecare funcție are parametri și rezultat. O revenire la aceeași funcție primește alte valori. Un milion de vizite la funcție nu cer un milion de apeluri prezise de rețea.
+4. **Verificăm comportamentul.** Urmărim valorile la intrarea și ieșirea din fiecare bloc, apoi rezultatul întreg. Folosim cazuri care disting alternativele. Dacă verificăm doar proiecte în care este optim să pornești imediat toate lucrările disponibile, pierderea opțiunii de a aștepta rămâne invizibilă.
+
+De exemplu, la terminarea unei lucrări, o buclă poate scădea numărul de predecesori rămași ai fiecărui succesor și îl poate adăuga în aceeași iterație la lista de lucrări disponibile. Compilatorul calculează ce se citește și ce se modifică. Așa descoperă ce trebuie transmis între iterații.
+
+```text
+pas((rămase, disponibile), lucrare) =
+    n = rămase[lucrare] − 1
+    r2 = actualizează(rămase, lucrare, n)
+    d2 = dacă n = 0 atunci adaugă(disponibile, lucrare) altfel disponibile
+    întoarce (r2, d2)
+
+(rămase2, disponibile2) = fold(succesori, (rămase, disponibile), pas)
+```
+
+`fold` aplică același circuit de la un element la altul, transmițând perechea actualizată. Dacă am returna doar lista, o lucrare cu doi predecesori ar putea rămâne blocată după terminarea ambilor. Aici mecanismul general este analiza valorilor care se transmit dintr-o iterație în următoarea. Niciun tool nu recunoaște din cuvinte că e vorba despre planificare.
+
+O posibilă formă a întregului calcul, presupunând durate pozitive, lucrări disponibile de la început, resurse identice și fără alte restricții de calendar
+
+```text
+stare = (timp, terminate, înLucruCuOreRămase)
+dacă totul este terminat, întoarce timpul și planul
+pentru fiecare submulțime fezabilă de lucrări care pot începe
+    pornește lucrările alese
+    dacă nu rulează nimic, această alternativă nu poate avansa
+    avansează până la prima terminare și actualizează toate lucrările
+    rezolvă recursiv din noua stare
+întoarce cel mai bun plan fezabil sau imposibil dacă nu există niciunul
+```
+
+O submulțime poate lăsa resurse libere. Poate fi chiar vidă când există lucrări în curs. Păstrăm alternativele cu același timp final dacă se cer toate soluțiile. Numărul stărilor poate crește foarte mult. Dacă execuția a fost întreruptă, un plan găsit rămâne doar o soluție posibilă până la demonstrarea optimalității.
+
+**Acest algoritm este exemplul de tradus.** Un compilator nu deduce automat această formulare din orice soluție echivalentă. Dacă programul sursă folosește un optimizator extern, avem nevoie de semantica operațiilor sale sau marcăm traseul ca indisponibil.
+
+### 8.3 Descoperirea automată a bibliotecii de circuite
+
+Comparăm soluții de antrenare din probleme diferite. În exemplu avem o căutare între stări. Într-o altă problemă poate apărea aceeași structură de căutare, cu alte reguli de trecere între stări.
+
+1. Normalizăm numele locale și păstrăm ordinea operanzilor, legăturile și efectele. Indexăm fragmentele după structură pentru a evita comparațiile între toate perechile de programe.
+2. Pornim de la fragmente similare. Păstrăm structura comună și transformăm diferențele compatibile în parametri. Dacă diferența este un calcul complet, parametrul poate fi el însuși o funcție. Dacă aceeași valoare apare în două locuri legate, păstrăm dependența.
+3. Un rezultat posibil este `cautăMinim(stareInițială, scop, alternative, tranziție, cost)`. Regula care verifică disponibilitatea oamenilor aparține exemplului de planificare. Căutarea poate fi reutilizată în alte domenii dacă sunt respectate condițiile ei de aplicare.
+4. Înlocuim fragmentele din programele inițiale cu apeluri ale funcției candidate. Păstrăm o abstracție dacă reduce descrierea întregii colecții, inclusiv definiția și argumentele, dacă păstrează comportamentul și dacă poate fi folosită pe alte probleme. Verificăm separat dacă modelului îi este mai ușor să o aleagă. O bibliotecă mare cu funcții aproape identice poate înrăutăți alegerea.
+
+Derivăm biblioteca doar din antrenare. Când generăm etichete pentru o familie, verificăm și cazul în care biblioteca a fost construită fără acea familie. Altfel am putea învăța doar să recuperăm o soluție pe care tocmai am pus-o acolo.
+
+### 8.4 Cum învață legătura dintre sens și circuit
+
+Aici e nevoie de învățare. Codul poate arăta o condiție asupra numărului de oameni. Nu indică automat ce cuvinte au introdus condiția, dacă provine din cererea curentă sau dacă a fost stabilită anterior.
+
+1. La antrenare, compilatorul cunoaște graful soluției. Îl acoperă cu apeluri de bibliotecă și subcircuite locale. Pot exista mai multe descompuneri corecte. Căutarea lucrează dinspre rezultat spre intrări, păstrează alternativele și refolosește calculele comune.
+2. Separat, vsaLLM primește numai enunțul și starea permisă. `Reading` generează firele sintactice. `Retrieval` și `Deduction` oferă candidați cu proveniență. În exemplu apar mai multe valori identice cu roluri diferite. „Doi oameni în echipă”, „două ore pentru A” și „doi oameni pentru C” trebuie să rămână trei referințe distincte.
+3. Pentru fiecare intrare a planului de referință căutăm ce surse vizibile ar putea s-o furnizeze. Excludem incompatibilități demonstrate prin tip, unitate, identitate și domeniul variabilei. Dacă două surse rămân posibile, folosim dependențele din restul programului, alte probleme și variații controlate. De pildă, schimbăm numai capacitatea echipei în date structurate, menținând cerința lui C. Urmărim **ce tranziții devin permise**, chiar dacă timpul final rămâne același. Dacă nu putem actualiza coerent și intrarea vizibilă, folosim variația doar pentru verificarea programului.
+4. Învățăm mai întâi din legăturile determinate. Când există mai multe trasee verificate, antrenarea poate recompensa probabilitatea totală pe acele trasee. Dacă nu știm care fragment justifică o alegere, lăsăm acea etichetă nedeterminată. Dacă funcția lipsește din memoria vizibilă, consemnăm lipsa sau verificăm o construcție din elemente disponibile. Niciun răspuns nu se introduce din cod în intrarea modelului.
+5. Executăm fiecare pas ales pentru antrenare cu uneltele reale. Numai rezultatul produs devine disponibil la pasul următor. La evaluare retragem complet soluția de referință. Același vsaLLM trebuie să aleagă singur descompunerea, circuitele, parametrii și oprirea.
+
+**Ce primește modelul la întrebarea despre B?** Din `history` recuperează problema și rularea anterioară. Din `sessionState` recuperează datele confirmate. Noua replică furnizează o activitate începută cu timp rămas. În `workingMemory` sunt disponibile versiunea inițială și modificarea propusă. Modelul poate reutiliza circuitul schimbând starea inițială. Stările explorate în interiorul căutării aparțin unei singure execuții. Ele nu devin fapte ale conversației.
+
+**Limita.** Dacă mii de exemple folosesc mereu două persoane și două ore, niciun algoritm nu poate deduce numai din coincidența valorilor care dintre ele justifică fiecare argument. Avem nevoie de date care despart aceste roluri sau de o sursă explicită. Volumul util este numărul de diferențe de sens pe care exemplele ne permit să le învățăm.
+
+### 8.5 Ce etichetă punem la o decizie
+
+Într-o stare concretă, căutăm offline continuări care construiesc o parte necesară dintr-o soluție verificată. Putem începe cu regula de precedență sau cu cea de capacitate. Ambele pot fi corecte. Căutarea urmărește legăturile dintre rezultate, nu enumeră toate conversațiile posibile.
+
+- **Continuare verificată.** Pasul contribuie la o soluție completă, respectă efectele cerute și rezistă la intrări care diferențiază interpretările. Îl putem folosi ca țintă împreună cu celelalte alternative demonstrate.
+- **Contraexemplu.** Un calcul încalcă o condiție, o scriere modifică ceva nepermis sau o legătură e incompatibilă. Nu recompensăm o greșeală urmată de anularea ei. Putem învăța separat repararea pornind din starea greșită.
+- **Nedeterminat.** Dacă am oprit căutarea sau ne lipsește o dovadă, nu tratăm pasul ca greșit. Un eșec al căutării interne nu dovedește că utilizatorul a omis o informație.
+
+Pentru scară mare folosim întâi legăturile certe și reutilizăm descompunerile pentru structuri repetate. Rezervăm căutarea mai scumpă pentru ambiguități și, după prima antrenare, pentru stările greșite în care ajunge efectiv modelul. Nu trebuie să simulăm de la zero fiecare permutare pentru fiecare problemă.
+
+**Controlul cel mai util.** Schimbăm soluția de referință cu altă implementare corectă păstrând cererea și pașii anteriori. Firele primite de rețea trebuie să rămână identice. Apoi păstrăm aceleași numere și schimbăm o condiție din cerere, de exemplu „B poate aștepta” în „B este deja în lucru”. Aici alegerea modelului și rezultatul trebuie să se schimbe.

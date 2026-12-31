@@ -1,5 +1,7 @@
 # Learning to compose reusable SOP Lang circuits in vsaLLM
 
+[General algorithms and the scheduling example](#9-general-algorithms-for-extracting-and-learning-subcircuits)
+
 [Română](CIRCUITS.ro.md) · Architecture proposal for review · 31 December 2026
 
 **Recommendation. Use the same vsaLLM policy at each level.** Ask it which circuit can produce the requested result here, then where that circuit should obtain its arguments. A function is a SOP Lang circuit with an input signature and a result. The parent can select a previously defined function as a single unit. Its implementation remains available for inspection, verification and revision.
@@ -196,3 +198,78 @@ No new source has been imported or approved for this pipeline. These are publish
 | [SParC](https://yale-lily.github.io/sparc) reports 4,298 question sequences. [CoSQL](https://yale-lily.github.io/cosql) reports around 3,000 dialogues and over 30,000 turns. | Direct supervision for context changes, follow-ups and executable queries. Keep shared databases and related questions together across sources. Do not assume every turn has a program. |
 
 Prioritize the existing verified sources and the smallest faithful conversion interface. When considering additional sources, conversational SQL offers much stronger evidence for reference to a previous request than isolated function comments. Large comment corpora can support retrieval and subcircuit recognition when independently checked. No count here establishes how many end-to-end cognitive episodes will survive.
+
+## 9. General algorithms for extracting and learning subcircuits
+
+A statement and a program provide endpoints. The missing information is the alignment between each part of the statement, the evidence available to the policy and the chosen subcircuits. Recover data dependencies statically where possible. Learn ambiguous alignments over many tasks. Preserve unknowns where there is insufficient evidence. The following design incorporates reviews 23 and 24. None of these proposed algorithms has been evaluated as a combined system.
+
+### 9.1 A counterexample for the whole architecture
+
+Two identical workers must minimize completion time. Jobs cannot be interrupted. A takes two hours and one worker. B takes five hours and one worker. C needs both workers for three hours after A. D needs one worker for five hours after C. All jobs are available from time zero subject to precedence and capacity. Starting A and B together finishes at hour 13. Starting A alone, then C and finally B and D together finishes at hour 10. The critical chain A–C–D is a lower bound of ten, proving optimality for this instance. A compiler that only produces maximally occupied schedules loses a legal and necessary choice.
+
+Now the visitor says B is already running with five hours left. C must wait for B, then D waits for C. The optimum becomes 13. A hypothetical question changes a run binding. A correction of a session fact requires a separate selected write. Search states inside the solver remain local to one run.
+
+For a reference algorithm that explores feasible start sets, a state can contain time, completed jobs and remaining durations of running jobs. At a completion event consider every feasible subset of ready jobs, including leaving workers idle. Allow an empty start set when a job is running. Advance to the next event, finish all jobs at that time, and recurse. A nonterminal branch with nothing running and no start cannot advance. Preserve the best schedule and required ties. Positive durations, no release times, constant resource capacity and no extra calendar restrictions matter. Search may be expensive. An incumbent schedule after budget exhaustion is not a proof of optimality.
+
+This is one possible reference algorithm. A compiler cannot assume it when presented with an arbitrary solver implementation. An opaque external optimizer is unsupported unless its operations have an explicit verified interpretation.
+
+### 9.2 From arbitrary control flow to typed functions
+
+1. Build a control-flow graph from the code AST. Resolve definitions and uses, control dependencies and effects. Slice backwards from the observable outputs, retaining potentially relevant exceptions and mutations. Convert repeated assignments into immutable versions with explicit block parameters at merges. Use the [MLIR block argument model](https://mlir.llvm.org/docs/LangRef/) as a design reference.
+2. Compute live values at control-flow boundaries. A lazy branch returns the live updates of the selected branch. A loop carries all values that cross its back edge, including early exits and return state. A reducible loop may become a fold or while circuit. More general control flow can dispatch on an explicit block and state, if supported. See [structured control flow and loop-carried values](https://mlir.llvm.org/docs/Dialects/SCFDialect/).
+3. Preserve object identity. A uniquely owned update may produce a new value. Two aliases require an explicit local store and references, or an unsupported verdict. A store update is visible through both aliases. The store cannot write to sessionState. Preserve default values, equal-key ordering, short-circuit evaluation and the source language's numeric semantics.
+4. Bind each function to declared arguments and explicit dependencies. Compile the loop body once. A recursive invocation supplies a new local state. No neural choice is needed for each iteration of a selected circuit.
+5. Validate typed structure, execution, independently supplied checks and differential behavior. Check intermediate invariants when the final answer fails to distinguish alternatives. External effects and unsupported semantics stay recorded as such.
+
+For example, finishing a job can decrement predecessor counts and append newly ready jobs in the same loop. Liveness analysis identifies both loop-carried outputs. The following is a functional lowering, independent of the domain name.
+
+```text
+step((remaining, ready), job) =
+    n = get(remaining, job) - 1
+    r = set(remaining, job, n)
+    q = if n == 0 then append(ready, job) else ready
+    return (r, q)
+
+(remaining2, ready2) = fold(successors, (remaining, ready), step)
+```
+
+Returning only the ready list can strand a job after its second prerequisite finishes. The same transformation handles any loop with several correlated updates.
+
+### 9.3 From repeated structure to a library
+
+Group normalized fragments by operator, type, arity, control structure and dependency fingerprints. Avoid an all-pairs scan. Rename locals consistently and keep shared references, operand order, evaluation order and effect dependencies. Only apply algebraic identities with appropriate evidence for types, precision, error behavior and units.
+
+For a pair of candidates, keep matching structure, recursively compare children, and replace differing compatible subexpressions with parameters. Reuse a parameter when the same pair of expressions recurs under the same scope. A difference in a computation can become a function parameter. An escaping dependency becomes an explicit formal or the extraction fails. This is typed anti-unification. [Corpus-guided library synthesis](https://dspace.mit.edu/entities/publication/06f180cd-a015-4102-b5bc-27bbe13d3823) offers another way to enumerate reusable abstractions.
+
+A possible result is `minimize(initial, goal, choices, transition, cost)` with explicit applicability conditions. The scheduling-specific definition of feasibility comes from a separate circuit. No compiler rule recognizes scheduling and substitutes a handwritten solver.
+
+Replace candidate fragments by calls, account for the total cost of the definition, calls and bindings, then check reconstructed parents. Report reuse across independent families, behavioral checks and learned selection separately. Compression need not improve selection. A library extracted from train is reviewed and frozen. For a stricter check, derive training targets with the target family left out of library discovery.
+
+### 9.4 From dependency graphs to actions at real cognitive states
+
+Cover a private graph from its outputs toward inputs, reusing verified fragments. Use dynamic programming for tree-shaped covers. For shared graphs, preserve shared dependencies and use a bounded search with memoized frontier states. Avoid charging a reused child twice. Keep alternative covers when justified. Never expose the teacher's decomposition as a runtime candidate by default.
+
+In parallel, run the real public prefix. Build a compatibility graph from formal roles to visible sources. Filter only proven incompatibilities in type, unit, scope and identity. Team size two, duration two hours and demand two workers may share a numeral. Even after unit filtering, team capacity and demand remain different roles. Vary one in a structured input and inspect the enabled transitions, since the optimum can remain unchanged. If the public input cannot be varied consistently, use the variation for program checks only.
+
+Learn from certain bindings first. Leave uncertain span alignments latent and use shared constraints across the program. [Structured latent alignments](https://arxiv.org/abs/1909.04165) are a research reference. No lookup from a word to a solved circuit is installed at inference.
+
+```text
+for each visible state s on a training prefix:
+    enumerate grounded calls from compatible covers and visible references
+    for each candidate a:
+        execute a on an isolated copy of s
+        reject a proven type, effect or task violation
+        search for a checked continuation that uses a's contribution
+        if a verified witness exists, retain a and its witness
+        if search remains inconclusive, mark unknown
+    save s and supervised alternatives separately
+    advance using a real executed outcome
+```
+
+An action that can be undone later is not necessarily useful. Require a contribution to a solution or a warranted repair, with no unauthorized side effect. Check graph dependencies and novel inputs. A failed candidate continuation alone does not refute every completion of its first action.
+
+Where the acceptable set is known, minimize the negative log of the summed probability of correct **whole calls**. Never mix arguments from incompatible correct calls. When the search is partial, compare verified positives only against proven negatives or mask the uncertain target. A budget miss is not evidence for asking the visitor. Teach a clarification only for an actual missing input. A missing library function permits a verified construction from visible primitives. A sourced fact that exists but was not exposed is a retrieval failure.
+
+For scale, cache verified graph decompositions offline by normalized shape and library version. Reground references per actual state. Use costly search selectively on ambiguous boundaries and states visited by the learned policy after a first fit. Keep errors and repair supervision distinct. No private cache is available to the deployed model.
+
+**Counterfactual checks.** Swap reference implementations while holding public inputs and executed prefixes fixed. Visible features must match. Differences between supported label sets need investigation, since bounded search may be incomplete. Then hold the numbers fixed and change the meaning of the request, for instance from allowing B to wait to requiring B to continue. Compare on paraphrases, swapped names, previously unseen compositions and independent inputs. The scheduled duration, feasibility, explanation and persistent effects are separate checks.
