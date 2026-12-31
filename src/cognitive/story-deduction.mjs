@@ -608,6 +608,39 @@ export async function deduceStoryArithmetic({
     if (qAskedOwner) break
   }
 
+  // Helper: resolve transfer counterparty (`to` PP, VerbNet ditransitive `recipient` unmarked NP, or `from` PP),
+  // resolving closed-class singular personal object pronouns (`him`/`her`) to the prior distinct named owner.
+  const PERSON_OBJ_PRONOUNS = new Set(['him', 'her'])
+  const resolveCounterOwner = (cl, opSign, vp, clauseOwner, priorNamedOwners) => {
+    if (!cl || !opSign) return ''
+    let rawCounterText = ''
+    if (opSign < 0) {
+      const toComp = (cl.complements ?? []).find(c => c.marker === 'to')
+      if (toComp) {
+        rawCounterText = String(toComp.text || '').trim()
+      } else if (vp?.vnRoles?.includes('recipient') || vp?.vnEffects?.includes('transfer_out')) {
+        const unmarkedNoms = (cl.complements ?? []).filter(c => !c.marker && c.kind === 'nominal')
+        if (unmarkedNoms.length >= 2) {
+          const cand = String(unmarkedNoms[0].text || '').trim()
+          if (cand && !/[\d$€£%]/.test(cand)) rawCounterText = cand
+        }
+      }
+    } else if (opSign > 0) {
+      const fromComp = (cl.complements ?? []).find(c => c.marker === 'from')
+      if (fromComp) rawCounterText = String(fromComp.text || '').trim()
+    }
+    if (!rawCounterText || /[\d$€£%]/.test(rawCounterText)) return ''
+    const named = normalizeOwnerKey(rawCounterText)
+    if (named) return named
+    const low = rawCounterText.toLowerCase()
+    if (PERSON_OBJ_PRONOUNS.has(low) && ANAPHOR_WORDS.has(low)) {
+      for (let i = priorNamedOwners.length - 1; i >= 0; i--) {
+        if (priorNamedOwners[i] && priorNamedOwners[i] !== clauseOwner) return priorNamedOwners[i]
+      }
+    }
+    return ''
+  }
+
   // --- Structure E: Start-Unknown, Change-Unknown & Multi-Turn Signed Delta Equations via `kb.verbSemanticProfile` ---
   // Astra Review 18 §4.4: Filter `nowRecord` and `deltaRecs` by per-clause owner & item/unit (never mix Dan's purchase into Ana's balance!).
   const recordOwnerOf = r =>
@@ -619,16 +652,19 @@ export async function deduceStoryArithmetic({
       const rOwn = recordOwnerOf(r)
       return r.hasNowTemporal && r.nums.length >= 1 && (!qAskedOwner || !rOwn || rOwn === qAskedOwner)
     })
+  const nowOwnerE = nowRecord ? recordOwnerOf(nowRecord) : ''
   const hasSomeUnknownStart = storyRecords.some(r => {
     const rOwn = recordOwnerOf(r)
     return (
       r !== nowRecord &&
       r.hasSomeIndefinite &&
       (r.nums.length === 0 || (r.clauses?.length >= 2 && r.clauses[0]?.verbLemma === 'have')) &&
-      (!qAskedOwner || !rOwn || rOwn === qAskedOwner)
+      (!qAskedOwner || !rOwn || rOwn === qAskedOwner) &&
+      (qAskedOwner || distinctOwnersE.size <= 1 || Boolean(nowOwnerE && rOwn === nowOwnerE))
     )
   })
-  if (hasSomeUnknownStart && nowRecord && (distinctOwnersE.size <= 1 || Boolean(qAskedOwner))) {
+  const uniqueSomeNowOwner = Boolean(!qAskedOwner && nowOwnerE && hasSomeUnknownStart)
+  if (hasSomeUnknownStart && nowRecord && (distinctOwnersE.size <= 1 || Boolean(qAskedOwner) || uniqueSomeNowOwner)) {
     const targetOwnerE = qAskedOwner || recordOwnerOf(nowRecord) || ''
     const targetUnitE = nowRecord.nums[0].unit || ''
     const targetItemE = singularNoun(nowRecord.nums[0].itemNoun || nowRecord.nums[0].countNoun || '')
@@ -636,11 +672,20 @@ export async function deduceStoryArithmetic({
     const deltaRecs = storyRecords.filter(r => {
       if (r === nowRecord || r.nums.length < 1) return false
       const rOwn = recordOwnerOf(r)
-      return !targetOwnerE || (distinctOwnersE.size <= 1 ? (!rOwn || rOwn === targetOwnerE) : rOwn === targetOwnerE)
+      if (!targetOwnerE || distinctOwnersE.size <= 1) return true
+      if (!rOwn || rOwn === targetOwnerE) return true
+      // Keep cross-owner transfer clauses whose counterparty (`to`/`from`/ditransitive recipient) may resolve to `targetOwnerE`
+      return (r.clauses ?? []).length > 0
     })
     if (deltaRecs.length >= 1) {
       let netDelta = 0
       let matchedAnyDelta = false
+      const priorOwnersE = targetOwnerE ? [targetOwnerE] : []
+      for (const sr of storyRecords) {
+        if (sr === nowRecord) break
+        const ro = recordOwnerOf(sr)
+        if (ro && !priorOwnersE.includes(ro)) priorOwnersE.push(ro)
+      }
       for (const dr of deltaRecs) {
         const allClauses = (dr.clauses ?? []).filter(
           c => !(c.verbLemma === 'have' && dr.hasSomeIndefinite && c === dr.clauses[0])
@@ -658,7 +703,8 @@ export async function deduceStoryArithmetic({
               const ck = `${ci}|${ki}`
               if (usedCompKeys.has(ck)) continue
               const t = String(comps[ki].expandedText || comps[ki].text || '').toLowerCase()
-              if (t && t.includes(valStr) && (!dnItem || t.includes(dnItem))) {
+              const toks = t ? t.split(/[^0-9a-z.]+/).filter(Boolean) : []
+              if (t && toks.includes(valStr) && (!dnItem || toks.includes(dnItem))) {
                 usedCompKeys.add(ck)
                 return c
               }
@@ -675,19 +721,28 @@ export async function deduceStoryArithmetic({
         }
         for (let ni = 0; ni < dr.nums.length; ni++) {
           const dn = dr.nums[ni]
-          const dnItem = singularNoun(dn.itemNoun || dn.countNoun || '')
+          const rawDnItem = singularNoun(dn.itemNoun || dn.countNoun || '')
+          const dnItem = isClosedQuantModifier(rawDnItem) ? '' : rawDnItem
           if (targetUnitE && dn.unit && dn.unit !== targetUnitE) continue
           if (targetItemE && dnItem && dnItem !== targetItemE) continue
           const owningCl = findClauseForNum(dn, ni, allClauses, dnItem)
           const clOwner = owningCl ? clauseOwnerByObj.get(owningCl) || '' : ''
-          if (targetOwnerE && distinctOwnersE.size > 1 && clOwner && clOwner !== targetOwnerE) continue
+          let vp = null
           let deltaSign = 1
           if (owningCl) {
-            const vp =
+            vp =
               (owningCl.verbText || owningCl.verbLemma) && kb?.verbSemanticProfile
                 ? await kb.verbSemanticProfile(owningCl.verbText || owningCl.verbLemma)
                 : null
             if (vp && vp.polarityDelta !== 0) deltaSign = vp.polarityDelta
+          }
+          if (targetOwnerE && distinctOwnersE.size > 1 && clOwner && clOwner !== targetOwnerE) {
+            const counterOwn = resolveCounterOwner(owningCl, vp?.polarityDelta ?? 0, vp, clOwner, priorOwnersE)
+            if (counterOwn === targetOwnerE) {
+              netDelta += -deltaSign * dn.value
+              matchedAnyDelta = true
+            }
+            continue
           }
           netDelta += deltaSign * dn.value
           matchedAnyDelta = true
@@ -703,6 +758,7 @@ export async function deduceStoryArithmetic({
   const consumedNums = new Set()
   const ledgers = new Map()
   let activeOwner = '__shared__'
+  const seenNamedOwners = []
   let timeStep = 0
 
   const getOrCreateLedger = (ownerKey, rawUnit, rawScale, rawNoun) => {
@@ -933,6 +989,7 @@ export async function deduceStoryArithmetic({
           })
         if (candSubjOwner && !isCountedItemSubject) {
           activeOwner = candSubjOwner
+          if (!seenNamedOwners.includes(candSubjOwner)) seenNamedOwners.push(candSubjOwner)
         }
         const clauseOwner = activeOwner
         const hasInitialFallback =
@@ -969,13 +1026,11 @@ export async function deduceStoryArithmetic({
         }
 
         // Astra Review 18 §4.4: `"for"` after a sale introduces a price, NOT a recipient account!
-        const toComp = op && op.sign < 0 ? (cl.complements ?? []).find(c => c.marker === 'to') : null
-        const fromComp = op && op.sign > 0 ? (cl.complements ?? []).find(c => c.marker === 'from') : null
-        const rawCounterText = String(toComp?.text || fromComp?.text || '').trim()
-        const counterOwner =
-          rawCounterText && !/[\d$€£%]/.test(rawCounterText)
-            ? normalizeOwnerKey(rawCounterText)
-            : ''
+        // Also support ditransitive unmarked indirect-object recipients (`give him 125`) via VerbNet `vnRoles`
+        // and resolve singular third-person object pronouns (`him`/`her`) to the prior distinct named owner.
+        const counterOwner = op
+          ? resolveCounterOwner(cl, op.sign, op.vp, clauseOwner, seenNamedOwners)
+          : ''
 
         if (clNums.length > 0) {
           if (op === null) continue
