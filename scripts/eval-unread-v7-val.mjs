@@ -88,8 +88,13 @@ async function evaluateArchiveOnV7Val({label, archivePath, cases, config, reader
   let empty = 0
   let recallTotal = 0
   let recallFieldExact = 0
+  let requestedFieldExact = 0
+  let recallRenderedValueExact = 0
   let recallFieldWrong = 0
   let recallNoCall = 0
+  let correctionTotal = 0
+  let activeValueAfterCorrectionExact = 0
+  let nonCorrectedSlotsIntact = 0
   let questionAckCount = 0
   let questionDialogOnlyCount = 0
   const byKind = {}
@@ -136,11 +141,15 @@ async function evaluateArchiveOnV7Val({label, archivePath, cases, config, reader
       }
     }
 
-    // Separate `recallFieldAccuracy` on recall turns (`Opus §3.1, §6`)
+    // Separate `requestedFieldExact`, `recallFieldExact`, `renderedValueExact`, and `activeValueAfterCorrectionExact` (`Astra §2`)
     const goldPartCalls = (lastTurn?.partCalls ?? []).flat()
     const goldRecall = goldPartCalls.find(cl => cl?.type === 'tool.session-recall')
+    const hadCorrectionTurn = c.turns.slice(0, -1).some(t =>
+      (t?.partCalls ?? []).flat().some(cl => cl?.type === 'tool.session-remember' || cl?.type === 'tool.session-apply-correction')
+    ) && c.turns.slice(0, -1).length >= 2
     if (goldRecall) {
       recallTotal++
+      if (verdict === 'right') recallRenderedValueExact++
       const goldField = stripField(goldRecall.args?.field)
       const predRecalls = calls.filter(cl => cl?.type === 'tool.session-recall')
       if (!predRecalls.length) {
@@ -150,10 +159,34 @@ async function evaluateArchiveOnV7Val({label, archivePath, cases, config, reader
         const outFields = (ex?.outcomes ?? [])
           .filter(o => o?.field && String(o?.origin ?? '').includes('session-recall'))
           .map(o => stripField(o.field))
+        if (predFields.includes(goldField)) requestedFieldExact++
         if (predFields.includes(goldField) || outFields.includes(goldField)) {
           recallFieldExact++
         } else {
           recallFieldWrong++
+        }
+      }
+      if (hadCorrectionTurn) {
+        correctionTotal++
+        const stFacts = (sess.getState()?.facts ?? []).filter(f => f && !f.retracted)
+        const activeMatch = stFacts.findLast(f => stripField(f.field) === goldField)
+        const goldForms = [...(c.goldAnswers ?? []), ...(c.acceptedAnswers ?? [])]
+          .map(a => String(a ?? '').toLowerCase().trim())
+          .filter(Boolean)
+        const activeValLow = String(activeMatch?.value ?? '').toLowerCase().trim()
+        if (activeValLow && goldForms.some(gf => activeValLow.includes(gf) || gf.includes(activeValLow))) {
+          activeValueAfterCorrectionExact++
+        }
+        const otherGoldFields = new Set(
+          c.turns
+            .slice(0, -1)
+            .flatMap(t => (t?.partCalls ?? []).flat())
+            .filter(cl => cl?.type === 'tool.session-remember' && stripField(cl.args?.field) !== goldField)
+            .map(cl => stripField(cl.args?.field))
+            .filter(Boolean)
+        )
+        if ([...otherGoldFields].every(of => stFacts.some(f => stripField(f.field) === of && f.value))) {
+          nonCorrectedSlotsIntact++
         }
       }
     }
@@ -179,11 +212,22 @@ async function evaluateArchiveOnV7Val({label, archivePath, cases, config, reader
     },
     recallFieldAudit: {
       recallTotal,
+      requestedFieldExact,
+      requestedFieldAccuracyPct: pct(requestedFieldExact, recallTotal),
       recallFieldExact,
       recallFieldWrong,
       recallNoCall,
       recallFieldAccuracyPct: pct(recallFieldExact, recallTotal),
-      recallFieldConditionalAccPct: pct(recallFieldExact, recallFieldExact + recallFieldWrong)
+      recallFieldConditionalAccPct: pct(recallFieldExact, recallFieldExact + recallFieldWrong),
+      renderedValueExact: recallRenderedValueExact,
+      renderedValueAccuracyPct: pct(recallRenderedValueExact, recallTotal)
+    },
+    correctionAudit: {
+      correctionTotal,
+      activeValueAfterCorrectionExact,
+      activeValueAccuracyPct: pct(activeValueAfterCorrectionExact, correctionTotal),
+      nonCorrectedSlotsIntact,
+      nonCorrectedSlotsIntactPct: pct(nonCorrectedSlotsIntact, correctionTotal)
     },
     questionAckAudit: {
       questionAckReplies: questionAckCount,

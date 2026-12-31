@@ -1417,7 +1417,8 @@ def fit_from_shards(
     param_count = sum(p.numel() for p in model.parameters())
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
 
-    rng = np.random.default_rng(seed)
+    sft_rng = np.random.default_rng(seed)
+    pref_rng = np.random.default_rng(seed + 1_000_003)
     steps_per_epoch = max(1, math.ceil(len(train_ds) / batch_size))
     is_trial = 0 < max_steps <= 200
     effective_epochs = (
@@ -1472,15 +1473,16 @@ def fit_from_shards(
     for ep_num in range(1, effective_epochs + 1):
         if max_steps > 0 and global_step >= max_steps:
             break
-        perm = rng.permutation(len(train_ds))
+        perm = sft_rng.permutation(len(train_ds))
         # Length-bucketed mini-batching (bucket width 16) to minimize padding waste & VRAM!
         perm = perm[np.argsort(train_ds.index[perm, 2] // 16, kind='stable')]
         batches = [perm[i:i + batch_size] for i in range(0, len(perm), batch_size)]
-        rng.shuffle(batches)
+        sft_rng.shuffle(batches)
         if is_trial and ep_num == 1:
             # Put 10 longest mini-batches first in a trial so peak VRAM is tested immediately!
             by_cost = sorted(batches, key=lambda b: int(train_ds.index[b, 2].max()), reverse=True)
             batches = by_cost[:min(10, len(by_cost))] + batches[:max_steps]
+        sft_order_sha1 = hashlib.sha1(np.concatenate(batches).astype(np.int32).tobytes()).hexdigest()[:12]
 
         totals = {
             'loss': 0.0,
@@ -1500,15 +1502,17 @@ def fit_from_shards(
             'pref_gap': 0.0,
         }
         seen_n = 0
+        seen_pref_n = 0
+        pref_val_loss_sum = 0.0
         pref_batches = []
         pref_cursor = 0
         pref_stride = 1
         if pref_ds is not None and len(pref_ds) > 0 and (pref_weight > 0.0 or enable_value_head):
             pref_bsz = max(8, min(len(pref_ds), batch_size // 2))
-            p_perm = rng.permutation(len(pref_ds))
+            p_perm = pref_rng.permutation(len(pref_ds))
             p_perm = p_perm[np.argsort(pref_ds.index[p_perm, 2] // 16, kind='stable')]
             pref_batches = [p_perm[i:i + pref_bsz] for i in range(0, len(p_perm), pref_bsz)]
-            rng.shuffle(pref_batches)
+            pref_rng.shuffle(pref_batches)
             if is_trial and ep_num == 1:
                 p_by_cost = sorted(pref_batches, key=lambda b: int(pref_ds.index[b, 2].max()), reverse=True)
                 pref_batches = p_by_cost[:min(5, len(p_by_cost))] + pref_batches
@@ -1541,10 +1545,12 @@ def fit_from_shards(
             step_pref_acc_val = 0.0
             step_pref_gap_val = 0.0
             step_pref_val_loss = 0.0
+            step_pref_n = 0
             # Run preference batches at most 1x per SFT epoch (never modulo-cycle 50x/epoch -> 380 epochs!).
             if pref_batches and (step_in_ep % pref_stride == 0) and (pref_cursor < len(pref_batches)):
                 p_idx = pref_batches[pref_cursor]
                 pref_cursor += 1
+                step_pref_n = len(p_idx)
                 p_batch = pref_ds.collate_batch(p_idx, const_bundles_gpu, device)
                 with amp_ctx():
                     p_loss, p_vloss, pm = model.pairwise_preference_loss_and_metrics(
@@ -1569,10 +1575,12 @@ def fit_from_shards(
             totals['loss'] += loss_val * bsz
             for k in m:
                 totals[k] += m[k] * bsz
-            totals['val_head_loss'] += step_pref_val_loss * bsz
-            totals['pref_loss'] += step_pref_loss_val * bsz
-            totals['pref_acc'] += step_pref_acc_val * bsz
-            totals['pref_gap'] += step_pref_gap_val * bsz
+            if step_pref_n > 0:
+                pref_val_loss_sum += step_pref_val_loss * step_pref_n
+                totals['pref_loss'] += step_pref_loss_val * step_pref_n
+                totals['pref_acc'] += step_pref_acc_val * step_pref_n
+                totals['pref_gap'] += step_pref_gap_val * step_pref_n
+                seen_pref_n += step_pref_n
             seen_n += bsz
 
             if is_trial:
@@ -1650,14 +1658,21 @@ def fit_from_shards(
                 print(json.dumps({'event': 'step_checkpoint_saved', 'step': global_step, **exp_info}), flush=True)
 
         denom = max(1, seen_n)
+        pref_denom = max(1, seen_pref_n)
         peak_gib = round(torch.cuda.max_memory_allocated() / (2 ** 30), 3) if use_cuda else 0.0
         ep_row = {
             'epoch': ep_num,
             'step': global_step,
             'decisions': seen_n,
+            'prefPairsSeen': seen_pref_n,
+            'sftOrderSha1': sft_order_sha1,
             'seconds': round(time.monotonic() - t_start, 1),
             'peakGiB': peak_gib,
-            **{k: round(v / denom, 4) for k, v in totals.items()},
+            **{
+                k: round(v / (pref_denom if k in ('pref_loss', 'pref_acc', 'pref_gap') else denom), 4)
+                for k, v in totals.items()
+            },
+            'pref_val_head_loss': round(pref_val_loss_sum / pref_denom, 4),
         }
 
         if val_ds is not None and not is_trial:

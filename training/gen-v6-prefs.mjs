@@ -347,6 +347,8 @@ export async function generateV6Prefs({
   const minQNoAckReasonQuery = Math.floor(wantQuestionNoAck * 0.35)
   let nonCommCount = 0
   let kbWrongFieldCount = 0
+  let slotCorrCount = 0
+  const wantSlotCorr = 220
   const maxAtLocSetup = Math.floor(wantSetupPerKind * 0.20)
   const setupCapBySource = {
     'vsallm-public-train-v7': Math.floor(wantSetupPerKind * 0.45),
@@ -376,7 +378,8 @@ export async function generateV6Prefs({
         recallSlotCount < wantRecallSlot ||
         qNoAckCount < wantQuestionNoAck ||
         nonCommCount < Math.floor(wantNonCommAndKb * 0.6) ||
-        kbWrongFieldCount < Math.floor(wantNonCommAndKb * 0.4)
+        kbWrongFieldCount < Math.floor(wantNonCommAndKb * 0.4) ||
+        slotCorrCount < wantSlotCorr
       if (!needMore) break
 
       const conv = rows[rIdx]
@@ -390,16 +393,13 @@ export async function generateV6Prefs({
       if (hasLeak(allUtts, leakIdx)) continue
 
       // 1A. Genuine social turn (`Turn 0` only, pure social acts, strict farewell grammar check;
-      //     exclude smalltalk sentences mentioning diagram/graph/node terms so `reason-assert` is never penalized on them!)
+      //     NO open-class graph-word exclusion list per `AGENTS.md` & `Astra Review 19 §1`!)
       if (socialCount < wantSocial && src.role !== 'setup_and_q') {
         const t0 = turns[0]
         const say0 = String(t0?.say ?? '').trim()
-        const toks0 = new Set(normText(say0).split(' '))
-        const mentionsGraphDomain = ['diagram', 'diagrams', 'node', 'nodes', 'graph', 'graphs', 'edge', 'edges', 'layout', 'board'].some(w => toks0.has(w))
         const ext0 = extractAnyTurnCalls(t0)
         if (
           say0 &&
-          !mentionsGraphDomain &&
           ext0.ok &&
           ext0.calls.length === 1 &&
           ext0.calls[0].type === 'tool.dialog-say' &&
@@ -467,7 +467,8 @@ export async function generateV6Prefs({
         const isSetup = STATE_OR_REASON_SETUP_OPS.has(firstCall.type)
         const isRecall = firstCall.type === 'tool.session-recall'
         const isKbFind = firstCall.type === 'tool.knowledge-find'
-        const isKbGet = firstCall.type === 'tool.knowledge-get'
+        const isKbGet = ext.calls.length >= 2 && ext.calls[0].type === 'tool.knowledge-find' && ext.calls[1].type === 'tool.knowledge-get'
+        const isSlotCorr = firstCall.type === 'tool.session-remember' && ti >= 1 && turns.slice(0, ti).some(pt => extractAnyTurnCalls(pt).calls?.some(pc => pc.type === 'tool.session-remember'))
         const isReasonQuery = firstCall.type === 'tool.reason-query'
         const isReasonCalc = firstCall.type === 'tool.reason-calc'
         const isNonCommAssert = firstCall.type === 'tool.reason-assert' && NON_COMMUTATIVE_RELS.has(String(firstCall.args?.rel ?? ''))
@@ -485,8 +486,9 @@ export async function generateV6Prefs({
           nonCommCount < Math.floor(wantNonCommAndKb * 0.6) &&
           (isNonCommAssert || (isReasonCalc && String(firstCall.args?.op ?? '') === 'calc.sub'))
         const wantThisKb = !tookKb && kbWrongFieldCount < Math.floor(wantNonCommAndKb * 0.4) && isKbGet
+        const wantThisSlotCorr = slotCorrCount < wantSlotCorr && isSlotCorr
 
-        if (!wantThisSetup && !wantThisRecall && !wantThisQAck && !wantThisNonComm && !wantThisKb) continue
+        if (!wantThisSetup && !wantThisRecall && !wantThisQAck && !wantThisNonComm && !wantThisKb && !wantThisSlotCorr) continue
 
         const readRes = readVisitorMessage(say, reader)
         if (readRes.parts.length !== 1) continue
@@ -539,7 +541,7 @@ export async function generateV6Prefs({
           }
         }
 
-        if ((wantThisRecall || wantThisQAck || wantThisNonComm || wantThisKb) && !tookRecall && !tookQAck && !tookNonComm && !tookKb) {
+        if ((wantThisRecall || wantThisQAck || wantThisNonComm || wantThisKb || wantThisSlotCorr) && !tookRecall && !tookQAck && !tookNonComm && !tookKb) {
           const rep = await replayConversation(
             {id: `p-q-${src.tag}-${rIdx}-${ti}`, turns: turns.slice(0, ti + 1)},
             {config, reader, kb, featureHelper: helper}
@@ -658,9 +660,10 @@ export async function generateV6Prefs({
             }
           }
 
-          // 5B. Grounded KB field contrast (`knowledge-get`)
-          if (wantThisKb && chosen0.type === 'tool.knowledge-get' && chosen0.args?.field) {
-            const kbField = String(chosen0.args.field)
+          // 5B. Grounded step-2 KB field contrast (`knowledge-find -> knowledge-get`, `Astra Review 19 §3`)
+          const chosenStep1 = lastStep?.decisions?.[1]?.call
+          if (wantThisKb && chosen0.type === 'tool.knowledge-find' && chosenStep1?.type === 'tool.knowledge-get' && chosenStep1.args?.field) {
+            const kbField = String(chosenStep1.args.field)
             const kbRivals = ['kb.capital', 'kb.population', 'kb.country', 'kb.birth_year', 'kb.death_year', 'kb.antonym', 'kb.other'].filter(f => f !== kbField)
             if (addPref({
               id: `pref-kbfield-${kbWrongFieldCount + 1}`,
@@ -669,16 +672,36 @@ export async function generateV6Prefs({
               sourceTag: src.tag,
               relTag: kbField,
               prior_turns: prior,
-              state_turn: {say, partIndex: 0, prefix_calls: []},
-              chosen_decision: chosen0,
+              state_turn: {say, partIndex: 0, prefix_calls: [chosen0]},
+              chosen_decision: chosenStep1,
               rejected_decision: {
                 type: 'tool.knowledge-get',
-                args: {...chosen0.args, field: rng.pick(kbRivals)}
+                args: {...chosenStep1.args, field: rng.pick(kbRivals)}
               },
               value_target: 1.0
             })) {
               kbWrongFieldCount++
               tookKb = true
+            }
+          }
+
+          // 6. Slot correction update vs STOP / recall / offer-correction (`Astra Review 19 §2`)
+          if (wantThisSlotCorr && chosen0.type === 'tool.session-remember' && chosen0.args?.field) {
+            const badOp = rng.pick(['STOP', 'tool.session-recall', 'tool.session-offer-correction'])
+            const rej = badOp === 'STOP' ? 'STOP' : {type: badOp, opOnly: true}
+            if (addPref({
+              id: `pref-slotcorr-${slotCorrCount + 1}`,
+              family: 'slot_correction_update',
+              pref_reason: 'slot_correction_update_vs_noop',
+              sourceTag: src.tag,
+              relTag: String(chosen0.args.field),
+              prior_turns: prior,
+              state_turn: {say, partIndex: 0, prefix_calls: []},
+              chosen_decision: chosen0,
+              rejected_decision: rej,
+              value_target: 1.0
+            })) {
+              slotCorrCount++
             }
           }
         }
@@ -777,9 +800,11 @@ export async function generateV6Prefs({
       genuineSocialPairs: socialCount,
       indirectSessionRecallSlotPairs: recallSlotCount,
       questionNeverDialogAckPairs: qNoAckCount,
+      questionNeverDialogAckReasonQueryPairs: qNoAckReasonQueryCount,
       taxonomicCountNotRememberPairs: taxCount,
       nonCommutativeArgOrderPairs: nonCommCount,
-      kbGroundedFieldPairs: kbWrongFieldCount
+      kbGroundedFieldPairs: kbWrongFieldCount,
+      slotCorrectionUpdatePairs: slotCorrCount
     },
     byFamily,
     bySource,

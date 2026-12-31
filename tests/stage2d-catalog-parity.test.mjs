@@ -183,7 +183,7 @@ test('Commit 2D-1 (2): Automated WordNet 3.1 gloss & supersense audit on EVERY c
     ...Object.values(ARITHMETIC_QUERY_SENSE_IDS).flat(),
     ...Object.values(BOOKING_SUBSLOT_SENSE_IDS).flat()
   ])
-  assert.equal(allConfiguredIds.size, 133, 'Exact count of all distinct configured k.words sense IDs across the 7 tables')
+  assert.equal(allConfiguredIds.size, 148, 'Exact count of all distinct configured k.words sense IDs across the 7 tables (incl. Review 19 livelihood & distress roots)')
 
   const recordById = new Map()
   for (const wireId of allConfiguredIds) {

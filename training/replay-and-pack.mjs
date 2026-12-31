@@ -2934,7 +2934,7 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
         if (keyId) holdoutIds.add(keyId)
         const cls = classifyConversation(conv, {batchName: spec.name, relFile: hf})
         if (!cls.usable) continue
-        if (addedFromSpec < capForSpec) {
+        if (!spec.excludeFromPackVal && addedFromSpec < capForSpec) {
           if (addValidationConv(conv, keyId)) addedFromSpec++
         }
       }
