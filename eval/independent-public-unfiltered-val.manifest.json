@@ -1,0 +1,16 @@
+{
+  "name": "independent-public-unfiltered-val",
+  "status": "independent_unfiltered_pre_solver",
+  "count": 120,
+  "byKind": {
+    "gsm8k_arithmetic": 20,
+    "calc_mawps_arithmetic": 20,
+    "nq_public_qa": 20,
+    "webq_public_qa": 20,
+    "babi_reasoning": 20,
+    "persona_told_recall": 20
+  },
+  "sha256": "153e138fb4c994f64b72a2644a308d8896d724579eb7aae8686ec89d852a53a9",
+  "forbidden5GramsChecked": 376076,
+  "note": "Sampled deterministically from tail of public train caches BEFORE any solver filtering; 0 5-word overlap with vsallm-* training batches and nlu-demo benchmark cases."
+}

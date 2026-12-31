@@ -1,0 +1,26 @@
+# Dependencies & virtual environments
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Rebuilt training runs, packed tensors, staged bundles, trial checkpoints
+runs/
+dist/
+stage/
+*.pt
+*.pth
+*.onnx
+*.npz
+*.npy
+*-pass*.zip
+models/weights/*.zip
+models/review/*.zip
+
+# Temporary & SQLite WAL files
+*.tmp
+*.log
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
