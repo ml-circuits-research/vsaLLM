@@ -4,19 +4,21 @@
 
 Owner direction, 31 December 2026. This is a research plan. The published V6c has no program construction tools. Separate jsMiniBrain model development ends here. The old branch and published artifacts remain historical controls. JavaScript export is outside the critical path.
 
+## Learn the procedures from the first iteration
+
+**Start with empty proceduralMemory before induction.** The first deliverable is an automatic path from training solutions to reusable procedures and data for composing them. A hand-filled library could demonstrate selection while leaving the main research question unanswered. Existing solvers may help produce data or serve as separate references offline. No existing solver becomes a callable primitive, a precomputed answer or a hidden fallback for the new policy.
+
+1. **Define the reusable substrate.** Record the elementary SOP Lang operations, types, control flow, function calls and effect boundaries. Every induced procedure must expand to that inventory. Keep the knowledgeBase authoritative for sourced concepts and facts. Preserve normal dialogue, authorized storage and session controls independently of computational methods.
+2. **Recover data dependencies.** Compile whole training solutions into circuits. Preserve shared values, variable scope, assumptions, conditions and state transitions. Existing code can generate variations and traces. Keep independent implementations separate for later comparison. An observed run alone cannot establish the algorithm. Track what is translated directly and what is inferred across programs.
+3. **Induce reusable definitions.** Find shared subgraphs across different solutions, infer boundaries and parameterize differences, including functions. Check substitution in parent programs against additional inputs. Reapply the process to rewritten graphs so learned circuits can become parts of other learned circuits. Record unresolved cases without supplying a handwritten missing method.
+4. **Learn composition.** Use the dependency graph to supervise candidate retrieval and choices of producers, consumers and individual bindings. Match new evidence to open inputs in both directions. Condition dependent bindings on earlier choices. Preserve joint requirements, alternatives and incompatible assumptions separately. Keep interrupted goals and distinguish execution, evidence and delivery.
+5. **Keep the decision visible.** Start with shared representations for retrieval and selection. Consider a separate retriever only for demonstrated retrieval failures. Disable preselection in working memory, objective overrides in execution and automatic argument completion on the new path. Preserve the unchanged V6c comparison separately. Compare behavior and structural dependencies with independent references. Different valid algorithms can agree on the result.
+
 ## What should transfer
 
 A follow-up can preserve an operation and change one argument, preserve arguments and change the operation, or change a persistent fact. “And yours?” after a question about a name changes the subject. “And at 12?” after a calculation changes a parameter. “Remember 12 as my new limit” requires a separate, intentional session write. Train on these distinctions across domains. Measure whether joint training improves both directions over matched single-domain controls.
 
 Keep the [six-step loop](COGNITIVE-ARCHITECTURE.md). Reading uses soplang-nlu. Retrieval and Deduction expose grounded candidates from sessionState, history, knowledgeBase and the proposed proceduralMemory. The single vsaLLM Decision policy selects every call, reference, retry, clarification, response and STOP. Execution returns typed outcomes. Update commits authorized effects. No keyword routing, hidden subplanner, automatic repair, independent coding policy, answer lookup or hidden-test feedback.
-
-## Work order after design review
-
-1. Inventory existing typed computations, separate their contracts from request interpretation and version them as predefined procedures. Keep the SOP Lang knowledgeBase authoritative for sourced facts. A shared storage engine is compatible with separate logical stores.
-2. Trace competing procedures over the same inputs. In particular, `src/cognitive/working-memory.mjs` can compute a graph objective before Decision, and `src/tools/reasoning.mjs` may resolve it again. Separate the useful algorithms in `src/cognitive/datalog-strategy.mjs` from objective selection. Require attribution before counting learned decisions.
-3. Preserve interrupted goals and distinguish an executed operation, a verified result and a delivered answer. Track source spans without selected actions as potential omissions. Keep irrelevant context in the comparison. Neither STOP nor a high score establishes goal completion.
-4. Train retrieval and choice on a frozen predefined library first. Compare a structural retrieval baseline with the proposed `proceduralVSA` ranking component using the same library, visible evidence, candidate budget and decision policy. Credit candidate recall to the retriever and choices to the policy. No fallback on a retrieval miss.
-5. Extract reusable candidate circuits from training sources, verify them across families and refresh the two kinds of supervision separately. Compare library versions with a fixed retriever and policy before measuring retraining. Hold out entire program families and include examples requiring no procedure.
 
 ## 1. Can the policy see the distinction?
 
@@ -36,7 +38,7 @@ The old coding input could merge (10,4)→6 and (11,3)→8 with (2,4)→6 and (3
 ## 2. Can the available tools express the intended effect?
 
 - Verify `session-remember`, `session-recall`, `session-offer-correction`, `session-apply-correction`, `dialog-say` and `reason-render` by replaying reference actions outside model scoring. Check read-only equality and the subject of a pending offer first. Extend a contract only when an effect is missing. A single selected assertion cannot authorize other clauses.
-- Test explicit source references and action outcomes before adding prediction heads. `src/cognitive/loop.mjs` constructs workingMemory per part. Expose newly created typed results to later choices in that same part. Keep stable references to claims, participants, open issues and versions of results. A failed action must remain distinguishable from a fulfilled goal. Do not calculate an intention checklist from text in the runtime.
+- Test explicit source references and action outcomes before adding prediction heads. `src/cognitive/loop.mjs` constructs workingMemory per part. The existing loop appends emitted result wires within a part. Extend this to refresh candidate procedures and open inputs as evidence changes. Keep stable references to claims, participants, open issues and versions of results. A failed action must remain distinguishable from a fulfilled goal. Do not calculate an intention checklist from text in the runtime.
 - If calibrated data still leaves omissions, compare the current decoder with learned source selection and auxiliary prediction of remaining effects from the executed prefix. Allow repeated selection of a fragment, links across fragments and spans with no action. Only training gets reference coverage. Measure early STOP separately from wrong references and exhausted limits.
 - For programs, reuse the pure graph semantics in `exp/jsminibrain@a189800` under `src/jsminibrain/{ir.mjs,preview.mjs,schemas/js-ir/}`. Keep the legacy decomposition script offline. At runtime the same vsaLLM selects its own decomposition. Audit sourced concepts before reuse in the existing knowledgeBase. No second runtime catalog, source execution, native runner, JavaScript compiler or legacy weights on the inference path.
 
@@ -45,6 +47,8 @@ The [circuit design](CIRCUITS.md#3-a-small-interface-for-arbitrary-composition) 
 Version `src/tools/menu.mjs` and verify the archive contract in `src/vsa/network.mjs`. Repack and refit the one policy for a changed menu. Preserve the exact V6c comparison path.
 
 ## 3. Does a reusable program actually help?
+
+The following secondary comparisons concern execution and reuse after induction. Use only data-derived methods on the new path. Arm D is a separate historical comparison. It cannot supply calls or answers to the other arms.
 
 For a list of charges and threshold t, sum the individual excesses. With [8,12,15] and t=10 the answer is 7. At t=12 it is 3. Counting qualifying charges at 10 gives 2. Summing the qualifying charges gives 27. Vary list length independently of expression complexity. Include grouping, operation order, graph traversal with cycles and shared descendants, and follow-ups that alternate reads and writes.
 

@@ -4,7 +4,77 @@
 
 **Learn both a repertoire of procedures and the ability to recognize when each applies.** Extract reusable circuits from verified solutions. Learn from requests and conversations which procedure fits, how its arguments should be bound, and when to change strategy. The goal is to reduce the amount of new construction as the system gains experience.
 
-A SOP Lang circuit represents a function. A parent plan can use it as a unit. A new function becomes addressable through a memory reference. Decision must learn to select by meaning and applicability even when the function's name was absent from training.
+A SOP Lang circuit can represent a function. A parent plan can use it as a unit. A new function becomes addressable through a memory reference. Decision must learn to select by meaning and applicability even when the function's name was absent from training.
+
+## Where the first procedures come from
+
+**Start with empty `proceduralMemory` before learning from data.** Build the discovery mechanism first and use it to create the initial collection. At inference vsaLLM can retrieve the methods already learned. It does not have to reinvent them in each conversation.
+
+| Designed infrastructure | Learned from data |
+|---|---|
+| SOP Lang and a general interpreter for values, elementary operations, references, functions, conditions and iteration | Which operations form a useful method, what is reusable, and what its inputs and outputs should be |
+| A mechanism for comparing solutions, extracting common structures and verifying them | A library of procedures, including higher-level methods built from earlier discoveries |
+| A network that selects functions by reference and binds their arguments | When to use each method, how to combine intermediate results and how to adapt to new requests |
+
+**Existing code is an offline resource.** Vary inputs, trace computations, distinguish competing decisions and compare behavior. Reserve separate reference implementations to investigate independent rediscovery. An algorithm used for learning cannot itself establish that the system discovered it independently.
+
+### Learning a procedure
+
+1. **Represent whole solutions.** Recover elementary circuits and data dependencies from training programs. Preserve consequential conditions, order and state changes. No shared procedures are available on the first pass.
+2. **Find recurrent structure.** Match fragments across solutions even when authors drew different function boundaries. Infer useful procedure boundaries. Compatible differences may become parameters, including functions.
+3. **Verify by substitution.** Reconstruct the parent solutions with candidate calls and check relevant behavior. Look for reuse in different compositions. Record a direct translation separately from a newly inferred abstraction. When only inputs and outputs are available, they can check hypotheses but do not uniquely identify the algorithm.
+4. **Repeat at the next level.** A verified method becomes available as a unit inside other circuits. Reapply the discovery mechanism to rewritten solutions. Higher-level methods can emerge without a bespoke tool for each task family.
+5. **Learn to use the library.** Reconstruct what was visible at each decision. Train retrieval, composition, reuse of earlier results and construction of missing parts.
+
+**Two kinds of learning.** Comparing programs can induce shared structures stored explicitly in `proceduralMemory`. The neural weights encode how to select and compose them for a request. The central hypothesis is that discovered methods transfer to problems organized differently from their sources.
+
+## Composing a solution from subproblems
+
+**We propose training vsaLLM to build a dependency graph.** It represents what is already known, what still needs to be established and the invocations that connect the two. The graph can remain incomplete while work proceeds.
+
+A **circuit** is a reusable method in `proceduralMemory`. A **call** applies it in a particular situation. A **wire** lets another call refer to a specific result. A fact or request fragment may contribute to many subproblems. A subproblem may depend on several request fragments, session state, knowledge and earlier results. Sentence boundaries do not determine problem decomposition.
+
+### Relations the system must represent
+
+| Situation | General mechanism |
+|---|---|
+| A result is needed downstream | Connect one call's output to another's input, even before its value is available. |
+| Several computations use the same information | Allow many references to the same source. Keep distinct results. |
+| Several results contribute together | Supply each result in its proper role. Preserve subject identity when combining collections. |
+| Several methods solve one subproblem | Keep alternatives. Decision can select, compare or reconsider them. A replacement must satisfy the caller's requirements. |
+| Conclusions depend on different assumptions or conflict | Keep sources and assumptions distinct. Compare scenarios without asserting that both are true simultaneously. |
+| Work repeats | Select a function and how to apply it. Its circuit handles iteration, branching or recursion and state transfer. |
+| A premise changes or a requirement arrives | Follow dependencies, retain supported results and reopen unsupported work. |
+
+These relations can compose at every level. They are not message categories. The essential distinction is between **needing all of several results** and **having several ways of obtaining the same result**. Both fit the same graph. The former requires all necessary inputs. In the latter one justified path may suffice.
+
+### Discovering the links
+
+**From goals toward data.** Decision identifies a required result. Retrieve candidate producers from `proceduralMemory`. Unfilled inputs of a selected call become subproblems. Repeat at any level.
+
+**From data toward goals.** A new result can supply multiple open inputs. Retrieve potential consumers that could transform it into something relevant to a goal. Compatibility does not trigger execution. Deduction checks conditions and exposes contradictions. Retrieval proposes possibilities. vsaLLM chooses whether and how to use them.
+
+**Where they meet.** For each parameter expose what the caller requires and what each source supplies. Decision may select a fact, an output, a field of an output or a function. When sources are insufficient, it can build a further subcircuit. When a choice loses support, it can revise that part of the plan. System limitations and information only the visitor can provide require different responses.
+
+**Consistent combinations.** Bindings can depend on one another. When two inputs must describe the same subject, selecting the first source restricts the valid sources of the second. Condition each dependent binding on previous choices. This allows incremental construction without enumerating every possible tuple. Preserve plausible alternatives separately until evidence resolves them.
+
+**Between decisions.** Execution state holds the graph and its results. `workingMemory` shows the current goal, open inputs, relevant results and candidate methods. Each new result can refresh the search for unresolved work. The neural input need not contain the entire history or every processed item. `sessionState` holds ongoing goals and confirmed information. `history` records what happened. Intermediate values never become assertions about the world by default.
+
+### What the network needs to learn
+
+**Choosing methods and binding arguments are different problems.** Even perfect retrieval leaves the question of which result belongs where. Types eliminate some mistakes. Distinguish same-type values by role, subject, relevance to the goal, assumptions and strength of evidence.
+
+Extract both reusable methods and relationships between calls from verified programs. Learn which method contributes, which inputs can reuse available results, what remains to be built and when a goal has been fulfilled. Code exposes computational dependencies. Interpreting requests and choosing those dependencies in unfamiliar situations remain learning problems.
+
+A verified combination recurring across different solutions can itself become a circuit in `proceduralMemory`. Retain internal links, parameterize incoming dependencies and declare the outputs available to the rest of the plan. The next level can use the same selection mechanism for a primitive and a composite method.
+
+**First architectural decision.** Make those relationships visible and selectable to the same vsaLLM. `proceduralVSA` names the method retrieval function. It can initially share the network. A separate retriever would address only a retrieval bottleneck.
+
+**Current boundary.** A call's result wires can already be used by the next decision within a message part. Working memory is built at the start of the part. A shared graph of subproblems, tracking of unresolved inputs and result-driven retrieval are proposed extensions.
+
+---
+
+## Design details
 
 ### The cognitive architecture
 
@@ -21,42 +91,27 @@ A SOP Lang circuit represents a function. A parent plan can use it as a unit. A 
 ### How a request is resolved
 
 1. **Reading** preserves relations and references through soplang-nlu.
-2. **Retrieval** searches for relevant evidence and methods in parallel. A proposed small retriever, `proceduralVSA`, ranks procedures and can suggest possible role alignments. Record the origin of every suggestion.
+2. **Retrieval** searches for relevant evidence and methods in parallel. `proceduralVSA` proposes procedures and describes their required inputs. vsaLLM chooses the source of each argument.
 3. **Deduction** exposes supported consequences, contradictions and unknown preconditions. Keep unresolved conditions visible.
 4. **Decision** belongs to vsaLLM. It can reuse a procedure, adapt bindings, combine procedures, ask for information or open a subgoal. Retrieve again for each subgoal. Prefer constructing just the missing part. Learn that preference without a hardwired sequence of actions.
 5. **Execution** runs the selected circuit on the selected arguments, validates types and returns results, evidence and limitations.
 6. **Update** records authorized effects and links each outcome to the goal it serves. The next decision sees completed work, results awaiting communication and outstanding requests.
 
-### Start with the existing implementation
+### Boundary between language and procedures
 
-**Build the first collection from existing code.** Separate the computation from the interpretation of the request.
+Define elementary operations independently of the visitor's problem. Reuse jsMiniBrain semantics for functions, control flow and data flow. Never hide a complete algorithm inside an interpreter operation, a conclusion prepared by Deduction or a call to an external implementation. Publish and stabilize the language inventory before extraction. Every induced procedure must expand down to those operations.
 
-| Existing capability | Reusable part | Boundary |
-|---|---|---|
-| Quantity, duration and clock calculations | Typed addition, difference, conversion and comparison | Units and their relationships are facts in knowledgeBase. Decision chooses the operation, argument order and sources. |
-| Graph reasoning | Direct links, traversal, neighbor count, minimum hops and minimum cost | vsaLLM chooses the objective and endpoints. Preserve weight and missing-evidence checks. |
-| Historic jsMiniBrain | Pure interpreter and operations on collections, conditionals, functions and iteration | The interpreter is execution infrastructure. Its elementary instructions are building blocks for procedures. |
-| Dialogue, memory and revisions | Pure checks such as comparison against an active fact | Reading, participant selection, confirmation, storage and cancellation stay distinct. Retrieval grants no write permission. |
-
-An existing algorithm may begin as an explicitly identified JavaScript primitive with a typed SOP Lang signature. Mark it **predefined**. Mark composed circuits extracted and verified from training data **induced**. Label a definition created in conversation **session-local**. Keep these origins visible in evaluations.
-
-**End-to-end example.** In a fully specified network A–C costs 9, A–B costs 2 and B–C costs 3.
-
-- Fewest links from A to C gives the direct route, one link.
-- “And the cheapest?” preserves the endpoints, changes the objective and gives A–B–C at cost 5.
-- “What if B–C has no known price?” leaves a direct route available but no proof it is cheapest. The trial does not delete a confirmed session price.
-
-`proceduralVSA` should be capable of surfacing both methods. vsaLLM selects the method, endpoints and evidence. The mere presence of costs may never select the objective.
+Keep generators, checkers and reference implementations offline. Record which examples existing functions helped produce. Do not invent traces for input/output pairs. Distinguish data dependencies observed in an execution from general program behavior. A definition created in conversation stays local.
 
 ### Three outputs of a training batch
 
-1. **Procedures.** Reuse existing methods and extract missing general structures from reference programs. Check each candidate across solutions. Additional wordings of a problem can yield training examples without duplicating the library.
+1. **Procedures.** Compare solution structures and automatically extract common fragments. Check each candidate across solutions. Additional wordings of a problem can yield training examples without duplicating the library.
 2. **Retrieval examples.** Which procedures could contribute at this visible state? Which similar method violates a known condition? These are labels for `proceduralVSA`. A verified method omitted from the candidate list supplies a retrieval training example.
 3. **Decision examples.** Given the actual retrieval output, which actions admit a verified continuation, which bindings are grounded and which outcome does the executor produce? Keep verified alternatives. Do not train vsaLLM to select an invisible reference. Rebuild those states after fixing their cause.
 
-Freeze the predefined library and assess selection on it first. Then introduce induced procedures and repeat the comparison on the same independent problem families. Attribute improvements separately to retrieval, library coverage and decision quality.
+From the first iteration every shared procedure must result from the learning process. If extraction fails, record the gap. Never fill it manually.
 
-### The main missing capability
+### Retaining goals across interruptions
 
 **Executive control** means retaining goals across interruptions, abandoning an unsuitable strategy and resuming the right task. Give vsaLLM explicit goal records in `sessionState.goals`. Keep this within session state and preserve one decision policy.
 
@@ -87,6 +142,8 @@ Assume the session already contains the following data. Missing evidence needs a
 | Irina | France | 4 | €2,200 |
 | Paul | Romania | 2 | €2,500 |
 | Vera | Romania | 5 | €2,400 |
+
+Assume discovery has already produced the reusable methods used in this example. It describes how they could be used. These definitions never seed the initial library.
 
 **Top down.** Decision selects a general counting circuit from proceduralMemory. It binds customers to the collection input. The second input requires a predicate over one customer. The model opens a local definition, selects conjunction and needs two predicates. One checks country equality. The other comes from the visitor's definition. The policy chooses the two comparisons, their operands and their different boundaries.
 
@@ -150,7 +207,7 @@ The first draft needed eleven steps just to specify part of this report if each 
 
 After choosing a circuit, reuse one learned binding function across its formal parameters. Condition each query on the selected definition, parameter description, current goal and accessible sources. Predict an explicit source reference or a request to construct a subgoal. Score independent parameter queries in parallel when possible. This keeps the number of learned output classes independent of a new definition's arity. Current tool domains alone cannot express this.
 
-Use higher-order circuits as general building blocks. For example `compareBy` takes a field projection, a comparison and a reference value and returns a predicate on an object. `both` takes two predicates and returns their conjunction. These can be defined once as domain-independent circuits.
+Use higher-order circuits as general building blocks. For example `compareBy` takes a field projection, a comparison and a reference value and returns a predicate on an object. `both` takes two predicates and returns their conjunction. These illustrate potential discoveries from multiple solutions.
 
 ```text
 A = compareBy(orders, >=, minimumOrders)
@@ -185,6 +242,14 @@ Decision owns the choice of goal, subgoal, circuit, arguments, execution, retry,
 
 Execution can evaluate nested pure circuits and deterministic primitives. It has no implicit session writes, external I/O, native code execution or further discretionary tool selection. Each persistent effect needs an explicit policy-selected action naming its subject and content. Update records the authorized effects and preserves the history of invocations. Private definitions stay local. The shared library accepts only independently reviewed, sourced definitions.
 
+### 4.1 When one circuit can consume another's result
+
+- **Identity.** Preserve producer, inputs and subject. Results about one subject can share a reference. For separate collections, Decision selects the join key. Position and equal values alone cannot establish identity.
+- **Meaning.** Declare preconditions and guarantees. Evidence may suffice for one subgoal and fall short for another. Preserve partial results, proven claims, unresolved conditions and stop reason. Internal algorithm selection must preserve the objective chosen by Decision.
+- **Assumptions.** A simulation can hide or change one attribute without changing confirmed reality. Track scenario and supporting sources, including the version of a collection used as a whole. Corrections invalidate only affected support. Retracting a premise does not prove its opposite.
+- **Execution.** An open input allows further planning. Reject missing mandatory bindings at execution even with one candidate. After Decision selects a run, only explicit dependencies inside the chosen pure circuit authorize automatic internal computation.
+- **Delivery.** Decision identifies the goals each answer addresses. Distinguish computation from actual communication. A clause can express several requests. A call cannot claim every sentence in the part. Even complete clause linkage cannot prove every request was answered.
+
 ## 5. What the current implementation supports
 
 - `src/vsa/contract.mjs` and `src/vsa/calls.mjs` already let Decision point to typed wires. Tool argument slots and class masks are fixed when the menu is built. Represent variable signatures with explicit parameter references. Validate each binding against the chosen call or draft rather than trusting a broad slot mask.
@@ -202,7 +267,7 @@ Execution can evaluate nested pure circuits and deterministic primitives. It has
 “Find the fastest schedule” resembles “Find a possible schedule”. Feasibility is insufficient for an optimality claim. Assigning workers to jobs and assigning machines to orders may have the same structure despite different language. In analogy studies, surface similarities aided retrieval while shared relational structure influenced judgments of transfer soundness. [Gentner, Rattermann and Forbus](https://pubmed.ncbi.nlm.nih.gov/8243045/)
 
 - **Retrieve.** Encode each versioned procedure description once. Encode the current reading, any active goal, caller's expected result and visible references. The initial retrieval may have no goal yet. Never supply it from a reference solution. On a new subgoal or changed evidence refresh the candidates.
-- **Assess fit.** Compare roles, relationships, units, assumptions, allowed effects and result guarantees. Surface alternatives, violated conditions and the possibility that none applies. A suggested binding never authorizes its use.
+- **Assess fit.** Compare roles, relationships, units, assumptions, allowed effects and result guarantees. Surface alternatives, violated conditions and the possibility that none applies. Start with procedures and conditions, without prefilled bindings.
 - **Choose.** vsaLLM selects the procedure and every source binding. It can request information, retrieve again for a subgoal or compose a solution. Direct dialogue and authorized session writes remain available. No mandatory calculation for a conversational turn.
 - **Learn.** At each training state, reward retrieval of verified procedures that contribute to a solution. A similar method with a demonstrably violated precondition supplies a negative. Leave untried procedures unlabeled. Vary names, domains and situations where no available method fits.
 
@@ -226,9 +291,17 @@ The scheduling example below admits a feasible 13-hour plan and a better 10-hour
 
 ### 6.3 Boundary between deduction and selected procedures
 
-Deduction may expose a supported connection between towns through a third town. Choosing to minimize travel time or price belongs to vsaLLM. Applicability checks and selected execution can share pure implementations. Arbitrary retrieved procedures cannot automatically run inside Deduction. A tool may never replace the selected objective.
+Deduction may expose a supported connection between towns through a third town. Choosing to minimize travel time or price belongs to vsaLLM. Applicability checks and selected execution can share elementary operations. Arbitrary retrieved procedures cannot automatically run inside Deduction. A tool may never replace the selected objective.
 
-The current implementation holds one general open question and multiple correction offers. It computes coverage after STOP. In some graph questions the current code can identify the objective and run the computation before Decision. Future reporting must distinguish conclusions prepared by Deduction from a method actually selected by vsaLLM. These are source observations. Their performance impact has not been measured here.
+The current implementation holds one general open question and multiple correction offers. It computes coverage after STOP. In some graph questions the current code can identify the objective and run the computation before Decision. Future reporting must distinguish conclusions prepared by Deduction from a method actually selected by vsaLLM. The proposed architecture removes such advance choices for learned computations. These are source observations. Their performance impact has not been measured here.
+
+**End-to-end example.** In a fully specified network A–C costs 9, A–B costs 2 and B–C costs 3.
+
+- Fewest links from A to C gives the direct route, one link.
+- “And the cheapest?” preserves the endpoints, changes the objective and gives A–B–C at cost 5.
+- “What if B–C has no known price?” leaves a direct route available but no proof it is cheapest. The trial does not delete a confirmed session price.
+
+`proceduralVSA` should be capable of surfacing both methods. vsaLLM selects the method, endpoints and evidence. The mere presence of costs may never select the objective.
 
 ### 6.4 Accumulating experience
 
@@ -237,6 +310,10 @@ A session-specific solution may be saved locally through an explicit action. Ext
 ### 6.5 Evaluation
 
 Report separately whether a suitable procedure existed, was retrieved, was selected and correctly bound, produced sufficient evidence and led to an answer covering all goals without unrequested effects. Compare learned and nonlearned retrieval with the same library and decision policy. Include interruptions, hypothetical changes, corrections and familiar procedures whose conditions no longer hold. A library gap and an ignored visible procedure require different interventions.
+
+Reserve independent families before mining. Keep close variants together. During training we can separately examine composition with the current task family excluded from the visible library's sources. Reusing a general method is desirable. Distinguish recognition of a familiar method from building a novel combination.
+
+Permute candidate order while holding the set fixed and check whether Decision can reject a wrong first suggestion. Artificial insertion of a correct candidate serves diagnosis only. Interrupted search leaves solvability unknown.
 
 ## 7. What would establish generalization?
 
@@ -261,7 +338,7 @@ Suppose the first stage took two hours and the second 95 minutes. How many minut
 @node.2 js-ir.node fn=$fn.1 op=arith_sub family=compute out_type=num a=$node.1 b=$var.2
 ```
 
-The compiler recovers the data dependency and operand order. The source program supplies 60, but the model needs its own valid basis for the conversion. In the normal cognitive path, Reading must identify the durations and units. Retrieval and Deduction may already supply 120 minutes or the conversion ratio. A label can reference a visible conversion or construct it from available facts. If neither the conversion, an equivalent operation nor the necessary evidence is available, record the missing dependency. Never append a convenient constant from the private solution graph. Execute the selected reference operation and let the next choice refer to its actual result. Verify 120 minus 95 yields 25 minutes. If Deduction already exposes a supported final conclusion, allow a shorter verified path. Do not teach a session write.
+The compiler recovers the data dependency and operand order. The source program supplies 60, but the model needs its own valid basis for the conversion. In the normal cognitive path, Reading must identify the durations and units. Retrieval and Deduction can supply the conversion ratio. A label may reference a still-valid conversion from an earlier selected call or construct it from available facts. If neither the conversion, an equivalent operation nor the necessary evidence is available, record the missing dependency. Never append a convenient constant from the private solution graph. Execute the selected reference operation and let the next choice refer to its actual result. Verify 120 minus 95 yields 25 minutes. Reuse a prior selected calculation only while its premises still hold. Do not precompute the requested difference inside Deduction. Do not teach a session write.
 
 ### Proposed offline pipeline
 
