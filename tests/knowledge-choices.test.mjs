@@ -18,8 +18,9 @@ const miss = {
   lookup: {source: 'knowledge.language', field: null, direction: null, query: 'Zorp'},
   evidenceId: null, answer: null
 }
+const bindings=new Map([[JSON.stringify([row.lookup.source,row.lookup.field,row.lookup.direction]),'country']])
 const current = frame(reader.read(row.turns[0].say))
-const {library, decisions} = trainKnowledge([row, miss], reader)
+const {library, decisions} = trainKnowledge([row, miss], reader, bindings)
 
 // Synthetic vectors isolate a choice without fitting any model or loading
 // archives. They test execution and provenance only, not predictive accuracy.
@@ -36,8 +37,8 @@ const positive = fixture(selected(decisions[0]), selected(decisions[1]))
 test('development rows, expected answers and source IDs never appear in policy inputs', () => {
   const held = {split: 'held', action: 'lookup'}
   const changed = {...row, evidenceId: 'k.other', answer: 'another answer'}
-  const output = trainKnowledge([changed, miss, held], reader)
-  assert.deepEqual(output, trainKnowledge([row, miss], reader))
+  const output = trainKnowledge([changed, miss, held], reader, bindings)
+  assert.deepEqual(output, trainKnowledge([row, miss], reader, bindings))
   assert.doesNotMatch(JSON.stringify(library), /North|Bay|Zorp|Canada|example/)
   assert.deepEqual(decisions[0].alternatives, queryChoices(library, current).alternatives)
   assert.deepEqual(decisions[1].alternatives, schemaChoices(library, current).alternatives)
@@ -48,7 +49,7 @@ test('development rows, expected answers and source IDs never appear in policy i
 test('repetitions are valid alternatives and unbound annotations never teach abstention', () => {
   const repeated = {...row, turns: [{say: 'North Bay, where is North Bay?'}]}
   const absent = {...row, turns: [{say: 'Which country?'}]}
-  const result = trainKnowledge([repeated, absent], reader)
+  const result = trainKnowledge([repeated, absent], reader, bindings)
   assert.equal(result.coverage.repeated, 1)
   assert.equal(result.coverage.unaligned, 1)
   assert.equal(result.decisions.length, 2)

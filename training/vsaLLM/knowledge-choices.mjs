@@ -4,10 +4,10 @@ import {wordsOf} from '../../src/vendor/nlu/reader-input.mjs'
 import {frame} from '../../src/models/vsaLLM/choices.mjs'
 import {queryChoices, schemaChoices} from '../../src/models/vsaLLM/knowledge-choices.mjs'
 
-const signature = ({source, field, direction}) => JSON.stringify([source, field, direction])
+import {signature} from '../induction/projections.mjs'
 const terms = query => wordsOf(query).map(w => w.text.toLowerCase())
 
-export function trainKnowledge(train, reader) {
+export function trainKnowledge(train, reader, bindings) {
   const rows = train.filter(r => r.split === 'train' && r.action === 'lookup')
   const widths = new Set(), schemas = new Map()
   for (const {lookup} of rows) {
@@ -15,8 +15,8 @@ export function trainKnowledge(train, reader) {
     const width = terms(query).length
     if (!width) continue
     widths.add(width)
-    // The catalog field kb.antonym projects WordNet's SOP slot opposite.
-    const slot = field === 'kb.antonym' ? 'opposite' : field?.slice(3) ?? null
+    const slot = field ? bindings.get(signature(lookup)) : null
+    if (field && !slot) continue
     schemas.set(signature(lookup), {source, field, direction, slot})
   }
   const library = {widths: [...widths].sort((a,b) => a - b), types: [...schemas.keys()].sort().map(k => schemas.get(k))}

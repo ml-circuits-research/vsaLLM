@@ -12,6 +12,7 @@ import {mentionDecisions} from './mention-choices.mjs'
 import {trainGrounding} from './relation-grounding.mjs'
 import {frame, intentChoices, recallChoices, responseChoices} from '../../src/models/vsaLLM/choices.mjs'
 import {dialogueSession} from '../../src/models/vsaLLM/session.mjs'
+import {learnProjections} from '../induction/projections.mjs'
 import {trainKnowledge} from './knowledge-choices.mjs'
 import {loadHostedKnowledge} from '../../scripts/load-catalog.mjs'
 import {reservedForResponse, trainResponses} from './response.mjs'
@@ -49,7 +50,10 @@ const deduction = specialist(logic,flags.find(f=>f.startsWith('--derive='))?.sli
 assert.equal(procedural.provenance.chunker,chunker)
 assert.equal(procedural.provenance.wasm,wasm)
 const actor = r => !reservedForResponse(r)
-const support = trainKnowledge(knowledge.train.filter(actor),reader)
+const lookupTraining=knowledge.train.filter(actor)
+const projection=await learnProjections(lookupTraining,kb)
+provenance.projection=projection.coverage
+const support = trainKnowledge(lookupTraining,reader,projection.bindings)
 const collectionRun = flags.find(f=>f.startsWith('--collections='))?.slice(14)
 const graphs = collectionRun && source('proceduralVSA','graphs-v1')
 if (graphs) {
