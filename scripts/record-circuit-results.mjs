@@ -140,6 +140,10 @@ function runtimeProfiles(report) {
   const deduction = report.enableDeduction ?? report.predictions.some(r => r.steps[0]?.trace?.identity?.deductionVSA)
   const active = {vsaLLM:actor.record.name}
   const identity = {codeCommit:p.codeCommit,vsaLLM:actor.record.sha256,chunker:p.chunker,wasm:p.wasm}
+  if (report.syntax && report.syntax!=='full') {
+    check(['boundaries','tokens'].includes(report.syntax),'Invalid syntax view')
+    identity.syntax=report.syntax
+  }
   for (const model of ['proceduralVSA','deductionVSA']) {
     const saved = p.specialists[model]
     check(label(saved.run) && saved.sha256, 'Missing specialist metadata')
@@ -254,7 +258,7 @@ function main() {
     if(report.segmented) check(report.adapterSha256===sha(readFileSync(join(REPO_ROOT,'scripts/reading-units.mjs'))),
       'Segment adapter differs from the recorded version')
     summary[key] = {casesSha256,scorerSha256,runtimeSha256,...runtimeRevision(runtimeSha256),
-      segmented:report.segmented,adapterSha256:report.adapterSha256,evaluatorSha256:report.evaluatorSha256,
+      syntax:report.syntax,segmented:report.segmented,adapterSha256:report.adapterSha256,evaluatorSha256:report.evaluatorSha256,
       savedReportSha256:sha(bytes),enableDeduction,enableLinks,linkReferences:bound.links,deduction:bound.deduction,
       activeProfiles:bound.active,runtimeIdentity:bound.identity,loadMs,
       scheduledTurns,completedTurns,failedSessions,overall,byKind,file,sha256:sha(compressed),

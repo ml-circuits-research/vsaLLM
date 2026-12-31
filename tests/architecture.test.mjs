@@ -20,3 +20,17 @@ test('mandatory syntax model and parity between the serving and training reading
   assert.deepEqual(blank,original)
   assert.deepEqual(reader.readWords(reading.text,reading.words,reading.gaps).chunks,reading.chunks)
 })
+
+test('reading controls only withhold model outputs and always invoke the same reader',async()=>{
+  const {syntaxView}=await import('../scripts/circuit-runtime.mjs')
+  const calls=[]
+  const raw={words:['A','B'],gaps:['',' ','.'],chunks:[{kind:'nominal',first:0,last:1}],wires:['private']}
+  const reader={read(text){calls.push(text);return raw}}
+  const full=syntaxView(reader,'full').read('A B.')
+  assert.deepEqual(full,raw)
+  const {words,gaps}=raw
+  assert.deepEqual(syntaxView(reader,'boundaries').read('A B.'),{words,gaps,chunks:[{first:0,last:1}]})
+  assert.deepEqual(syntaxView(reader,'tokens').read('A B.'),{words,gaps,chunks:[]})
+  assert.deepEqual(calls,['A B.','A B.','A B.'])
+  assert.throws(()=>syntaxView(reader,'unexpected'))
+})

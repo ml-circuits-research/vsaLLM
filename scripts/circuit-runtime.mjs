@@ -4,7 +4,19 @@ import {loadHostedKnowledge} from './load-catalog.mjs'
 import {dialogueSession} from '../src/models/vsaLLM/session.mjs'
 import {loadFit, openReader} from './fit-assets.mjs'
 
-export async function loadRuntime({run,enableDeduction=true,enableLinks=true,procedureRun}) {
+// Offline ablation. The identical pinned reader still runs. Discard
+// selected channels before any policy observes the message. No inferred
+// label, corrected input, alternative parser or answer can be supplied.
+export function syntaxView(reader,view) {
+  if (view==='full') return reader
+  assert(['boundaries','tokens'].includes(view),'Unknown syntax view')
+  return {read(text) {
+    const {words,gaps,chunks}=reader.read(text)
+    return {words,gaps,chunks:view==='tokens'?[]:chunks.map(({first,last})=>({first,last}))}
+  }}
+}
+
+export async function loadRuntime({run,enableDeduction=true,enableLinks=true,procedureRun,syntax='full'}) {
   const conversation = loadFit(run)
   const p = conversation.provenance
   assert.equal(p.model,'vsaLLM')
@@ -12,6 +24,8 @@ export async function loadRuntime({run,enableDeduction=true,enableLinks=true,pro
   assert.equal(p.chunker,chunker)
   assert.equal(p.wasm,wasm)
   const identity = {codeCommit:p.codeCommit,vsaLLM:conversation.sha256,chunker,wasm}
+  if (syntax!=='full') identity.syntax=syntax
+  const observed=syntaxView(reader,syntax)
   function specialist(model) {
     const saved = p.specialists[model]
     const fit = loadFit(join(dirname(run),saved.run))
@@ -38,5 +52,5 @@ export async function loadRuntime({run,enableDeduction=true,enableLinks=true,pro
   const linkReferences = enableLinks && Boolean(p.linkReferences)
   const kb = p.catalog ? await loadHostedKnowledge({},p.catalog) : null
   if (p.catalog) identity.catalog = p.catalog
-  return {createSession:()=>dialogueSession({reader,conversation,deduction,procedural,identity,linkReferences,kb})}
+  return {createSession:()=>dialogueSession({reader:observed,conversation,deduction,procedural,identity,linkReferences,kb})}
 }

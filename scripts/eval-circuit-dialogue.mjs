@@ -70,7 +70,7 @@ export async function evaluateDialogue({cases, createSession}) {
 
 async function main() {
   const path = {type: 'string'}
-  const {values} = parseArgs({options: {runtime: path, 'procedure-run':path, run: path, out: path,
+  const {values} = parseArgs({options: {runtime: path, syntax:path, 'procedure-run':path, run: path, out: path,
     'by-segment':{type:'boolean'},'without-links': {type:'boolean'}, 'without-deduction': {type:'boolean'}}})
   assert(values.runtime && values.run && values.out, 'Require --runtime PATH --run PATH --out runs/FILE.json')
   const runtime = realpathSync(join(REPO_ROOT,'scripts/circuit-runtime.mjs'))
@@ -95,13 +95,14 @@ async function main() {
   const procedureRun = values['procedure-run'] && realpathSync(values['procedure-run'])
   const enableLinks = !values['without-links']
   const enableDeduction = !values['without-deduction']
-  const loaded = await loadRuntime({root: REPO_ROOT, run, enableDeduction,enableLinks,procedureRun})
+  const syntax = values.syntax ?? 'full'
+  const loaded = await loadRuntime({syntax,root: REPO_ROOT, run, enableDeduction,enableLinks,procedureRun})
   const loadMs = performance.now() - started
   const segmented=!!values['by-segment']
   const createSession=segmented?async()=>bySegment(await loaded.createSession()):loaded.createSession.bind(loaded)
   const result = await evaluateDialogue({cases,createSession})
   const report = {benchmark: 'vsallm-dev', casesSha256, scorerSha256,
-    segmented,evaluatorSha256:hash(readFileSync(new URL(import.meta.url))),
+    syntax,segmented,evaluatorSha256:hash(readFileSync(new URL(import.meta.url))),
     ...(segmented && {adapterSha256:hash(readFileSync(new URL('./reading-units.mjs',import.meta.url)))}),
     enableDeduction, enableLinks, procedureRun, runtime, runtimeSha256: hash(readFileSync(runtime)), run, loadMs, ...result}
   writeFileSync(out, JSON.stringify(report) + '\n', {flag: 'wx'})
