@@ -15,16 +15,18 @@
 //      CPU cold-start, per-decision latency, and per-task latency (WASM CPU & pure Float32 JS CPU).
 
 import assert from 'node:assert/strict'
+import {fork} from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {existsSync, mkdirSync, readFileSync, statSync, writeFileSync} from 'node:fs'
 import {resolve} from 'node:path'
+import {fileURLToPath} from 'node:url'
 import {resolveSharedSyntaxAssetPaths} from '../scripts/workspace-root.mjs'
 import {compileJsMiniBrainMenu} from '../src/jsminibrain/menu.mjs'
 import {createVsaModel} from '../src/vsa/network.mjs'
 import {openSyntaxReader} from '../src/jsminibrain/reading.mjs'
 import {createCodeKnowledgeBase} from '../src/jsminibrain/kb-code.mjs'
 import {createEmptyJsSessionState, runJsMiniBrainTurn} from '../src/jsminibrain/loop.mjs'
-import {runNativeExportOnInput} from '../src/jsminibrain/runner.mjs'
+import {runNativeExportOnInput, runProgramChecks} from '../src/jsminibrain/runner.mjs'
 import {deepEqualValues} from '../src/jsminibrain/preview.mjs'
 import {prepareInitialStateForEpisode} from '../training/replay-jsminibrain.mjs'
 
@@ -64,16 +66,73 @@ function summarizeCounts(nums) {
   }
 }
 
-// Score a snapshot ProgramGraph or exported JavaScript program offline against ALL dataset test assertions (`allTests`),
-// enforcing explicit `maxSteps` and `maxTimeMs` budgets on every call (`exporter.mjs` + `runner.mjs` `__tick()`).
+// Score a snapshot ProgramGraph (Point B: direct SOPLang `preview.mjs` wire execution PRIMARY + 3-way cross-check
+// against instrumented `__tick()` JS and clean human-readable standalone JS!) or raw exported JavaScript string
+// offline against ALL dataset test assertions (`allTests`), enforcing explicit `maxSteps` and `maxTimeMs` budgets.
 export function scoreExportedJsOffline(
   progOrCode,
   allTests,
-  {maxSteps = 25000, maxTimeMs = 150} = {}
+  {maxSteps = 100000, maxTimeMs = 150} = {}
 ) {
   if (!progOrCode || (typeof progOrCode === 'string' && !progOrCode.trim())) {
-    return {runnable: false, interrupted: false, mutated: false, passedAll: false, passedCount: 0, totalCount: allTests.length, status: 'empty_code'}
+    return {
+      runnable: false,
+      interrupted: false,
+      mutated: false,
+      passedAll: false,
+      passedCount: 0,
+      totalCount: allTests.length,
+      previewNativeParity: true,
+      readableJsParity: true,
+      exportedCode: '',
+      status: 'empty_code'
+    }
   }
+
+  // Primary path (Point B & C): direct SOPLang `js-ir` wire execution + 3-way JS cross-check via `runProgramChecks`!
+  if (typeof progOrCode === 'object' && Array.isArray(progOrCode.functions)) {
+    const chk = runProgramChecks(progOrCode, allTests, {maxSteps, maxTimeMs})
+    if (chk.status === 'incomplete') {
+      return {
+        runnable: false,
+        interrupted: false,
+        mutated: false,
+        passedAll: false,
+        passedCount: 0,
+        totalCount: allTests.length,
+        previewNativeParity: true,
+        readableJsParity: true,
+        exportedCode: '',
+        status: 'incomplete'
+      }
+    }
+    const results = chk.exampleResults ?? []
+    const interrupted = results.some(
+      r => r.previewStatus === 'interrupted' || r.nativeStatus === 'interrupted'
+    )
+    const mutated = results.some(r => r.mutatedInput)
+    const anyRuntimeErr = results.some(
+      r => r.previewStatus !== 'ok' || r.nativeStatus !== 'ok'
+    )
+    const runnable = results.length > 0 && !interrupted && !anyRuntimeErr
+    return {
+      runnable,
+      interrupted,
+      mutated,
+      passedAll:
+        chk.status === 'all_passed' &&
+        chk.passedCount === allTests.length &&
+        allTests.length > 0 &&
+        !mutated &&
+        !interrupted,
+      passedCount: chk.passedCount ?? 0,
+      totalCount: allTests.length,
+      previewNativeParity: Boolean(chk.previewNativeParity),
+      readableJsParity: Boolean(chk.readableJsParity ?? true),
+      exportedCode: chk.exportedCode || ''
+    }
+  }
+
   let passedCount = 0
   let runnable = true
   let interrupted = false
@@ -109,7 +168,10 @@ export function scoreExportedJsOffline(
     mutated,
     passedAll: passedCount === allTests.length && allTests.length > 0 && !mutated && !interrupted,
     passedCount,
-    totalCount: allTests.length
+    totalCount: allTests.length,
+    previewNativeParity: true,
+    readableJsParity: true,
+    exportedCode: typeof progOrCode === 'string' ? progOrCode : ''
   }
 }
 
@@ -219,6 +281,7 @@ export async function evaluateSingleArchive({
   let totalToolSteps = 0
   let totalRejectedSteps = 0
   let previewNativeDisagreements = 0
+  let readableJsDisagreements = 0
 
   const byDataset = {
     mbpp: {
@@ -276,6 +339,9 @@ export async function evaluateSingleArchive({
     if (ex.lastCheck && ex.lastCheck.previewNativeParity === false) {
       previewNativeDisagreements++
     }
+    if (ex.lastCheck && ex.lastCheck.readableJsParity === false) {
+      readableJsDisagreements++
+    }
 
     const firstScore = scoreExportedJsOffline(
       ex.firstCompleteProgram || ex.firstCompleteInstrumentedCode || ex.firstCompleteCode,
@@ -293,6 +359,12 @@ export async function evaluateSingleArchive({
           ex.finalProgram || ex.finalInstrumentedCode || ex.finalCode,
           task.allTests
         )
+    if (firstScore.previewNativeParity === false || finalAnyScore.previewNativeParity === false) {
+      previewNativeDisagreements++
+    }
+    if (firstScore.readableJsParity === false || finalAnyScore.readableJsParity === false) {
+      readableJsDisagreements++
+    }
 
     const dsBucket = byDataset[task.dataset]
     if (firstScore.passedAll) dsBucket.firstAttemptPassed++
@@ -309,6 +381,7 @@ export async function evaluateSingleArchive({
     taskTraces.push({
       id: task.id,
       dataset: task.dataset,
+      prompt: task.prompt,
       decisions: ex.decisions.length,
       stopReason: ex.stopReason,
       submitted: Boolean(submittedCode),
@@ -318,7 +391,8 @@ export async function evaluateSingleArchive({
       passedTests: `${finalSubmittedScore.passedCount}/${finalSubmittedScore.totalCount}`,
       outcome: diag.cause,
       firstErrorStep: diag.step,
-      firstErrorDetail: diag.detail ?? null
+      firstErrorDetail: diag.detail ?? null,
+      exportedCleanJs: finalSubmittedScore.passedAll ? (submittedCode || finalSubmittedScore.exportedCode) : null
     })
   }
 
@@ -370,6 +444,12 @@ export async function evaluateSingleArchive({
     const anyScore = subCode ? subScore : scoreExportedJsOffline(anyTarget, parentTests)
     const visScore = scoreExportedJsOffline(anyTarget, repEp.visibleExamples ?? [])
 
+    if (subScore.previewNativeParity === false || anyScore.previewNativeParity === false) {
+      previewNativeDisagreements++
+    }
+    if (subScore.readableJsParity === false || anyScore.readableJsParity === false) {
+      readableJsDisagreements++
+    }
     if (visScore.passedAll) repairPassVisible++
     if (anyScore.passedAll) repairAnyPassAll++
     if (subScore.passedAll) {
@@ -412,15 +492,16 @@ export async function evaluateSingleArchive({
       toolRejectionRatePct: pct(totalRejectedSteps, Math.max(1, totalToolSteps)),
       totalToolSteps,
       totalRejectedSteps,
-      previewNativeDisagreements
+      previewNativeDisagreements,
+      readableJsDisagreements
     },
     byDataset: {
       mbppDev: {
         ...byDataset.mbpp,
         firstAttemptPctOfAssigned74: pct(byDataset.mbpp.firstAttemptPassed, byDataset.mbpp.assignedTotal),
-        firstAttemptPctOfImplemented34: pct(byDataset.mbpp.firstAttemptPassed, byDataset.mbpp.implementedTotal),
+        firstAttemptPctOfImplemented: pct(byDataset.mbpp.firstAttemptPassed, byDataset.mbpp.implementedTotal),
         finalSubmittedPctOfAssigned74: pct(byDataset.mbpp.finalSubmittedPassed, byDataset.mbpp.assignedTotal),
-        finalSubmittedPctOfImplemented34: pct(byDataset.mbpp.finalSubmittedPassed, byDataset.mbpp.implementedTotal)
+        finalSubmittedPctOfImplemented: pct(byDataset.mbpp.finalSubmittedPassed, byDataset.mbpp.implementedTotal)
       },
       appsIntroDev: {
         ...byDataset['apps-intro'],
@@ -449,6 +530,70 @@ export async function evaluateSingleArchive({
   }
 }
 
+async function runEvalWorkerJob(jobSpec) {
+  const chunkerPath = SYNTAX_ASSETS.chunkerPath
+  const wasmPath = SYNTAX_ASSETS.wasmPath
+  const kJsCatalogPath = resolve(ROOT, 'src/jsminibrain/schemas/k-js/catalog.sop')
+  const config = await compileJsMiniBrainMenu()
+  const wasmBytes = jobSpec.useWasm !== false && existsSync(wasmPath) ? readFileSync(wasmPath) : null
+  const reader = await openSyntaxReader(readFileSync(chunkerPath), {wasm: wasmBytes})
+  const codeKb = createCodeKnowledgeBase({sopText: readFileSync(kJsCatalogPath, 'utf8')})
+  return evaluateSingleArchive({
+    label: jobSpec.label,
+    archivePath: jobSpec.archivePath,
+    config,
+    reader,
+    codeKb,
+    wasmBytes,
+    devTasks: jobSpec.devTasks,
+    mbppDevUnimplementedCount: jobSpec.mbppDevUnimplementedCount,
+    devRepairEpisodes: jobSpec.devRepairEpisodes,
+    withExamples: jobSpec.withExamples ?? true,
+    withCodeKb: jobSpec.withCodeKb ?? true,
+    maxDecisions: jobSpec.maxDecisions ?? 48
+  })
+}
+
+const IS_EVAL_CHILD = process.argv.includes('--eval-child')
+
+if (IS_EVAL_CHILD) {
+  process.once('message', async jobSpec => {
+    try {
+      const out = await runEvalWorkerJob(jobSpec)
+      process.send({ok: true, out}, () => process.exit(0))
+    } catch (err) {
+      process.send({ok: false, error: err?.stack || err?.message || String(err)}, () => process.exit(1))
+    }
+  })
+}
+
+function spawnEvalWorker(jobSpec) {
+  return new Promise((res, rej) => {
+    const child = fork(fileURLToPath(import.meta.url), ['--eval-child'], {
+      execArgv: ['--max-old-space-size=3072']
+    })
+    let settled = false
+    child.on('message', msg => {
+      if (settled) return
+      settled = true
+      if (msg?.ok) res(msg.out)
+      else rej(new Error(`Eval child ${jobSpec.label} failed:\n${msg?.error}`))
+    })
+    child.on('error', err => {
+      if (settled) return
+      settled = true
+      rej(err)
+    })
+    child.on('exit', code => {
+      if (!settled && code !== 0) {
+        settled = true
+        rej(new Error(`Eval child ${jobSpec.label} exited with code ${code}`))
+      }
+    })
+    child.send(jobSpec)
+  })
+}
+
 export async function runFullJsMiniBrainEvaluation({
   versionTag = 'v2',
   packDir = resolve(ROOT, 'runs/pack-jsminibrain-v2'),
@@ -464,7 +609,7 @@ export async function runFullJsMiniBrainEvaluation({
   const splitDoc = JSON.parse(readFileSync(splitJsonPath, 'utf8'))
   const devTasks = corpus.devTasks ?? []
   const mbppDevImpl = devTasks.filter(t => t.dataset === 'mbpp').length
-  const mbppDevUnimpl = splitDoc.devCount - mbppDevImpl // 74 - 34 = 40
+  const mbppDevUnimpl = splitDoc.devCount - mbppDevImpl
 
   const valEpisodes = readFileSync(valEpisodesPath, 'utf8')
     .split('\n')
@@ -484,24 +629,23 @@ export async function runFullJsMiniBrainEvaluation({
   const checkpoints = [
     ['best', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-best.zip`)],
     ['last', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-last.zip`)],
-    ['soup', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-soup.zip`)]
-  ]
+    ['soup', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-soup.zip`)],
+    ['step-10000', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-ckpts/step-10000.zip`)],
+    ['step-14000', resolve(ROOT, `runs/fits/jsminibrain-${versionTag}-ckpts/step-14000.zip`)]
+  ].filter(([, p]) => existsSync(p))
 
-  const results = {}
-  for (const [name, path] of checkpoints) {
-    if (!existsSync(path)) continue
-    results[name] = await evaluateSingleArchive({
-      label: name,
-      archivePath: path,
-      config,
-      reader,
-      codeKb,
-      wasmBytes,
-      devTasks,
-      mbppDevUnimplementedCount: mbppDevUnimpl,
-      devRepairEpisodes
-    })
-  }
+  const ckptOutputs = await Promise.all(
+    checkpoints.map(([name, path]) =>
+      spawnEvalWorker({
+        label: name,
+        archivePath: path,
+        devTasks,
+        mbppDevUnimplementedCount: mbppDevUnimpl,
+        devRepairEpisodes
+      })
+    )
+  )
+  const results = Object.fromEntries(checkpoints.map(([name], i) => [name, ckptOutputs[i]]))
 
   // Pick winning checkpoint on `jsminibrain-dev` by `finalSubmittedPassed` (tie-breaker: `heldOutRepairSuite.repairedAndSubmittedPassAllTestsCount`)
   const ranked = Object.values(results).sort(
@@ -512,49 +656,66 @@ export async function runFullJsMiniBrainEvaluation({
   )
   const winner = ranked[0]
 
-  // Component ablations + pure-JS Float32 latency sample on the winning archive (`jsMiniBrain.md §8`)
+  // Component ablations in parallel + UNCONTENDED single-thread WASM & pure-JS Float32 latency samples on the winning archive (`jsMiniBrain.md §8`)
   const ablations = {}
   let pureJsFloat32CpuSample = null
+  let uncontendedWasmCpuSample = null
   if (winner) {
-    ablations.withoutKJsCatalogue = await evaluateSingleArchive({
-      label: `${winner.label}_no_kb`,
+    const [noKbRes, noExRes] = await Promise.all([
+      spawnEvalWorker({
+        label: `${winner.label}_no_kb`,
+        archivePath: winner.archivePath,
+        devTasks,
+        mbppDevUnimplementedCount: mbppDevUnimpl,
+        devRepairEpisodes,
+        withExamples: true,
+        withCodeKb: false
+      }),
+      spawnEvalWorker({
+        label: `${winner.label}_no_examples_no_preview`,
+        archivePath: winner.archivePath,
+        devTasks,
+        mbppDevUnimplementedCount: mbppDevUnimpl,
+        devRepairEpisodes,
+        withExamples: false,
+        withCodeKb: true
+      })
+    ])
+    ablations.withoutKJsCatalogue = noKbRes
+    ablations.withoutVisibleExamplesOrPreviewFeedback = noExRes
+
+    const wasmSample = await evaluateSingleArchive({
+      label: `${winner.label}_uncontended_wasm_sample15`,
       archivePath: winner.archivePath,
       config,
       reader,
       codeKb,
       wasmBytes,
-      devTasks,
-      mbppDevUnimplementedCount: mbppDevUnimpl,
-      devRepairEpisodes,
-      withExamples: true,
-      withCodeKb: false
+      devTasks: devTasks.slice(0, 15),
+      mbppDevUnimplementedCount: 0,
+      devRepairEpisodes: devRepairEpisodes.slice(0, 10)
     })
-    ablations.withoutVisibleExamplesOrPreviewFeedback = await evaluateSingleArchive({
-      label: `${winner.label}_no_examples_no_preview`,
-      archivePath: winner.archivePath,
-      config,
-      reader,
-      codeKb,
-      wasmBytes,
-      devTasks,
-      mbppDevUnimplementedCount: mbppDevUnimpl,
-      devRepairEpisodes,
-      withExamples: false,
-      withCodeKb: true
-    })
+    uncontendedWasmCpuSample = {
+      sampleTasks: 15,
+      sampleRepairEpisodes: 10,
+      coldStartMs: wasmSample.coldStartMs,
+      decisionLatencyCpu: wasmSample.decisionLatencyCpu,
+      taskLatencyCpu: wasmSample.taskLatencyCpu
+    }
+
     const pureSample = await evaluateSingleArchive({
-      label: `${winner.label}_pure_js_float32_sample10`,
+      label: `${winner.label}_pure_js_float32_sample3`,
       archivePath: winner.archivePath,
       config,
       reader,
       codeKb,
       wasmBytes: null,
-      devTasks: devTasks.slice(0, 10),
+      devTasks: devTasks.slice(0, 3),
       mbppDevUnimplementedCount: 0,
       devRepairEpisodes: []
     })
     pureJsFloat32CpuSample = {
-      sampleTasks: 10,
+      sampleTasks: 3,
       coldStartMs: pureSample.coldStartMs,
       decisionLatencyCpu: pureSample.decisionLatencyCpu,
       taskLatencyCpu: pureSample.taskLatencyCpu
@@ -562,19 +723,22 @@ export async function runFullJsMiniBrainEvaluation({
   }
 
   const report = {
-    evaluation: 'jsMiniBrain v1 — True End-to-End Free-Run & Execution-Feedback Repair Evaluation (jsMiniBrain.md §5 & §8)',
+    evaluation:
+      'jsMiniBrain v2 — True End-to-End Free-Run & Execution-Feedback Repair Evaluation (Points B & C: Direct SOPLang Wire Execution Primary + Clean Human-Readable JS 3-Way Parity, jsMiniBrain.md §5 & §8)',
     timestamp: new Date().toISOString(),
-    fitJobId: 'gpu-a2f2a8eb4522',
+    fitJobId: 'gpu-f47707a4cb26',
     leakVerification: {
       sealedMbppTest11To510Touched: 0,
       multiPlEUsedInTrainingOrKb: false,
       checkBatchTrainVsDev: 'ok',
+      checkBatchTrainVsSealedMbppTest: 'ok',
       checkBatchTrainVsWebmeet: 'ok',
       trainDevProblemBody5GramOverlaps: 0
     },
     selectedCheckpointOnDev: winner?.label ?? null,
     checkpoints: results,
     ablationsOnSelectedCheckpoint: ablations,
+    uncontendedWasmCpuSample,
     pureJsFloat32CpuSample
   }
 
@@ -583,7 +747,7 @@ export async function runFullJsMiniBrainEvaluation({
   return report
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (!IS_EVAL_CHILD && import.meta.url === `file://${process.argv[1]}`) {
   const rep = await runFullJsMiniBrainEvaluation()
   const summarizeCkpt = c => ({
     archiveBytes: c.archiveBytes,

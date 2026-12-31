@@ -248,14 +248,15 @@ export function runProgramChecks(
     const prevRes = previewProgramOnInput(prog, inputs, {entryFnId, maxSteps})
     // 2. Step-budgeted exported JS execution
     const natRes = runNativeExportOnInput(prog, inputs, {maxSteps, maxTimeMs})
-    // 3. Clean human-readable standalone JS execution (safe to run without `__tick` whenever `natRes.status !== 'interrupted'`)
+    // 3. Clean human-readable standalone JS execution (safe to run without `__tick` whenever neither `prevRes` nor `natRes` was interrupted)
     const cleanRes =
-      natRes.status !== 'interrupted'
+      natRes.status !== 'interrupted' && prevRes.status !== 'interrupted'
         ? runCleanReadableJsStandalone(exportedClean.code, inputs, {entryName: exportedClean.entryName})
         : natRes
 
     const cleanMatchesInst =
       natRes.status === 'interrupted' ||
+      prevRes.status === 'interrupted' ||
       (cleanRes.status === natRes.status &&
         cleanRes.mutatedInput === natRes.mutatedInput &&
         (cleanRes.status !== 'ok' || deepEqualValues(cleanRes.output, natRes.output)))

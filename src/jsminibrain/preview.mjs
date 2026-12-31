@@ -21,6 +21,7 @@ export function deepEqualValues(a, b, {floatTol = 1e-7} = {}) {
   if (typeof a === 'number' && typeof b === 'bigint' && Number.isInteger(a)) return BigInt(a) === b
   if (typeof a === 'number' && typeof b === 'number') {
     if (Number.isNaN(a) && Number.isNaN(b)) return true
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return false
     if (!Number.isInteger(a) || !Number.isInteger(b)) {
       return Math.abs(a - b) <= floatTol * Math.max(1, Math.abs(a), Math.abs(b))
     }
@@ -77,9 +78,32 @@ export function stableValueKey(v) {
   return `{${keys.map(k => `${JSON.stringify(k)}:${stableValueKey(v[k])}`).join(',')}}`
 }
 
+function exceedsValueTreeBudget(rootVal, maxNodes = 40000, maxDepth = 32) {
+  let count = 0
+  function walk(v, d) {
+    if (v === null || v === undefined || typeof v !== 'object') return false
+    if (d > maxDepth) return true
+    if (++count > maxNodes) return true
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i++) {
+        if (walk(v[i], d + 1)) return true
+      }
+      return false
+    }
+    for (const val of Object.values(v)) {
+      if (walk(val, d + 1)) return true
+    }
+    return false
+  }
+  return walk(rootVal, 0)
+}
+
 export function formatPreviewValue(v) {
   if (typeof v === 'bigint') return `${v.toString()}n`
   if (v && typeof v === 'object' && v.__fnRef) return `<fn @${v.__fnRef}>`
+  if (exceedsValueTreeBudget(v, 40000, 32)) {
+    return '<oversized_nested_structure>'.repeat(3000)
+  }
   try {
     return JSON.stringify(v)
   } catch {
@@ -197,15 +221,26 @@ export function previewProgramOnInput(
 
     const memo = new Map()
     const inProgress = new Set()
-    const frameNodeValues = {}
-    const frameRec = {
-      fnId,
-      depth,
-      args: rawArgs.map(deepCloneValue),
-      nodeValues: frameNodeValues
+    const recordFrame = callFrames.length < 32 || (depth === 0 && !topFrameRecord)
+    const safeClone = val => {
+      if (exceedsValueTreeBudget(val, 40000, 32)) {
+        const err = new Error('nested_value_budget_exceeded')
+        err.code = 'step_budget_exceeded'
+        throw err
+      }
+      return deepCloneValue(val)
     }
-    if (callFrames.length < 32) callFrames.push(frameRec)
-    if (depth === 0 && !topFrameRecord) topFrameRecord = frameRec
+    const frameNodeValues = {}
+    const frameRec = recordFrame
+      ? {
+          fnId,
+          depth,
+          args: rawArgs.map(safeClone),
+          nodeValues: frameNodeValues
+        }
+      : null
+    if (frameRec && callFrames.length < 32) callFrames.push(frameRec)
+    if (depth === 0 && !topFrameRecord && frameRec) topFrameRecord = frameRec
 
     const resolveOuter = parentResolve
 
@@ -306,13 +341,18 @@ export function previewProgramOnInput(
         inProgress.delete(nodeId)
       }
 
+      if (exceedsValueTreeBudget(result, 40000, 32)) {
+        const err = new Error('nested_value_budget_exceeded')
+        err.code = 'step_budget_exceeded'
+        throw err
+      }
       memo.set(nodeId, result)
-      frameNodeValues[nodeId] = deepCloneValue(result)
+      if (frameRec) frameNodeValues[nodeId] = deepCloneValue(result)
       return result
     }
 
     const out = evalNode(retNode.id)
-    frameRec.returnValue = deepCloneValue(out)
+    if (frameRec) frameRec.returnValue = deepCloneValue(out)
     return out
   }
 
@@ -727,17 +767,44 @@ function evalEagerOp(op, a, b, c, rawArgs, callFnRef, bumpStep, maxCollectionLen
 
     // 7. Combine
     case 'op.combine_concat': {
-      if (typeof a === 'string' || typeof b === 'string') return String(a ?? '') + String(b ?? '')
-      return [...asArray(a, op), ...asArray(b, op)]
+      if (typeof a === 'string' || typeof b === 'string') {
+        const sa = String(a ?? '')
+        const sb = String(b ?? '')
+        if (sa.length + sb.length > 262144) {
+          throw Object.assign(new Error('collection_budget_exceeded'), {code: 'step_budget_exceeded'})
+        }
+        return sa + sb
+      }
+      const la = asArray(a, op)
+      const lb = asArray(b, op)
+      if (la.length + lb.length > maxCollectionLen) {
+        throw Object.assign(new Error('collection_budget_exceeded'), {code: 'step_budget_exceeded'})
+      }
+      return [...la, ...lb]
     }
-    case 'op.combine_append':
-      return [...asArray(a, op), b]
-    case 'op.combine_prepend':
-      return [a, ...asArray(b, op)]
+    case 'op.combine_append': {
+      const la = asArray(a, op)
+      if (la.length + 1 > maxCollectionLen) {
+        throw Object.assign(new Error('collection_budget_exceeded'), {code: 'step_budget_exceeded'})
+      }
+      return [...la, b]
+    }
+    case 'op.combine_prepend': {
+      const lb = asArray(b, op)
+      if (lb.length + 1 > maxCollectionLen) {
+        throw Object.assign(new Error('collection_budget_exceeded'), {code: 'step_budget_exceeded'})
+      }
+      return [a, ...lb]
+    }
     case 'op.combine_repeat': {
       const times = Math.max(0, Math.trunc(Number(b)))
       if (times > maxCollectionLen) throw Object.assign(new Error('collection_budget_exceeded'), {code: 'step_budget_exceeded'})
-      if (typeof a === 'string') return a.repeat(times)
+      if (typeof a === 'string') {
+        if (a.length * times > 262144) {
+          throw Object.assign(new Error('collection_budget_exceeded'), {code: 'step_budget_exceeded'})
+        }
+        return a.repeat(times)
+      }
       const base = asArray(a, op)
       if (base.length * times > maxCollectionLen) {
         throw Object.assign(new Error('collection_budget_exceeded'), {code: 'step_budget_exceeded'})

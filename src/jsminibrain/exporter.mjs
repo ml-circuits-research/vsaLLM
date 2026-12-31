@@ -449,7 +449,7 @@ function buildCleanHelperDeclarations(neededHelpers, instrumented) {
   }
   if (neededHelpers.has('isEqual')) {
     lines.push(
-      `function isEqual(a, b) {\n  ${tickCall}if (Object.is(a, b)) return true;\n  if (typeof a === "bigint" && typeof b === "number" && Number.isInteger(b)) return a === BigInt(b);\n  if (typeof a === "number" && typeof b === "bigint" && Number.isInteger(a)) return BigInt(a) === b;\n  if (typeof a === "number" && typeof b === "number") {\n    if (Number.isNaN(a) && Number.isNaN(b)) return true;\n    if (!Number.isInteger(a) || !Number.isInteger(b)) {\n      return Math.abs(a - b) <= 1e-7 * Math.max(1, Math.abs(a), Math.abs(b));\n    }\n    return a === b;\n  }\n  if (Array.isArray(a) && Array.isArray(b)) {\n    return a.length === b.length && a.every((v, i) => isEqual(v, b[i]));\n  }\n  if (a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {\n    const ka = Object.keys(a).sort();\n    const kb = Object.keys(b).sort();\n    return ka.length === kb.length && ka.every((k, i) => k === kb[i] && isEqual(a[k], b[k]));\n  }\n  return false;\n}`
+      `function isEqual(a, b) {\n  ${tickCall}if (Object.is(a, b)) return true;\n  if (typeof a === "bigint" && typeof b === "number" && Number.isInteger(b)) return a === BigInt(b);\n  if (typeof a === "number" && typeof b === "bigint" && Number.isInteger(a)) return BigInt(a) === b;\n  if (typeof a === "number" && typeof b === "number") {\n    if (Number.isNaN(a) && Number.isNaN(b)) return true;\n    if (!Number.isFinite(a) || !Number.isFinite(b)) return false;\n    if (!Number.isInteger(a) || !Number.isInteger(b)) {\n      return Math.abs(a - b) <= 1e-7 * Math.max(1, Math.abs(a), Math.abs(b));\n    }\n    return a === b;\n  }\n  if (Array.isArray(a) && Array.isArray(b)) {\n    return a.length === b.length && a.every((v, i) => isEqual(v, b[i]));\n  }\n  if (a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {\n    const ka = Object.keys(a).sort();\n    const kb = Object.keys(b).sort();\n    return ka.length === kb.length && ka.every((k, i) => k === kb[i] && isEqual(a[k], b[k]));\n  }\n  return false;\n}`
     )
   }
   if (neededHelpers.has('valueKey')) {
@@ -468,8 +468,11 @@ function buildCleanHelperDeclarations(neededHelpers, instrumented) {
     )
   }
   if (neededHelpers.has('range')) {
+    const capCheck = instrumented
+      ? 'if (out.length >= 25000) throw Object.assign(new Error("collection_budget_exceeded"), {code: "step_budget_exceeded"}); '
+      : ''
     lines.push(
-      `function range(a, b, hasB = false, c = 1, hasC = false) {\n  const start = hasB ? Math.trunc(Number(a)) : 0;\n  const stop = hasB ? Math.trunc(Number(b)) : Math.trunc(Number(a));\n  const step = hasC ? Math.trunc(Number(c)) : 1;\n  if (step === 0) throw new Error("range_step_zero");\n  const out = [];\n  if (step > 0) {\n    for (let i = start; i < stop; i += step) {\n      ${tickCall}out.push(i);\n    }\n  } else {\n    for (let i = start; i > stop; i += step) {\n      ${tickCall}out.push(i);\n    }\n  }\n  return out;\n}`
+      `function range(a, b, hasB = false, c = 1, hasC = false) {\n  const start = hasB ? Math.trunc(Number(a)) : 0;\n  const stop = hasB ? Math.trunc(Number(b)) : Math.trunc(Number(a));\n  const step = hasC ? Math.trunc(Number(c)) : 1;\n  if (step === 0) throw new Error("range_step_zero");\n  const out = [];\n  if (step > 0) {\n    for (let i = start; i < stop; i += step) {\n      ${tickCall}${capCheck}out.push(i);\n    }\n  } else {\n    for (let i = start; i > stop; i += step) {\n      ${tickCall}${capCheck}out.push(i);\n    }\n  }\n  return out;\n}`
     )
   }
   if (neededHelpers.has('stepSlice')) {
@@ -1827,31 +1830,59 @@ export function exportProgramToJavaScript(
 
         // 7. Combine
         case 'op.combine_concat': {
-          if (isProvablyString(args.a) || isProvablyString(args.b)) {
-            const sa = isProvablyString(args.a) ? wrapPrec(A(), PREC.ADD) : `String(${A().code} ?? "")`
-            const sb = isProvablyString(args.b) ? wrapPrec(B(), PREC.ADD + 1) : `String(${B().code} ?? "")`
-            return exprOf(`${sa} + ${sb}`, PREC.ADD)
-          }
-          if (isProvablyArray(args.a) && isProvablyArray(args.b)) {
-            return exprOf(`[...${A().code}, ...${B().code}]`, PREC.ATOM)
+          if (!instrumented) {
+            if (isProvablyString(args.a) || isProvablyString(args.b)) {
+              const sa = isProvablyString(args.a) ? wrapPrec(A(), PREC.ADD) : `String(${A().code} ?? "")`
+              const sb = isProvablyString(args.b) ? wrapPrec(B(), PREC.ADD + 1) : `String(${B().code} ?? "")`
+              return exprOf(`${sa} + ${sb}`, PREC.ADD)
+            }
+            if (isProvablyArray(args.a) && isProvablyArray(args.b)) {
+              return exprOf(`[...${A().code}, ...${B().code}]`, PREC.ATOM)
+            }
+            needHelper('toList')
+            return exprOf(
+              `((x, y) => typeof x === "string" || typeof y === "string" ? String(x ?? "") + String(y ?? "") : [...toList(x), ...toList(y)])(${A().code}, ${B().code})`,
+              PREC.CALL
+            )
           }
           needHelper('toList')
           return exprOf(
-            `((x, y) => typeof x === "string" || typeof y === "string" ? String(x ?? "") + String(y ?? "") : [...toList(x), ...toList(y)])(${A().code}, ${B().code})`,
+            `((x, y) => { if (typeof x === "string" || typeof y === "string") { const sx = String(x ?? ""), sy = String(y ?? ""); if (sx.length + sy.length > 262144) throw Object.assign(new Error("collection_budget_exceeded"), {code: "step_budget_exceeded"}); return sx + sy; } const lx = toList(x), ly = toList(y); if (lx.length + ly.length > 25000) throw Object.assign(new Error("collection_budget_exceeded"), {code: "step_budget_exceeded"}); return [...lx, ...ly]; })(${A().code}, ${B().code})`,
             PREC.CALL
           )
         }
         case 'op.combine_append':
-          return exprOf(`[...${asListCode(args.a, evalFn)}, ${B().code}]`, PREC.ATOM)
+          if (!instrumented) {
+            return exprOf(`[...${asListCode(args.a, evalFn)}, ${B().code}]`, PREC.ATOM)
+          }
+          return exprOf(
+            `((la, v) => { if (la.length + 1 > 25000) throw Object.assign(new Error("collection_budget_exceeded"), {code: "step_budget_exceeded"}); return [...la, v]; })(${asListCode(args.a, evalFn)}, ${B().code})`,
+            PREC.CALL
+          )
         case 'op.combine_prepend':
-          return exprOf(`[${A().code}, ...${asListCode(args.b, evalFn)}]`, PREC.ATOM)
+          if (!instrumented) {
+            return exprOf(`[${A().code}, ...${asListCode(args.b, evalFn)}]`, PREC.ATOM)
+          }
+          return exprOf(
+            `((v, lb) => { if (lb.length + 1 > 25000) throw Object.assign(new Error("collection_budget_exceeded"), {code: "step_budget_exceeded"}); return [v, ...lb]; })(${A().code}, ${asListCode(args.b, evalFn)})`,
+            PREC.CALL
+          )
         case 'op.combine_repeat': {
-          if (isProvablyString(args.a)) {
+          if (!instrumented && isProvablyString(args.a)) {
             return exprOf(`${wrapPrec(A(), PREC.MEMBER)}.repeat(Math.max(0, Math.trunc(Number(${B().code}))))`, PREC.CALL)
           }
           needHelper('toList')
+          const capGuard = instrumented
+            ? 'if (t > 25000) throw Object.assign(new Error("collection_budget_exceeded"), {code: "step_budget_exceeded"}); '
+            : ''
+          const strCap = instrumented
+            ? 'if (s.length * t > 262144) throw Object.assign(new Error("collection_budget_exceeded"), {code: "step_budget_exceeded"}); '
+            : ''
+          const arrCap = instrumented
+            ? 'if (b.length * t > 25000) throw Object.assign(new Error("collection_budget_exceeded"), {code: "step_budget_exceeded"}); '
+            : ''
           return exprOf(
-            `((s, n) => { const t = Math.max(0, Math.trunc(Number(n))); if (typeof s === "string") return s.repeat(t); const b = toList(s), out = []; for (let i = 0; i < t; i++) { ${tickStmt}out.push(...b); } return out; })(${A().code}, ${B().code})`,
+            `((s, n) => { const t = Math.max(0, Math.trunc(Number(n))); ${capGuard}if (typeof s === "string") { ${strCap}return s.repeat(t); } const b = toList(s), out = []; ${arrCap}for (let i = 0; i < t; i++) { ${tickStmt}out.push(...b); } return out; })(${A().code}, ${B().code})`,
             PREC.CALL
           )
         }

@@ -17,6 +17,7 @@ function deepEqual(a, b, floatTol = 1e-7) {
   if (typeof a === 'number' && typeof b === 'bigint' && Number.isInteger(a)) return BigInt(a) === b
   if (typeof a === 'number' && typeof b === 'number') {
     if (Number.isNaN(a) && Number.isNaN(b)) return true
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return false
     if (!Number.isInteger(a) || !Number.isInteger(b)) {
       return Math.abs(a - b) <= floatTol * Math.max(1, Math.abs(a), Math.abs(b))
     }

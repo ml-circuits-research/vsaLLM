@@ -24,7 +24,7 @@
     "checkBatchTrainVsDevStatus": "ok",
     "checkBatchTrainVsDevOutput": "dev.jsonl: 74 requests, 0 taught word for word, 0 with a taught wording\nok",
     "checkBatchTrainVsWebmeetStatus": "ok",
-    "checkBatchTrainVsWebmeetLines": 64
+    "checkBatchTrainVsWebmeetLines": 66
   },
   "trainIds": [
     601,

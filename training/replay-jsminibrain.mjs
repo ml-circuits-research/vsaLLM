@@ -19,6 +19,7 @@ import {
   writeSync
 } from 'node:fs'
 import {join, resolve} from 'node:path'
+import {gunzipSync} from 'node:zlib'
 import {resolveSopworldsRoot} from '../scripts/workspace-root.mjs'
 import {compileJsMiniBrainMenu} from '../src/jsminibrain/menu.mjs'
 import {openSyntaxReader, readProgrammingRequest} from '../src/jsminibrain/reading.mjs'
@@ -104,7 +105,7 @@ export function splitSpoiledAttemptIntoContinuationEpisode(repRecord) {
 
 // Build verified whole-menu episodes (`bind-arg`, `wrap-branch`, `delete-node`, `knowledge-find`+`knowledge-get`, `ask`)
 // strictly within each split's own verified task pool (`tasks` belongs 100% to `splitName` — zero cross-split leakage!).
-function buildSplitWholeMenuEpisodes(tasks, splitName, reader) {
+export function buildSplitWholeMenuEpisodes(tasks, splitName, reader) {
   const extras = []
 
   // 1. `tool.js-bind-arg`: two-phase hole construction + binding on tasks with >= 2 operand nodes
@@ -606,13 +607,25 @@ export async function packJsMiniBrainEpisodeList(
 }
 
 export async function buildAndPackJsMiniBrainV1({
+  canonicalBatchGzPath = resolve(
+    SOPWORLDS,
+    'sop-llm-dataset/datasets/common/simulation/batches/jsminibrain-v2/authored/train.jsonl.gz'
+  ),
+  canonicalDevCasesDir = resolve(
+    SOPWORLDS,
+    'nlu-demo/benchmarks/webmeet/cases/jsminibrain-dev'
+  ),
   corpusPath = resolve(ROOT, 'runs/jsminibrain-verified-corpus.json'),
   compositionalPath = resolve(ROOT, 'runs/jsminibrain-v2-compositional.json'),
-  outDir = resolve(ROOT, 'runs/pack-jsminibrain-v2')
+  outDir = resolve(ROOT, 'runs/pack-jsminibrain-v2'),
+  rebuildFromRaw = process.argv.includes('--rebuild-from-raw')
 } = {}) {
   const t0 = performance.now()
-  assert(existsSync(corpusPath), `Missing verified corpus at ${corpusPath}; run training/verify-gate0-datasets.mjs first`)
-  const corpus = JSON.parse(readFileSync(corpusPath, 'utf8'))
+  const useCanonicalTrainGz = !rebuildFromRaw && existsSync(canonicalBatchGzPath)
+  const corpus = existsSync(corpusPath) ? JSON.parse(readFileSync(corpusPath, 'utf8')) : {trainTasks: [], devTasks: [], repairEpisodes: []}
+  if (!useCanonicalTrainGz) {
+    assert(existsSync(corpusPath), `Missing verified corpus at ${corpusPath} and canonical ${canonicalBatchGzPath}`)
+  }
   const compDoc = existsSync(compositionalPath)
     ? JSON.parse(readFileSync(compositionalPath, 'utf8'))
     : {compositionalTasks: [], compositionalDraftRepairs: [], publicTrainRephrased: [], publicDraftRepair: []}
@@ -623,39 +636,69 @@ export async function buildAndPackJsMiniBrainV1({
   })
   const codeKb = createCodeKnowledgeBase({sopText: readFileSync(KJS_CATALOG_PATH, 'utf8')})
 
-  // 1. Assemble train episodes strictly from `jsminibrain-train` + compositional JS curriculum (`0` dev/test overlap):
-  //    (a) Canonical from-scratch synthesis trajectories (public + rephrased + compositional `acorn`-compiled JS),
-  //    (b) Draft-check-repair trajectories (1–2 wire repairs from imperfect draft before `op.return`),
-  //    (c) Standalone minimal-counterexample continuation repair episodes, and
-  //    (d) Whole-menu coverage episodes (`bind-arg`, `wrap-branch`, `delete-node`, `knowledge-find`/`get`, `ask`).
-  const trainClean = [
-    ...(corpus.trainTasks ?? []),
-    ...(compDoc.publicTrainRephrased ?? []),
-    ...(compDoc.compositionalTasks ?? [])
-  ].map(t => ({
-    id: t.id,
-    dataset: t.dataset,
-    license: t.license,
-    split: 'jsminibrain-train',
-    episodeKind: 'construction',
-    prompt: t.prompt,
-    visibleExamples: t.visibleExamples,
-    setupCalls: [],
-    supervisedCalls: t.calls
-  }))
+  // 1. Load train episodes directly from canonical `sop-llm-dataset/.../jsminibrain-v2/authored/train.jsonl.gz` when available
+  //    (or assemble from `runs/` during `--rebuild-from-raw`).
+  let allTrainRecordsRaw
+  let trainSource
+  if (useCanonicalTrainGz) {
+    trainSource = canonicalBatchGzPath
+    allTrainRecordsRaw = gunzipSync(readFileSync(canonicalBatchGzPath))
+      .toString('utf8')
+      .split('\n')
+      .filter(l => l.trim())
+      .map(l => JSON.parse(l))
+  } else {
+    trainSource = 'raw_runs_corpus'
+    const trainClean = [
+      ...(corpus.trainTasks ?? []),
+      ...(compDoc.publicTrainRephrased ?? []),
+      ...(compDoc.compositionalTasks ?? [])
+    ].map(t => ({
+      id: t.id,
+      dataset: t.dataset,
+      license: t.license,
+      split: 'jsminibrain-train',
+      episodeKind: 'construction',
+      prompt: t.prompt,
+      visibleExamples: t.visibleExamples,
+      setupCalls: [],
+      supervisedCalls: t.calls
+    }))
 
-  const trainDraftRepairs = [
-    ...(compDoc.publicDraftRepair ?? []),
-    ...(compDoc.compositionalDraftRepairs ?? [])
-  ]
+    const trainDraftRepairs = [
+      ...(compDoc.publicDraftRepair ?? []),
+      ...(compDoc.compositionalDraftRepairs ?? [])
+    ]
 
-  const trainRepairs = (corpus.repairEpisodes ?? [])
-    .filter(r => r.split === 'jsminibrain-train')
-    .map(splitSpoiledAttemptIntoContinuationEpisode)
-    .filter(Boolean)
-  const trainExtras = buildSplitWholeMenuEpisodes(corpus.trainTasks ?? [], 'jsminibrain-train', reader)
+    const trainRepairs = (corpus.repairEpisodes ?? [])
+      .filter(r => r.split === 'jsminibrain-train')
+      .map(splitSpoiledAttemptIntoContinuationEpisode)
+      .filter(Boolean)
+    const trainExtras = buildSplitWholeMenuEpisodes(corpus.trainTasks ?? [], 'jsminibrain-train', reader)
 
-  const allTrainRecordsRaw = [...trainClean, ...trainDraftRepairs, ...trainRepairs, ...trainExtras]
+    allTrainRecordsRaw = [...trainClean, ...trainDraftRepairs, ...trainRepairs, ...trainExtras]
+  }
+  void trainSource
+
+  // Populate `corpus.devTasks` from canonical `nlu-demo/benchmarks/webmeet/cases/jsminibrain-dev/cases.jsonl` if `runs/` is absent
+  if (!corpus.devTasks?.length && existsSync(join(canonicalDevCasesDir, 'cases.jsonl'))) {
+    const {decomposeProgramToCalls} = await import('../src/jsminibrain/decompose.mjs')
+    corpus.devTasks = readFileSync(join(canonicalDevCasesDir, 'cases.jsonl'), 'utf8')
+      .split('\n')
+      .filter(l => l.trim())
+      .map(l => JSON.parse(l))
+      .filter(c => c.implementedInIr)
+      .map(c => {
+        const rd = readProgrammingRequest(c.prompt, reader, {examples: c.visibleExamples})
+        const pg = parseProgramFromSop(c.referenceSop)
+        return {
+          ...c,
+          sop: c.referenceSop,
+          exportedJs: c.referenceCleanJs,
+          calls: decomposeProgramToCalls(pg, {reading: rd, hasExamples: Boolean(c.visibleExamples?.length)}).calls
+        }
+      })
+  }
 
   // 2. Assemble holdout (`jsminibrain-dev`) episodes (clean construction + dev repair episodes) strictly from `jsminibrain-dev`!
   const devClean = (corpus.devTasks ?? []).map(t => ({

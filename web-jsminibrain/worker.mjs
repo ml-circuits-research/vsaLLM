@@ -215,6 +215,7 @@ self.addEventListener('message', async event => {
         for (const w of out.wires) knownIds.add(w.id)
       }
       applySignatureToProgram(st.program, activeSignature)
+      session.setState(st)
       const chk = session.setExamples(examples)
       const liveProg = applySignatureToProgram(session.getState().program, activeSignature)
       const cleanExp = exportProgramToJavaScript(liveProg, {

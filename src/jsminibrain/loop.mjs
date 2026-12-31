@@ -915,6 +915,9 @@ export function createJsMiniBrainSession({
 
   return {
     getState: () => sessionState,
+    setState(nextState) {
+      sessionState = nextState
+    },
     getHistory: () => history,
     getAssetReport: () => ({
       application: 'jsMiniBrain',
