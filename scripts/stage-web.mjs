@@ -165,13 +165,16 @@ export function ensureNluDemoInventoryCoexistence(nluDemoDir) {
 
   if (existsSync(relVerifyPath)) {
     const src = readFileSync(relVerifyPath, 'utf8')
-    if (!src.includes("entry.name==='vsaLLM'")) {
-      const target = '    for(const entry of entries){\n'
-      assert(src.includes(target), 'Unexpected inventory() signature in staging99/verify.mjs')
-      writeFileSync(
-        relVerifyPath,
-        src.replace(target, target + "      if(!prefix&&entry.name==='vsaLLM')continue\n")
-      )
+    if (!src.includes("entry.name==='jsMiniBrain'")) {
+      const oldSingle = "if(!prefix&&entry.name==='vsaLLM')continue\n"
+      const bothLine = "if(!prefix&&(entry.name==='vsaLLM'||entry.name==='jsMiniBrain'))continue\n"
+      if (src.includes(oldSingle)) {
+        writeFileSync(relVerifyPath, src.replace(oldSingle, bothLine))
+      } else {
+        const target = '    for(const entry of entries){\n'
+        assert(src.includes(target), 'Unexpected inventory() signature in staging99/verify.mjs')
+        writeFileSync(relVerifyPath, src.replace(target, target + '      ' + bothLine))
+      }
     }
   }
 }

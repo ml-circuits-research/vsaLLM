@@ -275,10 +275,34 @@ export function createBrowserCatalog({
     return Boolean(loadDomainIndex || loadDomainBucket || loadDomainShard || shardBaseUrl)
   }
 
+  let activeManifest = manifest
+  let inflightManifest = null
+
   function manifestVersionFor(domain) {
-    const entry = manifest?.domains?.[domain]
+    const entry = activeManifest?.domains?.[domain]
     if (!entry) return null
     return Number(entry.version) || 1
+  }
+
+  async function ensureManifestLoaded() {
+    if (activeManifest || !shardBaseUrl || loadDomainIndex || loadDomainShard) return
+    if (inflightManifest) return inflightManifest
+    inflightManifest = (async () => {
+      try {
+        const res = await fetch(new URL('index.json', shardBaseUrl))
+        if (res.ok) {
+          const parsed = await res.json()
+          if (parsed && typeof parsed === 'object' && parsed.domains) {
+            activeManifest = parsed
+          }
+        }
+      } catch {
+        // Transient fetch failure: leave null so next lookup can retry or probe.
+      } finally {
+        inflightManifest = null
+      }
+    })()
+    return inflightManifest
   }
 
   async function ensureDomainMetaLoaded(domain) {
@@ -290,6 +314,7 @@ export function createBrowserCatalog({
 
     const promise = (async () => {
       try {
+        await ensureManifestLoaded()
         const manVer = manifestVersionFor(domain)
 
         // Path A: explicit v2 loader hooks (`loadDomainIndex` + `loadDomainBucket`)

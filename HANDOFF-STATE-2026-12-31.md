@@ -80,23 +80,15 @@ Created to preserve complete context across subscription reset (owner directive,
 
 ---
 
-## 4. Live Autonomous `pworker` GPU Queue & Exact Resume Runbook
+## 4. Completed `V5` A/B Fits (`runs/pack-r5`: `112,156` episodes, `316,493` decisions, `13,931` holdout, `dialog-say = 4.9%`)
 
-**Active `pworker` GPU jobs (running autonomously on `runs/pack-r5` — `112,156` episodes, `316,493` decisions, `13,931` holdout, `0` leaks/contradictions/collisions, `dialog-say = 4.9%`, `try-v5` parity `13,931/13,931 = 100.00%` Float32 & WASM):**
-- **`fit-v5-none`:** **`gpu-1de41c5f4901`** (state: `running`, passed step `500`, `8.28 GiB`, `192d/4L/768ff`, `7` epochs, `none`, `margin=0.0`) -> `runs/fits/v5-none-{best,last,soup}.zip`
-- **`fit-v5-successive`:** **`gpu-55550c08dec5`** (state: `queued` behind `gpu-1de41c5f4901`, `192d/4L/768ff`, `7` epochs, `successive`, `margin=0.15`) -> `runs/fits/v5-succ-{best,last,soup}.zip`
-- *Note for `Run C2` (optional Arm 3 from `.worktrees/vsallm-agentic-runc` @ `756c7b6`):* `gen-vsallm-runc-prefs.mjs --per-slice 75` generated all balanced pairs with `0` `vsallm-dev` leaks, needing only `manifest.json` written before line `2224`'s `check-batch.py` call (or `--write`!).
+- **Winner promoted to `weights/vsallm-runA.zip` & staged live to `nlu-demo/docs/vsaLLM/`:** **`v5-succ-soup.zip`** (`6,440,437` B, `sha256: e823c0dc9fbb71144a05e022fe583f945f3c0736e0d970972dfddb16ea4ef1e6`, `13,931/13,931 = 100.00%` Float32 & WASM parity, headless Chromium `0` errors / `0` 404s / `0` forbidden archive requests!).
+- **`fit-v5-none` (`gpu-1de41c5f4901`, `34,622` steps, `exit 0`):** holdout `88.60%` op / `87.19%` arg / `81.54%` full-step (`vsa_ppl: 1.0327`); `vsallm-dev` `soup` = **`174 / 91 / 340` (`28.8%` ON, `110 / 96 / 399` `18.2%` OFF, `5.4%` empty turns, `38.08 ms`)**.
+- **`fit-v5-successive` (`gpu-55550c08dec5`, `34,622` steps, `exit 0`, WINNER):** holdout `88.22%` op / **`89.73%` arg** / `80.36%` full-step (`loss: 3.7279`); `vsallm-dev` `soup` = **`180 / 87 / 338` (`29.8%` ON, `115 / 96 / 394` `19.0%` OFF, `4.2%` empty turns, `43.37 ms`)**, **`slot_corrections: 3 → 16` (`5.3×`)**, **`story_arithmetic: 1 → 12` (`12×`)**, **`rules_deduction: 8 → 12`**, **`public_after_told_facts: 1 → 3`**, **`guardStats: 0` blocked gold answers (`100.0%` precision!)**, **`setup_explicit_stop_before_call: 171 → 47` (`3.6×` drop!)**.
+- **Top diagnostic for `V6` / `Run C2`:** `setup_not_stored_social_only` rose `40 → 163` as `STOP` drops moved into `tool.dialog-say`. Running `Run C2` (`756c7b6`, `gen-vsallm-runc-prefs.mjs` balanced `rejected: STOP` & `rejected: dialog-say` pairs on declarative setup turns — fix `manifest.json` ordering before `check-batch.py`) is the exact next high-leverage experiment!
+- **Real-browser polish note:** `language.index.json.gz` fetched ~45 of 64 buckets during word-classification queries (`places`/`general` fetched only 2 each); keep `language` monolithic v1 or coarser 8 buckets next round.
 
-**When the two GPU jobs finish (check via `pworker gpu-job show <id>`):**
-
-1. **All datasets are ALREADY committed & pushed to `sop-llm-dataset` `origin/main` (`3c34a3f1`):**
-   - `jsminibrain-v2` (`1.10 MiB` `train.jsonl.gz`), `vsallm-generic-v6` (`8,000/800`), `vsallm-public-train-v7` (`3,774/257`), and `k.encyclopedia` (`180,118` records).
-   - `docs/jsMiniBrain/` (`step-10000.zip`) is already committed & pushed in `nlu-demo` (`6745a3d8`).
-2. **Pack `runs/pack-r5` (already built on disk; reproducible command):**
-   ```bash
-   node training/replay-and-pack.mjs --run B --max-social-share 0.20 --workers 10 --out runs/pack-r5
-   ```
-3. **Resubmit / Run `V5` GPU Fits (reference commands — already queued!):**
+### Reproducible `V5` Pack & Fit Commands (Reference)
    ```bash
    export PWORKER_HOME=/home/salboaie/work/sopworlds/.pworker-home
    # Arm 1: V5-none (~26-28 min)
