@@ -41,9 +41,9 @@ Whenever an agent encounters a gap or trade-off that would bend Sections 1–3, 
 
 ## 5. Where Data & Artifacts Live
 
-- **Source training batches (read-only):** `../sop-llm-dataset/datasets/common/simulation/batches/`
+- **Source training batches (immutable during replay, training and evaluation):** `../sop-llm-dataset/datasets/common/simulation/batches/`
 - **Sourced `knowledgeBase` SQLite catalog (read-only):** `../sop-llm-dataset/worlds/common/catalog/` (1-to-1 browser mirrors exported by `scripts/export-kb-shards.mjs`)
-- **Independent evaluation suites (read-only):** `../nlu-demo/benchmarks/webmeet/cases/` and `eval/suites/`
+- **Evaluation inputs (read-only):** `../nlu-demo/benchmarks/webmeet/cases/vsallm-dev/` and `eval/*.jsonl`. Label inspected or selection suites as development data. Only the independent evaluator handles sealed cases.
 - **Syntax reader:** `src/vendor/nlu/` (synced from `../soplang-nlu/strategies/syntactic-chunk/`)
 - **Ephemeral outputs (`runs/`, git-ignored):** packed tensors, replay dumps, trial checkpoints (`*-pass*.zip`, `*.pt`), and staged static bundles. Never commit heavy binaries or intermediate checkpoints to `main`.
 - **Heavy jobs:** Run GPU fits (`training/fit_vsallm.py`) and large evaluation sweeps via `pworker`.
@@ -61,12 +61,12 @@ Use the exact Cognitive Architecture vocabulary in all code, documentation, and 
 - Never duplicate an existing wire/record type under a second ad-hoc schema; when a genuinely new catalog domain or wire schema is approved by the owner, declare a coherent `closed=true` schema (such as `k.verbnet/schema.sop`), validate every record with `../soplang-nlu/lib/schema.mjs` and `SOPWorldInstance.fromSOP`, and reference catalog anchors by formal SOPLang wire IDs (`k.words.<word>.<pos>.<n>`, `k.verbnet.*`).
 - Keep `Deduction` typed atom predicate names (`is_a`, `has_prop`, `has_part`, `capable_of`, `at_loc`, `made_of`, `used_for`, `antonym_of`, `connected_to`, `reachable`, `neighbor_count`, `min_hops`, `min_weight`) coherent with existing SOPLang and `menu.mjs` relation conventions.
 
-## 8. Independent Review Trigger Protocol (Opus & Astra)
+## 8. Independent review protocol for vsaLLM (owner update, 31 December 2026)
 
-Follow this exact 6-step sequence whenever opening an independent review round:
-1. **Commit & push all target repositories first:** verify `git status` is clean and record exact pushed commit SHAs across all touched repos.
-2. **Archive previous review files:** copy existing `../opus-review.md` and `../astra-review.md` into a git-ignored archive directory (`runs/reviews-archive/`) so historical feedback is preserved outside git.
-3. **Delete old review files (mandatory trigger signal):** delete `/home/salboaie/work/sopworlds/opus-review.md` and `/home/salboaie/work/sopworlds/astra-review.md`.
-4. **Write `responses.md` last:** write `/home/salboaie/work/sopworlds/responses.md` citing every pushed commit SHA, verification/benchmark tables, and specific questions for the reviewers.
-5. **Verify & notify:** confirm both old review files are absent on disk and notify the owner that the review trigger is live.
-6. **Freeze `main` during review:** keep `main` frozen until both fresh `opus-review.md` and `astra-review.md` arrive (do any parallel preparation only inside isolated git worktrees/branches).
+Astra owns implementation. Gemini and Opus advise. Record current work and decisions in the workspace-root `responses.md`. A progress note alone does not request a new review.
+
+1. Before a long GPU fit, a broad refactor or a requested independent check, push verified changes and identify the exact commits to review. Identify any uncommitted experiment separately. Never include unrelated work in a review commit.
+2. Archive the prior `gemini-review.md`, `opus-review.md` and `responses.md` under the ignored `vsaLLM/runs/reviews-archive/` with unique names. Verify the copies.
+3. To request review, remove only the archived reviewers' output files `gemini-review.md` and `opus-review.md` at the workspace root. These removals trigger their watchers. Leave `astra-review.md` alone.
+4. Write `responses.md` last with commits, checks, results, known limitations, decisions and focused questions. Confirm the signals and tell the owner. A review may arrive immediately.
+5. Continue independent work against identified revisions. Reviewers advise on technical decisions. A missing response does not freeze development. Decide ordinary implementation and test changes from first principles and small reproductions. Preserve the original evaluation cases, expected results and historical measurements. Report measurement changes separately. Ask the owner about changes to established rules, new evaluation sources and publication. Preserve model integrity and all explicit owner approval requirements.

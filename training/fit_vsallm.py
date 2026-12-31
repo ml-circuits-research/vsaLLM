@@ -1327,6 +1327,30 @@ def evaluate_dataset(
     return {'decisions': total_n, **{k: round(v / denom, 4) for k, v in totals.items()}}
 
 
+def _load_fit_inputs(shards_dir, pref_shards_dir, pref_weight, enable_step_wm_refresh):
+    """Check packed settings and preference coverage before initializing the training device."""
+    pref_path = pref_shards_dir / 'manifest.json' if pref_shards_dir else None
+    if pref_weight > 0 and (not pref_path or not pref_path.is_file()):
+        raise ValueError('--pref-weight > 0 requires --pref-shards with a manifest.json')
+    meta = json.loads((shards_dir / 'menu.json').read_text())
+    if enable_step_wm_refresh or meta.get('enableStepWmRefresh'):
+        raise ValueError('Step workingMemory refresh is unsupported on vsaLLM main')
+    for path in (shards_dir / 'manifest.json', shards_dir / 'holdout/manifest.json', pref_path):
+        if path is None or not path.is_file():
+            continue
+        manifest = json.loads(path.read_text())
+        if manifest.get('enableStepWmRefresh'):
+            raise ValueError(f'Step workingMemory refresh is unsupported on vsaLLM main: {path}')
+        if path == pref_path and pref_weight > 0 and (not manifest.get('shards') or manifest.get('preferencesPacked') == 0):
+            raise ValueError('--pref-weight > 0 requires nonempty preference shards')
+    prefs = None
+    if pref_path and pref_path.is_file():
+        prefs = PreferenceShardDataset(pref_shards_dir, meta['menu'], meta.get('constCells', []))
+        if pref_weight > 0 and len(prefs) == 0:
+            raise ValueError('--pref-weight > 0 requires nonempty preference shards')
+    return meta, prefs
+
+
 def fit_from_shards(
     shards_dir: Path,
     out_zip: Path,
@@ -1356,6 +1380,7 @@ def fit_from_shards(
     enable_value_head: bool = False,
     enable_step_wm_refresh: bool | None = None,
 ):
+    meta, pref_ds = _load_fit_inputs(shards_dir, pref_shards_dir, pref_weight, enable_step_wm_refresh)
     enforce_gpu_mem_fraction()
     torch.set_num_threads(2)
     torch.manual_seed(seed)
@@ -1366,16 +1391,9 @@ def fit_from_shards(
     use_cuda = device.type == 'cuda'
     amp_ctx = (lambda: torch.autocast('cuda', dtype=torch.bfloat16)) if use_cuda else contextlib.nullcontext
 
-    meta = json.loads((shards_dir / 'menu.json').read_text())
     menu = meta['menu']
     wires = meta['wires']
     const_cells = meta.get('constCells', [])
-    active_step_wm_refresh = (
-        bool(meta.get('enableStepWmRefresh', False))
-        if enable_step_wm_refresh is None
-        else bool(enable_step_wm_refresh)
-    )
-    base_extra_manifest = {'enableStepWmRefresh': True} if active_step_wm_refresh else {}
     roles = [seed_of('r' + json.dumps([*w, 0], separators=(',', ':'))) for w in wires]
     vocab = json.loads((shards_dir / 'vocab.json').read_text())
     dim = int(menu['dim'])
@@ -1385,11 +1403,6 @@ def fit_from_shards(
     val_ds = (
         BinaryShardDataset(holdout_dir, menu, const_cells)
         if (holdout_dir / 'manifest.json').exists()
-        else None
-    )
-    pref_ds = (
-        PreferenceShardDataset(pref_shards_dir, menu, const_cells)
-        if (pref_shards_dir is not None and (pref_shards_dir / 'manifest.json').exists())
         else None
     )
 
@@ -1460,7 +1473,7 @@ def fit_from_shards(
             'contrastiveMargin': contrastive_margin,
             'vsaMarginWeight': vsa_margin_weight,
             'enableValueHead': enable_value_head,
-            'enableStepWmRefresh': active_step_wm_refresh,
+            'enableStepWmRefresh': False,
             'preferencePairs': len(pref_ds) if pref_ds is not None else 0,
             'prefWeight': pref_weight,
             'prefMargin': pref_margin,
@@ -1645,7 +1658,7 @@ def fit_from_shards(
                     vocab,
                     step_zip,
                     untrained=False,
-                    extra_manifest={**base_extra_manifest, 'fitVariant': f'step-{global_step:05d}', 'step': global_step},
+                    extra_manifest={'fitVariant': f'step-{global_step:05d}', 'step': global_step},
                 )
                 step_exports.append({'step': global_step, **exp_info})
                 # Also save float32 `.pt` snapshot so the final-3 step checkpoints can be souped!
@@ -1711,7 +1724,7 @@ def fit_from_shards(
                     custom_state_np={k: v.numpy() for k, v in cpu_state.items()},
                     custom_projected_said_np=proj_said.numpy(),
                     width_override=width,
-                    extra_manifest={**base_extra_manifest, 'fitVariant': f'best-epoch-{ep_num}', 'argConditioning': arg_conditioning},
+                    extra_manifest={'fitVariant': f'best-epoch-{ep_num}', 'argConditioning': arg_conditioning},
                 )
 
         if max_steps > 0 and global_step >= max_steps:
@@ -1726,7 +1739,7 @@ def fit_from_shards(
         vocab,
         out_zip,
         untrained=False,
-        extra_manifest={**base_extra_manifest, 'fitVariant': f'final-step-{global_step}', 'step': global_step},
+        extra_manifest={'fitVariant': f'final-step-{global_step}', 'step': global_step},
     )
 
     soup_report = None
@@ -1777,7 +1790,7 @@ def fit_from_shards(
             custom_state_np=avg_state_np,
             custom_projected_said_np=avg_said_np,
             width_override=width,
-            extra_manifest={**base_extra_manifest, 'fitVariant': f'soup-{soup_tags}', 'argConditioning': arg_conditioning},
+            extra_manifest={'fitVariant': f'soup-{soup_tags}', 'argConditioning': arg_conditioning},
         )
         soup_report = {
             'checkpointsAveraged': soup_tags,
@@ -1816,7 +1829,7 @@ def fit_from_shards(
         'contrastiveMargin': contrastive_margin,
         'vsaMarginWeight': vsa_margin_weight,
         'enableValueHead': enable_value_head,
-        'enableStepWmRefresh': active_step_wm_refresh,
+        'enableStepWmRefresh': False,
         'preferencePairs': len(pref_ds) if pref_ds is not None else 0,
         'prefWeight': pref_weight,
         'prefMargin': pref_margin,
@@ -2400,13 +2413,15 @@ def main():
     parser.add_argument('--pref-margin', type=float, default=0.15, help='Cosine margin for pairwise preference loss')
     parser.add_argument('--vsa-margin-weight', type=float, default=0.0, help='Weight on geometric VSA resonance-margin / cleanup entropy regularizer')
     parser.add_argument('--enable-value-head', nargs='?', const='true', default='false', help='Enable optional diagnostic scalar value_head (true/false)')
-    parser.add_argument('--enable-step-wm-refresh', type=str, default='auto', choices=['auto', 'true', 'false'], help='Record enableStepWmRefresh in archive manifest')
+    parser.add_argument('--enable-step-wm-refresh', type=str, default='auto', choices=['auto', 'false'], help='Step workingMemory refresh is unsupported on main')
     parser.add_argument('--save-every-steps', type=int, default=0, help='Export intermediate .zip archive every N steps')
     parser.add_argument('--save-dir', type=Path, default=None, help='Directory for intermediate step checkpoints')
     parser.add_argument('--dump-val-preds', type=Path, default=None, help='Dump float32 & archive validation predictions JSON for JS parity check')
     parser.add_argument('--eval-archive-only', type=Path, default=None, help='Evaluate an existing .zip archive on --shards-dir/holdout and dump predictions')
     parser.add_argument('--smoke-cpu', action='store_true', help='Run fast <3s CPU verification check')
     args = parser.parse_args()
+    if args.pref_weight > 0 and (args.shards_dir is None or args.smoke_cpu or args.eval_archive_only is not None):
+        parser.error('--pref-weight > 0 requires a fit with --shards-dir and --pref-shards')
 
     if args.eval_archive_only is not None:
         assert args.shards_dir is not None and args.dump_val_preds is not None, '--eval-archive-only requires --shards-dir and --dump-val-preds'

@@ -47,7 +47,7 @@ Every prediction step computes and exposes five parameter-free geometric and str
 
 ## Active Tracked Policy Archive & Variant Provenance (`AGENTS.md` Single-Archive Hygiene)
 
-Per `AGENTS.md` (*"No intermediate models in git, whatever the model"*), `weights/vsallm-runA.zip` tracks the current winning standalone `vsaLLM` archive (**`V4`**, identical to staged `nlu-demo/docs/vsaLLM/assets/vsallm.zip`), while `weights/vsallm-runB.zip` preserves the historical Review 12 dialogue comparison archive. All intermediate `R2–R4` exploration variants are recorded below with their exact settings and SHA-256 digests:
+As of 31 December 2026 the browser archive is **V6c-pref** at `weights/vsallm-runA.zip`. Its SHA-256 is `ffc8390900f4adbe831d7a301ce39fac7314a83d79e68d1b6ed312771e70ab31`. The reviewed local Pages tree points to source commit `884da0e`. Later source changes require a new evaluation and release. The tracked Run B archive is a historical comparison. The following table describes earlier experiments.
 
 | Variant |GPU Job / Checkpoint | Schema & Settings | Batches (`sop-llm-dataset`) | Bytes | SHA-256 | `vsallm-dev` (ON / OFF) |
 | --- | --- | --- | --- | ---: | --- | --- |
@@ -56,7 +56,7 @@ Per `AGENTS.md` (*"No intermediate models in git, whatever the model"*), `weight
 | **`V1`** *(R2 baseline)* | `gpu-039178d2e274` (`step-32000`) | `191` roles · `argConditioning=none` · `margin=0.0` | `+ vsallm-everyday-v2`, `vsallm-compositional-v3` | `6,120,381` | `10d6a68e00e2af8ea2b6ddccf990f2da3cba1a21e5592334b50071b28fe77105` | `9.3%` / `9.3%` |
 | **`V2`** *(R2 successive args)* | `gpu-3a7df3c08e9e` (`step-32000`) | `191` roles · `argConditioning=successive` · `margin=0.15` | `+ vsallm-everyday-v2`, `vsallm-compositional-v3` | `6,463,166` | `6c3f41133edf7aa98e3e5d0fc8dd76f0be73e26de37b4101db14b5e3fd629f00` | `8.4%` / `8.3%` |
 | **`V3`** *(R3 de-lexicalized templates)* | `gpu-7b17265239c2` (`step-24000`, `32,000` steps) | `197` roles (`57` classes, `212` constants) · de-lexicalized `@wm.*`/`@v*` · `argConditioning=none` | `+ vsallm-structural-v4` (`60,612` convs, `323,668` decs) | `6,134,544` | `4fdf9cad8d60c987c8d04cde49ac8033f95cce8099a55f76ec3d67bd2fa51bfe` | `13.6%` / `13.2%` (`19.2%` / `18.2%` on V4 tools) |
-| **`V4`** *(active `weights/vsallm-runA.zip`)* | `gpu-44727c34951b` (`step-24000`, `32,000` steps) | `197` roles (`57` classes, `212` constants) · de-lexicalized `@wm.*`/`@v*` + 5 R4 capabilities · `argConditioning=none` | `+ vsallm-capabilities-v5` (`64,120` convs, `349,101` decs) | `6,128,003` | `83835a1229f034dc25948efd01f685a281f6172511d00634e2c5d68ad21cb14d` | **`28.3%` / `19.8%`** |
+| **`V4`** *(historical reference)* | `gpu-44727c34951b` (`step-24000`, `32,000` steps) | `197` roles (`57` classes, `212` constants) · de-lexicalized `@wm.*`/`@v*` + 5 R4 capabilities · `argConditioning=none` | `+ vsallm-capabilities-v5` (`64,120` convs, `349,101` decs) | `6,128,003` | `83835a1229f034dc25948efd01f685a281f6172511d00634e2c5d68ad21cb14d` | **`28.3%` / `19.8%`** |
 
 ## Commands
 
@@ -67,4 +67,21 @@ npm run inventory   # Inventory sop-llm-dataset batches for Run A (Core) and Run
 npm run stage-web   # Stage self-contained browser chat bundle
 ```
 
- Legacy pre-reset token-benchmarking files are preserved on `origin/archive/legacy-experiment` (`411eb953`).
+## Reproduce a check
+
+Use this section for the current model. Dated handoffs and older WebMeet recipes describe their original revisions. The `starts162` workflows in WebMeet do not select, fit or release vsaLLM.
+
+- Run commands from this repository with its sibling repositories present. Record their commits, modified files, archive SHA-256, dataset hash, suite, scorer, reader, catalog and Deduction setting. Treat `audit` as a static check with known blind spots.
+- For a saved training pack run `node scripts/inspect-training-plans.mjs --pack runs/pack-r6c`. Counts refer to supervised message parts. Inspect excluded conversations and validation drops before interpreting accuracy. A replay proves the labeled tools can run. The policy can still choose a different plan.
+- Check every training batch against evaluation cases with `check-batch.py`. Keep preference source rows in the dataset repository. A pack or an ignored local file alone cannot establish reproducibility. The previous preference source is still local.
+- Use pworker for suites and GPU jobs. The supervised command template is `training/jobs/vsallm-fit.md`. Read the current required settings there. On main, step refresh is disabled. Set preference weight to zero for a supervised control. Positive weight requires actual preference pairs. Compare like-for-like settings and seeds.
+- `eval/harness.mjs` is a library. The command below evaluates the 120 public development cases with Deduction enabled and disabled. Set a fresh output filename per run. The 605-case selection suite uses `scripts/select-on-vsallm-dev.mjs`. Both sets have been inspected. Neither can provide independent confirmation.
+
+```bash
+export PWORKER_HOME="$(cd .. && pwd)/.pworker-home"
+node ../external/Ploinky-Worker/bin/pworker.mjs job run --purpose vsallm/public-val --name vsallm-public -- npm run eval -- --archives active=weights/vsallm-runA.zip --out runs/public-$(git rev-parse --short HEAD)-$(date +%s).json < /dev/null
+```
+
+Verify a local bundle with `npm run stage-web -- --verify`. Check the existing Pages tree read-only with `npm run stage-web -- --verify --into-nlu-demo`. This compares the installed file inventory, hashes and model contract. It cannot establish that the site is deployed or matches the latest source. The WebMeet root digest excludes this app. Only after evaluation and owner approval, stage with `npm run stage-web -- --into-nlu-demo`, repeat both repository checks, and review the diff scoped to `nlu-demo/docs/vsaLLM` before release.
+
+Legacy pre-reset token-benchmarking files are preserved on `origin/archive/legacy-experiment` (`411eb953`).

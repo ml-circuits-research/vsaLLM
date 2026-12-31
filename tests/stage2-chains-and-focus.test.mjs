@@ -252,7 +252,9 @@ test('Commit 2B (5): Homograph guard (`fact-reading-40.jsonl` 40/40 & 0 extra on
   // 3. Documentation sections in `AGENTS.md` and `STATUS-AND-ROADMAP.md`
   const agentsMd = readFileSync(resolve(ROOT, 'AGENTS.md'), 'utf8')
   assert.match(agentsMd, /SOPLang Schema Discipline/)
-  assert.match(agentsMd, /Independent Review Trigger Protocol \(Opus & Astra\)/)
+  for (const path of ['gemini-review.md', 'opus-review.md', 'responses.md']) {
+    assert.ok(agentsMd.includes(path), 'Missing review handoff path ' + path)
+  }
 
   const roadmapMd = readFileSync(resolve(ROOT, 'STATUS-AND-ROADMAP.md'), 'utf8')
   assert.match(roadmapMd, /Contextual VSA Sense-Disambiguation \(WSD\) Head/)

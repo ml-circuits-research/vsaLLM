@@ -54,6 +54,7 @@ async function evalArchive(label, archivePath, cases, config, reader, cs, catalo
   const wasmBytes = existsSync(WASM_PATH) ? readFileSync(WASM_PATH) : null
   const policy = await createVsaModel({
     archiveBytes: raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
+    requireFitted: true,
     wasmBytes,
     config
   })
@@ -73,9 +74,10 @@ async function evalArchive(label, archivePath, cases, config, reader, cs, catalo
       turns.push(observer.finishTurn(lastRes.exchange))
     }
     const reply = String(lastRes?.replyText ?? '').trim()
-    const v = scoreSingleCase(c, {id: c.id, reply, replyText: reply})
+    const scoreInput = {...c, turns: c.turns.map(t => t.say)}
+    const v = scoreSingleCase(scoreInput, {id: c.id, reply, replyText: reply})
     const k = c.kind || 'other'
-    audit.add(turns, k, c.goldAnswers, text => scoreSingleCase(c, {id: c.id, reply: text, replyText: text}) === 'right')
+    audit.add(turns, k, c.goldAnswers, text => scoreSingleCase(scoreInput, {id: c.id, reply: text, replyText: text}) === 'right')
     if (!byKind[k]) byKind[k] = {total: 0, right: 0, wrong: 0, noAnswer: 0, empty: 0}
     byKind[k].total++
     if (v === 'right') { right++; byKind[k].right++ }
@@ -116,6 +118,8 @@ async function main() {
     return idx > 0 ? [pair.slice(0, idx), resolve(pair.slice(idx + 1))] : [pair, resolve(pair)]
   })
   if (!entries.length) throw Error('Usage: --archives label=path.zip,...')
+  if (new Set(entries.map(([label]) => label)).size !== entries.length) throw Error('Duplicate archive label')
+  for (const [, path] of entries) if (!existsSync(path)) throw Error('Missing archive: ' + path)
 
   const cases = readFileSync(UNFILT_PATH, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
   const config = await compileVsaLlmMenu()
@@ -144,6 +148,12 @@ async function main() {
     benchmark: 'independent-public-unfiltered-val',
     casesCount: cases.length,
     sourceSha256: sha256File(UNFILT_PATH),
+    scoreInput: 'Visitor strings in order, including the final turn for echo detection',
+    scorerSha256: sha256File(resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/cases/vsallm-dev/score-vsallm-dev.mjs')),
+    chunkerSha256: sha256File(CHUNKER_PATH),
+    wasmSha256: wasmBytes ? sha256File(WASM_PATH) : null,
+    commonsenseSha256: cs ? sha256File(CS_PATH) : null,
+    kbIndexSha256: sha256File(resolve(shardsDir, 'index.json')),
     timestamp: new Date().toISOString(),
     codeCommit,
     conclusionAuditContract,
