@@ -55,4 +55,4 @@ function evaluate(policy) {
   }
   return metrics
 }
-saveFit({name,trial:flags.includes('--trial'),decisions,library,provenance,evaluate})
+await saveFit({name,trial:flags.includes('--trial'),decisions,library,provenance,evaluate})

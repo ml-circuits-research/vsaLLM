@@ -1,5 +1,8 @@
 // No raw language, supervision or case identifiers outside the reader.
 // All content decisions on this path belong to one of the three fitted models.
+import {lookup} from './knowledge-choices.mjs'
+import {offerChoices} from './response.mjs'
+import {shapeOf} from '../vendor/nlu/chunker.mjs'
 import {solveComposed} from './composition.mjs'
 import {frame, intentChoices, recallChoices, responseChoices} from './dialogue-choices.mjs'
 import {linkMentions} from './mention-choices.mjs'
@@ -29,19 +32,30 @@ function decide(model,trace,slot,menu) {
   return selected
 }
 
-export function dialogueSession({reader,conversation,deduction,procedural,identity,linkReferences=false}) {
+export function dialogueSession({reader,conversation,deduction,procedural,identity,linkReferences=false,kb,observeOffer}) {
   const history = [], sessionState = {facts:[],consequences:[]}
   const {model,library} = conversation
   return {
-    turn(text) {
+    async turn(text) {
       const current = frame(reader.read(text))
       const trace = {identity,decisions:[],turn:history.length}
-      const action = decide(model,trace.decisions,'action',intentChoices(history,current))
+      const action = decide(model,trace.decisions,'action',intentChoices(history,current,{knowledge:!!conversation.lookupLibrary}))
       const evidence = {}
       if (action === 'recall') {
         const first = decide(model,trace.decisions,'start',recallChoices(history,current))
         const last = first && decide(model,trace.decisions,'end',recallChoices(history,current,first))
-        if (last) evidence.value = history[first.turn].reading.resolve(first.index,last.index)
+        if (last) {
+          const reading = history[first.turn].reading
+          evidence.value = reading.resolve(first.index,last.index)
+          trace.recall = {turn:first.turn,age:history.length-first.turn,length:last.index-first.index+1,
+            inside:current.tokens.includes(reading.tokens[first.index]),
+            shape:shapeOf(evidence.value),atBoundary:last.index===reading.slots[first.index]?.last}
+        }
+      }
+      if (action==='lookup') {
+        const found = await lookup(model,conversation.lookupLibrary,{...current,previous:history.at(-1)?.reading},kb)
+        evidence.value = found.value
+        trace.lookup = found.trace
       }
       if (action === 'solve' || action === 'solveHistory') {
         const readings = action === 'solve' ? [current] : [...history.map(t=>t.reading),current]
@@ -75,11 +89,14 @@ export function dialogueSession({reader,conversation,deduction,procedural,identi
           evidence.derived = sessionState.consequences.map(d=>d.result)
         }
       }
+      const menu = conversation.response || observeOffer ?
+        offerChoices(action,evidence,trace) : responseChoices(action,evidence)
+      if (observeOffer) observeOffer({menu,action,evidence,trace})
       const response = action === 'stop' ? action :
-        decide(model,trace.decisions,'finish',responseChoices(action,evidence))
+        decide(conversation.response ?? model,trace.decisions,'finish',menu)
       // Terminal actions end this exchange. No repair, second attempt or
       // unselected reply is substituted when a requested value is missing.
-      const reply = response === 'stop' ? '' : response === 'answer' ? String(evidence.value) : response
+      const reply = response === 'stop' ? '' : response === 'decline' ? "I don't know." : response === 'answer'  ? String(evidence.value) : response
       trace.response = response
       history.push({reading:current,reply})
       return {reply,trace}

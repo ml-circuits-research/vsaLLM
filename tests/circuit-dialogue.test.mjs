@@ -31,11 +31,11 @@ test('the explicit goal keeps occurrence order across turns and includes zero',(
   assert(responseChoices('solve',{value:0}).candidates.includes('answer'))
 })
 
-test('no specialist runs on an inert policy, including after a numerical input',()=>{
+test('no specialist runs on an inert policy, including after a numerical input',async()=>{
   const model = {width:16,blocks:2,weights:new Float32Array(32)}
   const s = dialogueSession({reader,conversation:{model,library:[]}})
   for (const t of ['I have 5 items.','How many if I add 2?']) {
-    const {reply,trace} = s.turn(t)
+    const {reply,trace} = await s.turn(t)
     assert.equal(reply,'')
     assert.equal(trace.decisions[0].selected,'stop')
     assert.equal(trace.decisions.length,1)

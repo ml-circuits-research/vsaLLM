@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto'
 import {gunzipSync} from 'node:zlib'
 import {SOPWORLDS_ROOT} from './workspace-root.mjs'
 import {openSyntaxReader} from '../src/cognitive/reading.mjs'
+import {createBrowserCatalog,createKnowledgeBase,loadCommonsense} from '../src/kb/index.mjs'
 import {dialogueSession} from '../src/vsa/dialogue-session.mjs'
 
 export const digest = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -24,6 +25,29 @@ export function loadFit(folder) {
   fit.model.weights = Float32Array.from(fit.model.weights)
   assert.equal(fit.model.weights.length,fit.model.width*fit.model.blocks)
   return {...fit,sha256}
+}
+
+// Follow the same v2 index and bucket protocol as the page. The model
+// records the exact catalog and commonsense hashes used in the fit.
+async function openCatalog(assets) {
+  const root = join(SOPWORLDS_ROOT,'nlu-demo/docs/vsaLLM/assets')
+  function read(file,sha) {
+    const b = readFileSync(join(root,file))
+    assert.equal(digest(b),sha,file)
+    return b
+  }
+  const manifest = JSON.parse(read('knowledge/index.json',assets['knowledge/index.json']))
+  const commonsense = await loadCommonsense(read('commonsense.json.gz',assets['commonsense.json.gz']))
+  const unpack = ({file,sha256})=>JSON.parse(gunzipSync(read('knowledge/'+file,sha256)))
+  const catalog = createBrowserCatalog({manifest,commonsense,
+    loadDomainShard:domain=>unpack(manifest.domains[domain]),
+    loadDomainIndex:domain=>{
+      const {indexFile:file,indexSha256:sha256} = manifest.domains[domain]
+      return unpack({file,sha256})
+    },
+    loadDomainBucket:(domain,bucket)=>unpack(manifest.domains[domain].bucketFiles.find(b=>b.bucket===bucket))
+  })
+  return createKnowledgeBase({catalog,commonsense})
 }
 
 export async function loadRuntime({run,enableDeduction=true,enableLinks=true,procedureRun}) {
@@ -50,5 +74,7 @@ export async function loadRuntime({run,enableDeduction=true,enableLinks=true,pro
   identity.procedureMode = procedural.provenance.mode ?? 'atomic'
   const deduction = enableDeduction ? specialist('deductionVSA') : null
   const linkReferences = enableLinks && Boolean(p.linkReferences)
-  return {createSession:()=>dialogueSession({reader,conversation,deduction,procedural,identity,linkReferences})}
+  const kb = p.catalog ? await openCatalog(p.catalog) : null
+  if (p.catalog) identity.catalog = p.catalog
+  return {createSession:()=>dialogueSession({reader,conversation,deduction,procedural,identity,linkReferences,kb})}
 }

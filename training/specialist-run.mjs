@@ -38,7 +38,7 @@ export function source(model, batch) {
     datasetCommit:revision(dataset), train:train.length, held:held.length}}
 }
 
-export function saveFit({name, trial, decisions, library, provenance, evaluate}) {
+export async function saveFit({name, trial, decisions, library, provenance, evaluate, finish}) {
   assert(/^[a-z0-9-]+$/.test(name))
   const start = performance.now()
   const options = trial ? {maxSteps:30} : {}
@@ -48,13 +48,14 @@ export function saveFit({name, trial, decisions, library, provenance, evaluate})
     console.log(JSON.stringify({trial:true, provenance, settings, steps, history}))
     return
   }
+  const heads = finish ? await finish({model,library,provenance}) : {}
   const folder = join(REPO_ROOT,'runs',name)
   mkdirSync(folder)
-  const bytes = gzipSync(JSON.stringify({model:{...model,weights:Array.from(model.weights)},library,provenance}))
+  const bytes = gzipSync(JSON.stringify({model:{...model,weights:Array.from(model.weights)},library,provenance,...heads}))
   writeFileSync(join(folder,'pilot.json.gz'),bytes)
   const restored = JSON.parse(gunzipSync(bytes))
   const fitMs = performance.now() - start
-  const metrics = evaluate(restored)
+  const metrics = await evaluate(restored)
   const result = {trial:false, provenance, settings, steps, history, fitMs,
     procedures:library.length, decisions:decisions.length, profile:{bytes:bytes.length, sha256:sha(bytes)},
     rssMiB:process.resourceUsage().maxRSS / 1024, metrics}

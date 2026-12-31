@@ -17,7 +17,7 @@ export function frame(reading) {
     resolve:(first,last)=>words.slice(first,last+1).join(' ')}
 }
 
-export function intentChoices(history,current) {
+export function intentChoices(history,current,{knowledge=false}={}) {
   const {tokens,amounts,slots,gaps} = current
   const past = history.flatMap(t=>t.reading.tokens)
   const keys = new Set(['bias','first='+!past.length,'now='+amounts.length,
@@ -34,6 +34,7 @@ export function intentChoices(history,current) {
   const actions = ['stop','assert','query']
   if (past.length) actions.push('recall','solveHistory')
   actions.push('solve')
+  if (knowledge) actions.push('lookup')
   return menu('act',actions,[...keys])
 }
 

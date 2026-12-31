@@ -11,20 +11,25 @@ import {loadExclusions,exclusionReason} from './circuit-hygiene.mjs'
 import {mentionDecisions} from './mention-choices.mjs'
 import {trainGrounding} from './relation-grounding.mjs'
 import {frame, intentChoices, recallChoices, responseChoices} from '../src/vsa/dialogue-choices.mjs'
-import {dialogueSession,composeGoal} from '../src/vsa/dialogue-session.mjs'
-import {derive,solveArithmetic} from '../src/vsa/specialists.mjs'
+import {dialogueSession} from '../src/vsa/dialogue-session.mjs'
+import {trainKnowledge} from './knowledge-choices.mjs'
+import {loadHostedKnowledge} from './build-circuit-knowledge.mjs'
+import {reservedForResponse,trainResponses} from './response.mjs'
 
 const [name,...flags] = process.argv.slice(2)
-const linkReferences = flags.includes('--link-references')
+const linkReferences = true
 const trial = flags.includes('--trial')
 const memory = source('vsaLLM','dialogue-v1')
 const math = source('proceduralVSA','arithmetic-v1')
 const logic = source('deductionVSA','relations-v1')
+const knowledge = source('vsaLLM','knowledge-v1')
+const catalog = {}
+const kb = await loadHostedKnowledge(catalog)
 const {reader,chunker,wasm} = await openReader()
 const hygiene = loadExclusions()
 const linked = JSON.parse(readFileSync(join(SOPWORLDS_ROOT,
   'sop-llm-dataset/datasets/common/simulation/batches/vsaLLM/vsaLLM/dialogue-v1/manifest.json'))).related
-const provenance = {...memory.provenance,chunker,wasm,specialists:{},linkReferences}
+const provenance = {...memory.provenance,chunker,wasm,specialists:{},linkReferences,knowledge:knowledge.provenance,catalog}
 function specialist(data,run) {
   const fit = loadFit(join(REPO_ROOT,'runs',run))
   const {model,batch,checks} = data.provenance
@@ -39,14 +44,17 @@ const procedural = specialist(math,flags.find(f=>f.startsWith('--solve='))?.slic
 const deduction = specialist(logic,flags.find(f=>f.startsWith('--derive='))?.slice(9) ?? 'r28-deduction-1')
 assert.equal(procedural.provenance.chunker,chunker)
 assert.equal(procedural.provenance.wasm,wasm)
-const policy = trainGrounding(logic.train,reader)
+const actor = r => !reservedForResponse(r)
+const support = trainKnowledge(knowledge.train.filter(actor),reader)
+const policy = trainGrounding(logic.train.filter(actor),reader)
 const {library,decisions,coverage} = policy
-const counts = {binding:decisions.length,coverage,filteredVariants:0,identicalPrefix:0}
+const counts = {binding:decisions.length,lookup:support.decisions.length,lookupCoverage:support.coverage,coverage,filteredVariants:0,identicalPrefix:0}
 provenance.trainingCoverage = counts
 const norm = s => s.toLowerCase().normalize('NFKC')
 function* examples(split) {
   for (const r of logic[split]) yield {...r,action:'query',answer:r.verdict}
   for (const r of memory[split]) yield r
+  for (const r of knowledge[split]) yield r
   for (const r of math[split]) {
     const whole = [{say:r.say}]
     yield {...r,action:'solve',answer:r.result,turns:whole}
@@ -59,7 +67,7 @@ function* examples(split) {
     yield {...r,action:'solveHistory',answer:r.result,turns}
   }
 }
-const heldParents = new Set([logic,math,memory].flatMap(d=>d.held.map(r=>r.group)))
+const heldParents = new Set([logic,math,memory,knowledge].flatMap(d=>d.held.map(r=>r.group)))
 const seen = new Set()
 function supervise(slot,menu,targets) {
   assert(targets.length && targets.every(i=>i>=0 && i<menu.candidates.length),slot)
@@ -68,9 +76,10 @@ function supervise(slot,menu,targets) {
 }
 function* observations() {
   yield* decisions
+  yield* support.decisions
   counts.linking = 0
   if (linkReferences) {
-    for (const step of mentionDecisions(logic.train)) {
+    for (const step of mentionDecisions(logic.train.filter(actor))) {
       counts.linking++
       yield step
     }
@@ -78,6 +87,7 @@ function* observations() {
   const cached = new Map()
   for (const row of examples('train')) {
     assert(!heldParents.has(row.group))
+    if (!actor(row)) continue
     const history = [], prefix = []
     for (const [i,t] of row.turns.entries()) {
       // Read the current turn only. Cache syntax, never a policy prediction.
@@ -87,16 +97,14 @@ function* observations() {
       const final = i===row.turns.length-1
       const action = final ? row.action : row.action==='query' ? 'assert' : 'stop'
       const key = JSON.stringify([prefix,action])
-      if (!final && seen.has(key)) {
+      if (!final && (seen.has(key)||row.action==='lookup')) {
         counts.identicalPrefix++
         history.push({reading:current})
         continue
       }
       seen.add(key)
-      const choices = intentChoices(history,current)
+      const choices = intentChoices(history,current,{knowledge:true})
       yield supervise('intent',choices,[choices.candidates.indexOf(action)])
-      const evidence = {}
-      let response = 'stop'
       if (action==='recall') {
         const tokens = wordsOf(row.answer).map(w=>norm(w.text))
         const starts = recallChoices(history,current)
@@ -112,41 +120,35 @@ function* observations() {
           const ends = recallChoices(history,current,first)
           yield supervise('end',ends,[tokens.length])
         }
-        evidence.value = row.answer
-        response = 'answer'
-      } else if (action==='query') {
-        evidence.query = row.conclusion
-        evidence.facts = row.premises
-        evidence.derived = derive(deduction,row.premises).derived.map(d=>d.result)
-        response = row.verdict
-      } else if (action==='solve' || action==='solveHistory') {
-        const result = solveArithmetic(procedural,composeGoal([...history.map(t=>t.reading),current]))
-        evidence.value = result.result
-        // The conversation head learns availability, not a correctness oracle.
-        response = evidence.value == null ? 'unknown' : 'answer'
-      }
-      if (action!=='stop') {
-        const menu = responseChoices(action,evidence)
-        yield supervise('finish',menu,[menu.candidates.indexOf(response)])
       }
       history.push({reading:current})
     }
   }
 }
 
-const training = {get length(){return counts.linking+counts.binding+counts.intent+counts.start+counts.end+counts.finish},
+const training = {get length(){return counts.linking+counts.binding+counts.lookup+counts.intent+counts.start+counts.end},
   [Symbol.iterator]:observations}
-function evaluate(conversation) {
+async function finish(conversation) {
+  const lookupLibrary = support.library
+  const rows = [...examples('train')].filter(reservedForResponse)
+  const {response,summary} = await trainResponses(rows,{reader,conversation:{...conversation,lookupLibrary},deduction,procedural,linkReferences,kb},hygiene,exclusionReason)
+  provenance.responseFit = summary
+  return {lookupLibrary,response}
+}
+async function evaluate(conversation) {
   const groups = {}
   for (const row of examples('held')) {
-    const session = dialogueSession({reader,conversation,deduction,procedural,linkReferences})
-    const last = row.turns.map(t=>session.turn(t.say)).at(-1)
+    const session = dialogueSession({reader,conversation,deduction,procedural,linkReferences,kb})
+    let last
+    for (const t of row.turns) last = await session.turn(t.say)
     const action = last.trace.decisions[0].selected
-    const group = groups[row.action] ??= {total:0,finalAction:0,empty:0,right:0,byAction:{}}
+    const group = groups[row.lookup?.field ?? row.action] ??= {total:0,declined:0,finalAction:0,empty:0,right:0,byAction:{}}
     group.total++
     group.byAction[action] = (group.byAction[action]??0)+1
     group.finalAction+=+(action===row.action)
-    if (!last.reply) group.empty++
+    if (last.trace.response==='decline') group.declined++
+    if (row.answer==null) group.right+=+(last.trace.response==='decline')
+    else if (!last.reply) group.empty++
     else if (typeof row.answer==='number') {
       const error = Math.abs(Number(last.reply)-row.answer)
       group.right+=+(error<=Number.EPSILON*row.expression.flat(Infinity).length*Math.max(1,Math.abs(row.answer)))
@@ -155,4 +157,4 @@ function evaluate(conversation) {
   return {groups}
 }
 console.log(JSON.stringify({stage:'prepared',name,trial,coverage}))
-saveFit({name,trial,decisions:training,library,provenance,evaluate})
+await saveFit({name,trial,decisions:training,library,provenance,evaluate,finish})

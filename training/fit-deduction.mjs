@@ -63,4 +63,4 @@ function evaluate(policy) {
   return {input:'typed premise prefixes, no queries or later evidence',stats,byRelation}
 }
 
-saveFit({name,trial:mode==='--trial',decisions,library,provenance,evaluate})
+await saveFit({name,trial:mode==='--trial',decisions,library,provenance,evaluate})

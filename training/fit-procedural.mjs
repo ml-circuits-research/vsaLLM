@@ -64,4 +64,4 @@ function evaluate(policy) {
   return {input:'isolated numerical request via syntacticChunker, no dialogue model',overall,nested,byOp}
 }
 
-saveFit({name,trial:mode==='--trial',decisions,library,provenance,evaluate})
+await saveFit({name,trial:mode==='--trial',decisions,library,provenance,evaluate})
