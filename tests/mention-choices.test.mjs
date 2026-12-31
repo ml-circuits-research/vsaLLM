@@ -3,6 +3,15 @@ import assert from 'node:assert/strict'
 import {linkMentions,mentionChoices} from '../src/vsa/mention-choices.mjs'
 import {mentionDecisions} from '../training/mention-choices.mjs'
 
+test('a single argument does not introduce a phantom second reference',()=>{
+  const row={split:'train',premises:[{subject:'Lake'}],conclusion:{subject:'Lake'}}
+  const steps=[...mentionDecisions([row])]
+  assert(steps.length && steps.every(s=>s.targets[0]===1))
+  const out=linkMentions({blocks:1,width:32,weights:new Float32Array(32)},row.premises,[row.conclusion])
+  assert.equal(out.trace.length,1)
+  assert.deepEqual(out.trace[0].candidates,[null,'Lake'])
+})
+
 test('matching capitalization features do not force a link or change the source record',()=>{
   const old = [{subject:'Place A',object:'Place B'}]
   const fresh = [{subject:'place b',object:'Place C'}]

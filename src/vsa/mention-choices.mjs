@@ -21,12 +21,13 @@ export function mentionChoices(observed,refs) {
 // Rebuild the inventory from committed session references. A question may
 // point to them without appending its own terms to the authoritative state.
 export function linkMentions(model,premises,observations) {
-  const refs = [...new Set(premises.flatMap(p=>[p.subject,p.object]))]
+  const refs = [...new Set(premises.flatMap(p=>[p.subject,p.object]).filter(v=>v!=null))]
   const trace = []
   const facts = observations.map((observation,index)=>{
     const fact = {...observation}
     for (const role of ['subject','object']) {
       const value = observation[role]
+      if (value==null) continue
       if (refs.length) {
         const {candidates,alternatives} = mentionChoices(value,refs)
         const choice = choose(model,alternatives)

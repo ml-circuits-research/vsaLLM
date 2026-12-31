@@ -10,6 +10,7 @@ export function* mentionDecisions(rows) {
     const refs = []
     for (const p of [...row.premises,row.conclusion]) {
       for (const value of [p.subject,p.object]) {
+        if (value==null) continue
         if (refs.length) {
           const index = refs.indexOf(value)
           const variants = new Set([value,value.toLowerCase(),value.toUpperCase()])
