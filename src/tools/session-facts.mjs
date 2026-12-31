@@ -22,7 +22,6 @@ import {
   PERSONAL_ATTRIBUTE_NOUNS,
   FAVORITE_ATTRIBUTE_NOUNS
 } from '../kb/lexicon.mjs'
-import {get, all as allWireSlots} from '../vsa/wires.mjs'
 import {
   ALL_POSSESSIVES,
   ARTICLES,
@@ -1015,32 +1014,50 @@ async function resolveSyntacticToldFact({
 
 function resolveSelectedWmFact(argId, workingMemory = null, wireById = null) {
   if (!argId || argId === 'arg.none') return null
-  const cleanId = String(argId).startsWith('@') ? String(argId).slice(1) : String(argId)
-  if (workingMemory) {
-    const fromWm =
-      (workingMemory.preparedFacts ?? []).find(f => f.id === cleanId) ??
-      (workingMemory.facts ?? []).find(f => f.id === cleanId) ??
-      null
-    if (fromWm) return fromWm
-  }
-  const w = wireById?.get?.(cleanId)
-  if (w?.type === 'wm.fact') {
-    if (w.payload) return w.payload
-    const owner = get(w, 'owner') || get(w, 'subject') || ''
-    const isSelf = !owner || owner === 'visitor' || owner === 'user' || owner === 'assistant'
-    return {
-      id: cleanId,
-      owner: owner || 'visitor',
-      role: isSelf ? '' : owner,
-      subjectKey: owner === 'assistant' ? 'assistant' : 'user',
-      aliases: allWireSlots(w, 'aliases').filter(Boolean),
-      field: get(w, 'field') || get(w, 'relation') || '',
-      value: get(w, 'value') || '',
-      unit: get(w, 'unit') || '',
-      origin: get(w, 'origin') || 'told'
+  const id = strip(argId, '@')
+  const fact = workingMemory?.preparedFacts?.find(f => f.id === id) ?? workingMemory?.facts?.find(f => f.id === id)
+  if (fact) return fact
+  const w = wireById?.get(id)
+  if (w?.type !== 'wm.fact') return null
+  // Compact model slots alone cannot establish a fact's provenance or participant.
+  return w.payload ?? {id}
+}
+
+function matchesFactOwner(ref, fact) {
+  return ref.subjectKey === (fact.subjectKey ?? fact.subject) &&
+    (entityMatchesRole(ref, fact.role) || entityMatchesRole(fact, ref.role))
+}
+
+// A role pointer identifies the participant. A fact in the value slot must be
+// a current Reading candidate, except when identifying an old fact to retract.
+function bindSessionFactRefs(call, workingMemory, wireById, retract = false) {
+  const valueFact = resolveSelectedWmFact(call.args?.value, workingMemory, wireById)
+  const roleFact = resolveSelectedWmFact(call.args?.role, workingMemory, wireById)
+  if (!valueFact && !roleFact) return {trace: {}}
+
+  const provenance = f => ({
+    id: f.id, source: f.source ?? null,
+    ...(f.toldFactId ? {toldFactId: f.toldFactId} : {}),
+    ...(f.sourceChunkId ? {sourceChunkId: f.sourceChunkId} : {})
+  })
+  const trace = {
+    ...(valueFact ? {selectedRef: valueFact.id} : {}),
+    factRefs: {
+      ...(valueFact ? {value: provenance(valueFact)} : {}),
+      ...(roleFact ? {role: provenance(roleFact)} : {})
     }
   }
-  return null
+  const reject = reason => ({rejection: {status: 'rejected', reason, origin: call.type, ...trace}})
+  const participant = f => f.origin === 'told' && typeof f.role === 'string' &&
+    (f.subjectKey === 'user' || f.subjectKey === 'assistant')
+  const candidate = f => participant(f) && f.source === 'reading.candidate' && f.candidate && !f.isPremiseCandidate
+  const stored = f => participant(f) && Boolean(f.toldFactId) && (f.source === 'session.facts' || f.source === 'session.premise')
+  if (valueFact && (!valueFact.value || (!candidate(valueFact) && !(retract && stored(valueFact))))) {
+    return reject('unsupported-session-fact-value')
+  }
+  if (roleFact && !candidate(roleFact) && !stored(roleFact)) return reject('unsupported-session-fact-role')
+  if (roleFact && valueFact && !matchesFactOwner(roleFact, valueFact)) return reject('conflicting-session-fact-owner')
+  return {valueFact, roleFact, trace}
 }
 
 // Extract task-oriented booking / reservation / venue-search slot constraints (`owner: 'booking'`)
@@ -1836,14 +1853,18 @@ export async function executeSessionRemember(
 ) {
   const subjectHint = strip(call.args?.subject ?? 'party.user', 'party.') || 'user'
   const fieldHint = strip(call.args?.field ?? '', 'field.')
-  const selectedWmFact =
-    resolveSelectedWmFact(call.args?.value, workingMemory, wireById) ??
-    resolveSelectedWmFact(call.args?.role, workingMemory, wireById)
+  const {valueFact: selectedWmFact, roleFact, trace, rejection} = bindSessionFactRefs(call, workingMemory, wireById)
+  if (rejection) return rejection
+  const rawValue = selectedWmFact?.value ?? resolveWireText(call.args?.value)
+  const rawRole = roleFact?.role ?? (call.args?.role && call.args.role !== 'arg.none' ? resolveWireText(call.args.role) : '')
+  if (roleFact && !rawValue) {
+    return {status: 'rejected', reason: 'missing-field-or-value', origin: 'tool.session-remember', ...trace}
+  }
   const proj = Array.isArray(reading) && reading.length ? projectPartReading(reading) : null
   let guardDiagnostic
   if (proj?.isQuestion) {
-    const value = selectedWmFact?.value ?? resolveWireText(call.args?.value)
-    const role = selectedWmFact?.role ?? (call.args?.role && call.args.role !== 'arg.none' ? resolveWireText(call.args.role) : '')
+    const value = rawValue
+    const role = selectedWmFact?.role ?? rawRole
     const field = selectedWmFact?.field || fieldHint
     guardDiagnostic = questionWriteEvidence({
       proj, reading, fact: selectedWmFact, value, role, field, openQuestion: sessionState?.openQuestion
@@ -1856,7 +1877,7 @@ export async function executeSessionRemember(
         guardrailBlocked: true,
         guardDiagnostic,
         originalHints: {subject: subjectHint, field: fieldHint, role, value},
-        ...(selectedWmFact?.id ? {selectedRef: selectedWmFact.id} : {})
+        ...trace
       }
     }
   }
@@ -1865,12 +1886,6 @@ export async function executeSessionRemember(
   if (selectedWmFact && selectedWmFact.value) {
     let fField = selectedWmFact.field || selectedWmFact.relation || fieldHint
     let fCat = selectedWmFact.semanticCategory || FIELD_TO_CATEGORY[fField] || ''
-    const fRole =
-      selectedWmFact.role !== undefined
-        ? selectedWmFact.role
-        : selectedWmFact.owner && !['visitor', 'user', 'assistant'].includes(selectedWmFact.owner)
-          ? selectedWmFact.owner
-          : ''
     let selectedVal = selectedWmFact.value
     let selectedWorkVerb = selectedWmFact.workVerb || ''
     const selResolutions = [{slot: 'value', from: String(call.args?.value), to: selectedWmFact.value, evidence: 'strong:prepared-wm.fact'}]
@@ -1900,7 +1915,7 @@ export async function executeSessionRemember(
       subject: selectedWmFact.subjectKey || subjectHint || 'user',
       field: fField,
       semanticCategory: fCat,
-      role: fRole,
+      role: selectedWmFact.role,
       aliases: [...(selectedWmFact.aliases ?? [])],
       value: selectedVal,
       ...(selectedWorkVerb ? {workVerb: selectedWorkVerb} : {}),
@@ -1923,8 +1938,6 @@ export async function executeSessionRemember(
       resolutions: selResolutions
     }
   } else {
-    const rawValue = resolveWireText(call.args?.value)
-    const rawRole = call.args?.role && call.args.role !== 'arg.none' ? resolveWireText(call.args.role) : ''
     const explicitUnit = call.args?.unit && call.args.unit !== 'arg.none' ? resolveWireText(call.args.unit) : ''
     resolved = await resolveSyntacticToldFact({
       subjectHint,
@@ -1939,33 +1952,24 @@ export async function executeSessionRemember(
     })
   }
 
-  const rawValue = selectedWmFact ? selectedWmFact.value : resolveWireText(call.args?.value)
-  const rawRole =
-    selectedWmFact
-      ? resolved.role
-      : call.args?.role && call.args.role !== 'arg.none'
-        ? resolveWireText(call.args.role)
-        : ''
-  const explicitUnit =
-    selectedWmFact
-      ? resolved.explicitUnit
-      : call.args?.unit && call.args.unit !== 'arg.none'
-        ? resolveWireText(call.args.unit)
-        : ''
-
   if (resolved.isOwnerlessRemark) {
     return {
       status: 'rejected',
+      ...trace,
       reason: 'ownerless-remark-not-personal-fact',
       origin: 'tool.session-remember'
     }
   }
 
-  const {subject, field, semanticCategory, role, aliases, value, deltaInfo, matchedExisting, resolutions} = resolved
+  const {subject, field, semanticCategory, role, aliases, value, explicitUnit, deltaInfo, matchedExisting, resolutions} = resolved
 
+  if (roleFact && !matchesFactOwner(roleFact, resolved)) {
+    return {status: 'rejected', reason: 'conflicting-session-fact-owner', origin: 'tool.session-remember', ...trace}
+  }
   if (!field || !value) {
     return {
       status: 'rejected',
+      ...trace,
       reason: 'missing-field-or-value',
       origin: 'tool.session-remember'
     }
@@ -1973,6 +1977,7 @@ export async function executeSessionRemember(
   if (field === 'age' && parsePlausibleAge(value) === null) {
     return {
       status: 'rejected',
+      ...trace,
       reason: 'invalid-age-value',
       origin: 'tool.session-remember'
     }
@@ -1980,6 +1985,7 @@ export async function executeSessionRemember(
   if (field === 'name' && isPureNumber(value)) {
     return {
       status: 'rejected',
+      ...trace,
       reason: 'numeric-name-rejected',
       origin: 'tool.session-remember'
     }
@@ -1995,6 +2001,7 @@ export async function executeSessionRemember(
     if (!hasExplicitNameIntro) {
       return {
         status: 'rejected',
+        ...trace,
         reason: 'lowercase-common-noun-not-personal-name',
         origin: 'tool.session-remember'
       }
@@ -2031,6 +2038,7 @@ export async function executeSessionRemember(
   ) {
     return {
       status: 'rejected',
+      ...trace,
       reason: 'ownerless-remark-cannot-overwrite-personal-fact',
       origin: 'tool.session-remember'
     }
@@ -2111,7 +2119,7 @@ export async function executeSessionRemember(
     committedFact: factRecord,
     ...(guardDiagnostic ? {guardDiagnostic} : {}),
     ...(committedStorySentences.length ? {committedStorySentences} : {}),
-    ...(selectedWmFact?.id ? {selectedRef: selectedWmFact.id} : {}),
+    ...trace,
     ...(retractedPremiseIds.length ? {retractedPremiseIds} : {}),
     originalHints: {subject: subjectHint, field: fieldHint, role: rawRole, value: rawValue, unit: explicitUnit},
     ...(resolutions.length ? {resolutions} : {}),
@@ -2314,19 +2322,17 @@ export async function executeSessionOfferCorrection(
   }
 
   // Single-fact retraction offer ("Should I remove ...?") — Astra §1 (`corr.retract`)
-  const selectedWmFact =
-    resolveSelectedWmFact(call.args?.value, workingMemory, wireById) ??
-    resolveSelectedWmFact(call.args?.role, workingMemory, wireById)
+  const {valueFact: selectedWmFact, roleFact, trace, rejection} =
+    bindSessionFactRefs(call, workingMemory, wireById, kind === 'retract')
+  if (rejection) return rejection
   const newVal = selectedWmFact?.value
     ? selectedWmFact.value
     : call.args?.value && call.args.value !== 'arg.none'
       ? resolveWireText(call.args.value)
       : ''
-  const rawRole = selectedWmFact
-    ? selectedWmFact.role ?? (selectedWmFact.owner && !['visitor', 'user', 'assistant'].includes(selectedWmFact.owner) ? selectedWmFact.owner : '')
-    : call.args?.role && call.args.role !== 'arg.none'
-      ? resolveWireText(call.args.role)
-      : ''
+  const owner = roleFact ?? selectedWmFact
+  const rawRole = owner?.role ?? (call.args?.role && call.args.role !== 'arg.none' ? resolveWireText(call.args.role) : '')
+  const matchesOwner = f => owner ? matchesFactOwner(owner, f) : !rawRole || entityMatchesRole(f, rawRole)
   const field = fieldFilter || selectedWmFact?.field || selectedWmFact?.relation || currentFacts.at(-1)?.field || ''
 
   if (kind === 'retract') {
@@ -2334,7 +2340,8 @@ export async function executeSessionOfferCorrection(
       [...currentFacts].reverse().find(
         f =>
           (!field || areFieldsCompatibleForRecall(field, f.field, f.semanticCategory)) &&
-          (!rawRole || entityMatchesRole(f, rawRole)) &&
+          matchesOwner(f) &&
+          (!selectedWmFact?.toldFactId || selectedWmFact.toldFactId === f.toldFactId) &&
           (!newVal || lower(f.value) === lower(newVal) || entityMatchesRole(f, newVal))
       ) ?? null
     if (!targetToRetract) {
@@ -2343,6 +2350,7 @@ export async function executeSessionOfferCorrection(
         count: 0,
         items: [],
         reason: 'no-matching-fact-to-retract',
+        ...trace,
         origin: 'tool.session-offer-correction',
         reply: 'Which detail would you like me to remove?'
       }
@@ -2379,7 +2387,7 @@ export async function executeSessionOfferCorrection(
       status: 'pending',
       count: 1,
       items: [targetToRetract],
-      ...(selectedWmFact?.id ? {selectedRef: selectedWmFact.id} : {}),
+      ...trace,
       pendingOffer: offer,
       nextOfferSeq,
       openQuestion: {
@@ -2402,6 +2410,7 @@ export async function executeSessionOfferCorrection(
       count: 0,
       items: [],
       reason: 'unspecified-correction-target',
+      ...trace,
       origin: 'tool.session-offer-correction',
       reply: 'What should I update it to?'
     }
@@ -2410,7 +2419,7 @@ export async function executeSessionOfferCorrection(
   const existingMatch = [...currentFacts].reverse().find(
     f =>
       areFieldsCompatibleForRecall(field, f.field, f.semanticCategory) &&
-      (!rawRole || entityMatchesRole(f, rawRole))
+      matchesOwner(f)
   ) ?? null
   const role = existingMatch?.role || rawRole
   const effectiveField = existingMatch?.field || field
@@ -2418,7 +2427,7 @@ export async function executeSessionOfferCorrection(
   const parsedQty = parseQuantityPhrase(newVal)
   const replacement = {
     id: `sf.${offerId}`,
-    subject: existingMatch?.subject || 'user',
+    subject: existingMatch?.subject || owner?.subjectKey || 'user',
     field: effectiveField,
     ...(existingMatch?.semanticCategory ? {semanticCategory: existingMatch.semanticCategory} : {}),
     role,
@@ -2465,7 +2474,7 @@ export async function executeSessionOfferCorrection(
     status: 'pending',
     count: 1,
     items: [replacement],
-    ...(selectedWmFact?.id ? {selectedRef: selectedWmFact.id} : {}),
+    ...trace,
     pendingOffer: offer,
     nextOfferSeq,
     openQuestion: {
