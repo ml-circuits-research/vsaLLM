@@ -1,6 +1,8 @@
-# vsaLLM · plan de reconstrucție pentru review
+# R36-textVSA-delegare
 
 31 decembrie 2026. Aceasta este specificația propusă. Prima etapă se încheie cu review-ul ei. Noua ramură începe cu acest document. Implementarea precedentă și istoricul ei sunt în [archive/before-textvsa-restart-20261231](https://github.com/ml-circuits-research/vsaLLM/tree/383d43b8147119800b15eb2b8d2db028576062de).
+
+Fiecare rundă sau experiment primește un nume de forma `R<număr>-<componentă>-<subiect>`. Folosim același nume în plan, cererea de review, rapoarte și rezultate, alături de commit și de starea reală a experimentului. R36-textVSA-delegare este o rundă de proiectare.
 
 ## Ce vrem să învețe cele trei modele
 
@@ -15,6 +17,20 @@ vsaLLM este numele sistemului. textVSA este aici politica principală antrenată
 syntacticChunker din soplang-nlu poate furniza limite ale textului. La acea interfață păstrăm textul original și pozițiile. Cuvintele, punctuația și ordinea sunt intrări neuronale. Etichetele de subiect, predicat, negație, „este întrebare”, arborii și firele de sintaxă sunt excluse din intrările de antrenare, inferență, selecție a memoriei și execuție. Un fragment poate acoperi tot mesajul sau o porțiune identificată prin început și sfârșit. Modelul poate reveni asupra aceleiași porțiuni și poate combina fragmente suprapuse. Delimitarea nu hotărăște ce tip de apel urmează.
 
 De exemplu, la „My train leaves at six. Actually, seven. How long after five is that?”, o execuție posibilă extrage ora, înregistrează corecția și rezolvă întrebarea folosind valoarea corectată. Textul singur nu dovedește o segmentare unică. Se acceptă și un singur apel la dVSA dacă acesta produce aceleași efecte justificate. Răspunsul vizibil, o întrebare de lămurire sau o confirmare provine dintr-o ieșire explicită a unui circuit ales. Interfața afișează ieșirile adresate utilizatorului. STOP încheie predicția. Astfel se poate răspunde și cu meniul principal de numai două tooluri.
+
+## Cine răspunde la un salut · propunere după review
+
+Opus a identificat o omisiune. Documentul de la `7009c2f` permitea emiterea unui răspuns, dar nu preciza cine învață să-l aleagă la „Salut!”. Pentru discuția cu proprietarul, propun să tratăm răspunsul la un act social ca scop conversațional implicit. textVSA poate delega prin `solve` și în lipsa unei întrebări gramaticale. pVSA alege procedura conversațională și argumentele, inclusiv formularea disponibilă sau referința la persoană. Efectul ei declarat emite replica la încheierea apelului. Un subcalcul întoarce propria valoare în workingMemory. Executorul nu transformă automat fiecare valoare în mesaj.
+
+| Intrare ilustrativă | Urmă posibilă și efect așteptat |
+| --- | --- |
+| „Salut!” | textVSA alege `solve` pe mesaj. pVSA selectează circuitul care întoarce salutul și emite o replică, de exemplu „Salut!”. Se păstrează schimbul în history. |
+| „Salut, sunt Max.” | textVSA poate alege întâi `derive`. dVSA leagă numele Max de interlocutor. La `solve`, pVSA poate lega același nume la o formulare învățată și produce „Salut, Max!”. |
+| „Cum se spune «salut» în engleză?” | `solve` are aici scop de traducere. Cuvântul citat singur este insuficient pentru a alege circuitul de salut. |
+
+Aceste urme ilustrează comportamentul urmărit. Pentru antrenare folosim perechi de replici și adnotări din conversațiile admise. [Lotul smalltalk181](https://github.com/ml-circuits-research/sop-llm-dataset/tree/85a11474/datasets/common/simulation/batches/smalltalk181) are conversații și răspunsuri în engleză, inclusiv texte și etichete produse de agenți. Verificăm proveniența, partiția și ce formulări sunt susținute. Comparăm replici simple, replici cu nume variabile și citări. Cuvintele afișate trebuie să provină dintr-o formulare învățată cu parametrii aleși sau dintr-o sursă indicată de model. Simpla existență a unei perechi întrebare–răspuns nu dovedește că am descoperit un circuit reutilizabil. Exemplul în română explică protocolul.
+
+**Puncte rămase deschise din ambele review-uri.** Cum reprezentăm în apel un nume din mai multe cuvinte și păstrăm accesul la partea din mesaj care arată cine a spus ce? Ce dovadă autorizează o scriere în sesiune și cum distingem un rezultat intermediar de o replică livrată? Cum știe modelul că o selecție din workingMemory este incompletă? Cum se schimbă selecția învățată când crește biblioteca de proceduri? Ce proporție din conversațiile existente furnizează ținte verificabile pentru delegare, extragere și răspuns? Opus și Gemini propun distribuții diferite ale autorității asupra replicii. Propunerea cu pVSA rămâne la discuție cu proprietarul.
 
 ## Ce luăm exact din textVSA
 
