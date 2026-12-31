@@ -1,8 +1,26 @@
 # Cognitive Architecture of `vsaLLM`
 
-Based on the project-wide Cognitive Architecture (29 December 2026), specialized for `vsaLLM` as a single standalone `smallBrain` with zero diagram or personality-profiling state.
+## Approved architecture for the next version
 
-This document describes the existing four stores. The [proposed revision](CIRCUITS.md) adds `proceduralMemory`, a distinct collection of versioned methods, and a record of unfinished goals in `sessionState`. The proposed collection starts empty before learning. Its methods come from automatically discovered structure in training solutions. Existing solvers can support data production and independent comparison offline. A proposed `proceduralVSA` retrieval function ranks methods. Only vsaLLM selects calls and STOP. These additions have not shipped.
+The [delegation rules](AGENTS.md#1-model-integrity-rule-zero-bypasses) define three learned responsibilities. These changes are planned. The current browser model still uses the path described below.
+
+| Prediction | Input from `workingMemory` | Learned decision |
+|---|---|---|
+| `deductionVSA` | New or revised information, linked subjects, supported premises and applicable deduction procedures | Which implications to derive and which premises support them, including before a question exists |
+| `vsaLLM` | Current reading, conversational state, relevant evidence, doubts, outstanding questions and results | Intent, whether an existing result suffices, whether to request a solution, authorized updates, reply and stop |
+| `proceduralVSA` | The delegated goal and constraints, relevant facts, available methods, intermediate results and incomplete inputs | Which solution procedures to apply, with which references and in which combination |
+
+A shared logical `proceduralMemory` contains two collections of learned methods. Both can reuse the same lower-level circuits. Their choices are attributed separately. `derive` runs on new evidence. `solve` requires a goal from vsaLLM. Neither operation grants permission to commit or reply.
+
+### Selecting a working view
+
+Start from a change or goal and follow explicit subject, relation, premise, scope and version links. New information can matter before any question arrives. Track unresolved alternatives and whether retrieval was incomplete. Refresh the selection on a relevant change, new result or request for more evidence. An omitted item is not evidence of absence. The selection mechanism must be reproducible at training and inference and must never receive target actions or future answers.
+
+Use shared references rather than three independent copies of truth. Record premise dependencies in session state so a later correction can invalidate a result even when it is outside the current view. Do not count equivalent derivations repeatedly. Stop incremental work when there is no new supported change or report interrupted work. A selected circuit receives only bound values, functions and scoped read-only relations. A pure calculation may traverse a large collection without putting every element into neural input.
+
+## Current implementation and comparison baseline
+
+The following describes the existing single-policy implementation, including limitations. It is not a specification for the three-model path.
 
 ## 1. Four Kinds of Information
 
@@ -23,7 +41,7 @@ Claims spoken in a conversation — such as *"My train leaves at seven"* or *"I 
 2. **Retrieval (`retrieveFromSession` + `retrieveFacts`)**
    Finds candidate referents, open questions/offers from `history`, relevant `sessionState` facts/quantities, and sourced `knowledgeBase` records. Keeps competing matches visible rather than guessing.
 3. **Deduction (`deriveConclusions`)**
-   Alternates with Retrieval up to a fixed point (`MAX_ROUNDS = 3`). Performs unit conversion (`1 week = 7 days`, `hours ↔ minutes`, `km ↔ m`), comparative ranking with exact differences (`"Riga, by three nights"`), tie detection, non-universal quantifier guarding (`"Some A are B"` → `unknown`), and multi-hop taxonomic/commonsense deduction. Never selects a tool or emits a reply.
+   After initial retrieval, runs up to three rounds of deduction, stopping early when nothing is added. Performs unit conversion (`1 week = 7 days`, `hours ↔ minutes`, `km ↔ m`), comparative ranking with exact differences (`"Riga, by three nights"`), tie detection, non-universal quantifier guarding (`"Some A are B"` → `unknown`), and multi-hop taxonomic/commonsense deduction. Some current graph questions have an objective inferred and a result computed in advance. Record this separately and exclude that implicit choice from the new path.
 4. **Decision (`vsaLLM`)**
    Receives current lexical/value spans, active open question/offer from `history`, relevant conversational register wires, and compact `workingMemory` wires with selectable `@wm.*` IDs. Predicts one VSA call vector unbound into `(tool, slot_1, ..., slot_k)` or `STOP`, recording `vsaPerplexity`, `resonanceMargin`, `cleanupEntropy`, `explanatoryCoverage`, and `stepMdl`.
 5. **Execution (`src/tools/executor.mjs`)**

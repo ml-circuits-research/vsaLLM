@@ -4,6 +4,8 @@
 
 `vsaLLM` investigates how well a single small learned neural-symbolic policy can conduct a multi-turn conversation when paired with structured session memory, sourced public knowledge (`knowledgeBase`), a symbolic deduction solver, and content-verbalizing tools — with **zero** reliance on generative LLMs, external routers, or WebMeet's drawing/profiling policies.
 
+The current release runs a single learned policy. The [next architecture](COGNITIVE-ARCHITECTURE.md#approved-architecture-for-the-next-version) assigns learned deductions to `deductionVSA`, conversational decisions to `vsaLLM` and delegated solution methods to `proceduralVSA`. It has not shipped.
+
 Read the proposed [architecture for procedural memory and goal management](CIRCUITS.md) ([română](CIRCUITS.ro.md)), the [research plan](PLAN.md), the [original specification](PROPOSAL.md) and the [current six-step cognitive loop](COGNITIVE-ARCHITECTURE.md).
 
 ## Independence Boundary
