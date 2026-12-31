@@ -283,6 +283,8 @@ export async function evaluateSingleArchive({
 
   let totalToolSteps = 0
   let totalRejectedSteps = 0
+  let totalAttemptToolSteps = 0
+  let totalAttemptRejectedSteps = 0
   let previewNativeDisagreements = 0
   let readableJsDisagreements = 0
 
@@ -342,8 +344,14 @@ export async function evaluateSingleArchive({
     for (const d of ex.decisions) {
       if (typeof d.latencyMs === 'number') decisionLatencies.push(d.latencyMs)
     }
-    totalToolSteps += ex.outcomes.length
-    totalRejectedSteps += ex.outcomes.filter(o => o.status === 'rejected').length
+    const selSteps = ex.outcomes.length
+    const selRej = ex.outcomes.filter(o => o.status === 'rejected').length
+    totalToolSteps += selSteps
+    totalRejectedSteps += selRej
+    const allSteps = Number(ex.searchStats?.totalAttemptToolSteps ?? selSteps)
+    const allRej = Number(ex.searchStats?.totalAttemptRejectedSteps ?? selRej)
+    totalAttemptToolSteps += allSteps
+    totalAttemptRejectedSteps += allRej
     if (ex.lastCheck && ex.lastCheck.previewNativeParity === false) {
       previewNativeDisagreements++
     }
@@ -542,6 +550,9 @@ export async function evaluateSingleArchive({
       toolRejectionRatePct: pct(totalRejectedSteps, Math.max(1, totalToolSteps)),
       totalToolSteps,
       totalRejectedSteps,
+      allAttemptsToolSteps: totalAttemptToolSteps,
+      allAttemptsRejectedSteps: totalAttemptRejectedSteps,
+      allAttemptsRejectionRatePct: pct(totalAttemptRejectedSteps, Math.max(1, totalAttemptToolSteps)),
       previewNativeDisagreements,
       readableJsDisagreements
     },
