@@ -2366,7 +2366,421 @@ function convOpsSet(conv) {
   return ops
 }
 
-// CLI entry point: `node training/replay-and-pack.mjs --run A|B [--workers 10] [--limit N] [--out runs/pack-runA]`
+// Flatten calls from either `turn.partCalls` (e.g. `vsallm-public-train-v7`) or `turn.facts/reason/calls/act`.
+export function extractAnyTurnCalls(turn) {
+  if (Array.isArray(turn?.partCalls)) {
+    const calls = []
+    for (const pc of turn.partCalls) {
+      if (!Array.isArray(pc)) continue
+      for (const rc of pc) {
+        const mapped = mapLegacyBatchCall(rc)
+        if (!mapped.supported) {
+          if (mapped.reason === 'personality-profiling-excluded') continue
+          return {ok: false, reason: mapped.reason}
+        }
+        calls.push(mapped.call)
+      }
+    }
+    return {ok: true, calls}
+  }
+  return extractTurnCalls(turn)
+}
+
+// Replay & pack pairwise preference records `(state_prefix, chosen_decision, rejected_decision, pref_reason, value_target)`
+// into compact binary preference shards (`pref-00.bin` + `pref-00.meta.json` + `texts.bin` + `manifest.json`) sharing `vocab`.
+export async function packPreferencesToBinaryShards(
+  preferenceRecords,
+  {
+    outDir,
+    vocab,
+    enableStepWmRefresh = false,
+    chunkerPath,
+    wasmPath,
+    csPath,
+    catalogDir
+  }
+) {
+  if (enableStepWmRefresh) {
+    throw new Error('enableStepWmRefresh=true is not enabled on vsaLLM main (use exp/agentic-wm-runc worktree)')
+  }
+  rmSync(outDir, {recursive: true, force: true})
+  mkdirSync(outDir, {recursive: true})
+
+  const config = await compileVsaLlmMenu()
+  const wasmBytes = wasmPath && existsSync(wasmPath) ? readFileSync(wasmPath) : null
+  const reader = await openSyntaxReader(readFileSync(chunkerPath), {wasm: wasmBytes, allowTestChunker: false})
+  const cs = csPath && existsSync(csPath) ? await loadCommonsense(readFileSync(csPath)) : null
+  const catalog = catalogDir && existsSync(catalogDir) ? openNodeCatalog(catalogDir) : null
+  const kb = createKnowledgeBase({commonsense: cs, catalog})
+  await kb.ensureCycles()
+  const helper = createEpisodeFeatureExtractor(config)
+  const nConst = config.constants
+  const arity = Math.max(...config.slots.map(s => s.length))
+  const prefStride = 6 + 2 * arity
+
+  const epCellStarts = [0]
+  const epWorldCounts = []
+  const epOrderStarts = [0]
+  const depOrders = []
+  const cellGone = []
+  const cellTypes = []
+  const cellTextIds = []
+  const cellPairStarts = [0]
+  const cellEdgeStarts = [0]
+  const epValueLabels = []
+  const prefsFlat = []
+
+  let pairsCap = 65536
+  let pairsLen = 0
+  let pairsBuf = new Uint32Array(pairsCap * 2)
+  const pushPair = (r, v) => {
+    if (pairsLen >= pairsCap) {
+      pairsCap *= 2
+      const next = new Uint32Array(pairsCap * 2)
+      next.set(pairsBuf)
+      pairsBuf = next
+    }
+    pairsBuf[pairsLen * 2] = r >>> 0
+    pairsBuf[pairsLen * 2 + 1] = v >>> 0
+    pairsLen++
+  }
+
+  let edgesCap = 16384
+  let edgesLen = 0
+  let edgesBuf = new Int32Array(edgesCap * 2)
+  const pushEdge = (to, roleIdx) => {
+    if (edgesLen >= edgesCap) {
+      edgesCap *= 2
+      const next = new Int32Array(edgesCap * 2)
+      next.set(edgesBuf)
+      edgesBuf = next
+    }
+    edgesBuf[edgesLen * 2] = to
+    edgesBuf[edgesLen * 2 + 1] = roleIdx
+    edgesLen++
+  }
+
+  const textMap = new Map()
+  const uniqueTexts = []
+  const reasonList = []
+  const reasonMap = new Map()
+  const reasonCounts = {}
+  const dropped = {}
+
+  const getReasonCode = reasonStr => {
+    const key = String(reasonStr || 'preference')
+    let code = reasonMap.get(key)
+    if (code === undefined) {
+      code = reasonList.length
+      reasonMap.set(key, code)
+      reasonList.push(key)
+    }
+    return code
+  }
+
+  try {
+    for (const rec of preferenceRecords) {
+      let sessionState = createEmptySessionState()
+      let history = createEmptyHistory()
+
+      if (rec.known || rec.assistantKnown) {
+        sessionState = {...sessionState, facts: seedInitialKnownFacts(rec.known, rec.assistantKnown)}
+      }
+      if (rec.pendingOffer) {
+        sessionState = {...sessionState, pendingOffer: rec.pendingOffer, pendingOffers: [rec.pendingOffer]}
+      }
+      if (Array.isArray(rec.pendingOffers) && rec.pendingOffers.length) {
+        sessionState = {...sessionState, pendingOffers: rec.pendingOffers, pendingOffer: rec.pendingOffers.at(-1)}
+      }
+      if (rec.openQuestion) {
+        sessionState = {
+          ...sessionState,
+          openQuestion: rec.openQuestion,
+          talk: {
+            ...sessionState.talk,
+            askedQuestion: true,
+            lastQuestion: rec.openQuestion.text ?? null,
+            field: rec.openQuestion.field ?? null
+          }
+        }
+      }
+
+      if (Array.isArray(rec.prior_turns) && rec.prior_turns.length > 0) {
+        const priorRes = await replayConversation(
+          {id: `${rec.id || 'pref'}.prior`, turns: rec.prior_turns},
+          {
+            config,
+            reader,
+            kb,
+            featureHelper: helper,
+            initialSessionState: sessionState,
+            initialHistory: history
+          }
+        )
+        if (!priorRes.ok) {
+          dropped['prior-turn-replay-failed'] = (dropped['prior-turn-replay-failed'] ?? 0) + 1
+          continue
+        }
+        sessionState = priorRes.finalState
+        history = priorRes.history
+      }
+
+      const stTurn = rec.state_turn ?? {}
+      const say = String(stTurn.say ?? '')
+      if (!say.trim()) {
+        dropped['empty-state-turn'] = (dropped['empty-state-turn'] ?? 0) + 1
+        continue
+      }
+      const readRes = readVisitorMessage(say, reader)
+      const pIdx = Math.min(Math.max(0, Number(stTurn.partIndex ?? 0)), readRes.parts.length - 1)
+      const turnIndex = sessionState.turnIndex ?? history.length
+      let currentState = {...sessionState, turnIndex}
+
+      const priorPartCalls = Array.isArray(stTurn.prior_part_calls) ? stTurn.prior_part_calls : []
+      let priorPartFailed = false
+      for (let ep = 0; ep < pIdx; ep++) {
+        const epReading = readRes.parts[ep]
+        const epWm = await buildWorkingMemory({sessionState: currentState, history, partReading: epReading, kb, enableDeduction: true})
+        const epEnc = encodePartForDecision(config, currentState, history, epReading, epWm)
+        const epBatchStore = new Map()
+        let epReasonState = currentState.reasonState
+        for (const [si, rawC] of (priorPartCalls[ep] ?? []).entries()) {
+          const mapped = mapLegacyBatchCall(rawC)
+          if (!mapped.supported) {
+            priorPartFailed = true
+            break
+          }
+          const bound = bindCallArgumentsToHandles(mapped.call, epEnc.allVisibleWires, null, null, config)
+          if (!bound.ok) {
+            priorPartFailed = true
+            break
+          }
+          const ex = await executeSelectedTool(bound.call, {
+            stepNumber: si + 1,
+            turnIndex,
+            sessionState: currentState,
+            reasonState: epReasonState,
+            workingMemory: epWm,
+            kb,
+            inputWires: epEnc.allVisibleWires,
+            reading: epReading,
+            batchStore: epBatchStore
+          })
+          epReasonState = ex.reasonState
+          appendStepResultWires(epEnc, ex.wires)
+          const upd = applyPartUpdatesToSessionState(currentState, {
+            partCalls: [bound.call],
+            partOutcomes: [ex.outcome],
+            reasonState: epReasonState,
+            turnIndex
+          })
+          currentState = upd.nextState
+          epReasonState = currentState.reasonState
+        }
+        if (priorPartFailed) break
+      }
+      if (priorPartFailed) {
+        dropped['prior-part-failed'] = (dropped['prior-part-failed'] ?? 0) + 1
+        continue
+      }
+
+      const partReading = readRes.parts[pIdx]
+      const wm = await buildWorkingMemory({
+        sessionState: currentState,
+        history,
+        partReading,
+        kb,
+        enableDeduction: true
+      })
+      const encoded = encodePartForDecision(config, currentState, history, partReading, wm)
+      const batchStore = new Map()
+      let reasonState = currentState.reasonState
+
+      let prefixOk = true
+      for (const [sIdx, rawPrefCall] of (stTurn.prefix_calls ?? []).entries()) {
+        const mapped = mapLegacyBatchCall(rawPrefCall)
+        if (!mapped.supported) {
+          prefixOk = false
+          break
+        }
+        const bound = bindCallArgumentsToHandles(mapped.call, encoded.allVisibleWires, null, null, config)
+        if (!bound.ok) {
+          prefixOk = false
+          break
+        }
+        const execRes = await executeSelectedTool(bound.call, {
+          stepNumber: sIdx + 1,
+          turnIndex,
+          sessionState: currentState,
+          reasonState,
+          workingMemory: wm,
+          kb,
+          inputWires: encoded.allVisibleWires,
+          reading: partReading,
+          batchStore
+        })
+        if (execRes.outcome.status === 'rejected' && !rawPrefCall.allowRejectedPrefix) {
+          prefixOk = false
+          break
+        }
+        reasonState = execRes.reasonState
+        appendStepResultWires(encoded, execRes.wires)
+        const stepUpdate = applyPartUpdatesToSessionState(currentState, {
+          partCalls: [bound.call],
+          partOutcomes: [execRes.outcome],
+          reasonState,
+          turnIndex
+        })
+        currentState = stepUpdate.nextState
+        reasonState = currentState.reasonState
+      }
+      if (!prefixOk) {
+        dropped['prefix-call-failed'] = (dropped['prefix-call-failed'] ?? 0) + 1
+        continue
+      }
+
+      const resolveDecisionTarget = rawDec => {
+        if (rawDec === null || rawDec === 'STOP') {
+          return {ok: true, target: vsaTarget(config, encoded.enc, null)}
+        }
+        const mapped = mapLegacyBatchCall(rawDec)
+        if (!mapped.supported) return {ok: false, reason: mapped.reason}
+        if (rawDec?.opOnly === true) {
+          const opIdx = config.ops.indexOf(mapped.call.type)
+          if (opIdx <= 0) return {ok: false, reason: `unknown-op:${mapped.call.type}`}
+          const stepPos = encoded.enc.features.length - 1
+          return {ok: true, target: [stepPos, opIdx, ...Array(arity).fill(-1)]}
+        }
+        const bound = bindCallArgumentsToHandles(mapped.call, encoded.allVisibleWires, null, null, config)
+        if (!bound.ok) return {ok: false, reason: bound.reason}
+        return {ok: true, target: vsaTarget(config, encoded.enc, bound.call)}
+      }
+
+      const chosenRes = resolveDecisionTarget(rec.chosen_decision)
+      const rejRes = resolveDecisionTarget(rec.rejected_decision)
+      if (!chosenRes.ok || !rejRes.ok) {
+        const key = !chosenRes.ok ? `chosen:${chosenRes.reason}` : `rejected:${rejRes.reason}`
+        dropped[key] = (dropped[key] ?? 0) + 1
+        continue
+      }
+
+      const cT = chosenRes.target
+      const rT = rejRes.target
+      if (JSON.stringify(cT.slice(1)) === JSON.stringify(rT.slice(1))) {
+        dropped['identical-chosen-and-rejected'] = (dropped['identical-chosen-and-rejected'] ?? 0) + 1
+        continue
+      }
+
+      const epIdx = epWorldCounts.length
+      const valTarget = Math.min(1.0, Math.max(0.0, Number(rec.value_target ?? 1.0)))
+      const valX1000 = Math.round(valTarget * 1000)
+      epWorldCounts.push(encoded.enc.worldCount)
+      epValueLabels.push(valTarget)
+
+      const packed = helper.extract(encoded.enc)
+      const cells = packed.cells
+      for (let ci = 0; ci < cells.length; ci++) {
+        const c = cells[ci]
+        cellGone.push(c.gone ? 1 : 0)
+        cellTypes.push(encoded.enc.types[nConst + ci] ?? 0)
+        if (c.text && !c.gone) {
+          let tid = textMap.get(c.text)
+          if (tid === undefined) {
+            tid = uniqueTexts.length
+            textMap.set(c.text, tid)
+            uniqueTexts.push(c.text)
+          }
+          cellTextIds.push(tid)
+        } else {
+          cellTextIds.push(-1)
+        }
+        for (const [r, v] of c.pairs) pushPair(r, v)
+        cellPairStarts.push(pairsLen)
+        for (const [to, rIdx] of c.edges) pushEdge(to, rIdx)
+        cellEdgeStarts.push(edgesLen)
+      }
+      epCellStarts.push(cellGone.length)
+      for (const ordIdx of packed.order) depOrders.push(ordIdx)
+      epOrderStarts.push(depOrders.length)
+
+      const rCode = getReasonCode(rec.pref_reason)
+      reasonCounts[rec.pref_reason || 'preference'] = (reasonCounts[rec.pref_reason || 'preference'] ?? 0) + 1
+
+      prefsFlat.push(epIdx, cT[0], cT[1])
+      for (let a = 0; a < arity; a++) prefsFlat.push(cT[2 + a] ?? -1)
+      prefsFlat.push(rT[1])
+      for (let a = 0; a < arity; a++) prefsFlat.push(rT[2 + a] ?? -1)
+      prefsFlat.push(rCode, valX1000)
+    }
+  } finally {
+    catalog?.close?.()
+  }
+
+  const {pieceIds, pieceWts, maxPieces, incompleteWordpieceSums} = encodeUniqueTextsToPieces(
+    uniqueTexts,
+    vocab,
+    MAX_PIECES_PER_CELL
+  )
+  writeAlignedSections(
+    join(outDir, 'texts.bin'),
+    join(outDir, 'texts.meta.json'),
+    {uniqueTexts: uniqueTexts.length, maxPieces, vocabSize: vocab.length, incompleteWordpieceSums},
+    [
+      ['piece_ids', 'int32', pieceIds],
+      ['piece_wts', 'float32', pieceWts]
+    ]
+  )
+
+  const epCnt = epWorldCounts.length
+  const prefCnt = prefsFlat.length / prefStride
+  const shardName = 'pref-00'
+  writeAlignedSections(
+    join(outDir, `${shardName}.bin`),
+    join(outDir, `${shardName}.meta.json`),
+    {shard: shardName, episodes: epCnt, preferences: prefCnt, arity, preferenceStride: prefStride},
+    [
+      ['ep_cell_starts', 'int32', Int32Array.from(epCellStarts)],
+      ['ep_world_counts', 'int32', Int32Array.from(epWorldCounts)],
+      ['ep_order_starts', 'int32', Int32Array.from(epOrderStarts)],
+      ['dep_orders', 'int32', Int32Array.from(depOrders)],
+      ['cell_gone', 'uint8', Uint8Array.from(cellGone)],
+      ['cell_types', 'uint16', Uint16Array.from(cellTypes)],
+      ['cell_text_ids', 'int32', Int32Array.from(cellTextIds)],
+      ['cell_pair_starts', 'int32', Int32Array.from(cellPairStarts)],
+      ['pairs', 'uint32', pairsBuf.subarray(0, pairsLen * 2)],
+      ['cell_edge_starts', 'int32', Int32Array.from(cellEdgeStarts)],
+      ['edges', 'int32', edgesBuf.subarray(0, edgesLen * 2)],
+      ['ep_value_labels', 'float32', Float32Array.from(epValueLabels)],
+      ['preferences', 'int32', Int32Array.from(prefsFlat)]
+    ]
+  )
+
+  const shardEntry = {
+    shard: shardName,
+    binFile: `${shardName}.bin`,
+    metaFile: `${shardName}.meta.json`,
+    episodes: epCnt,
+    preferences: prefCnt,
+    bytes: statSync(join(outDir, `${shardName}.bin`)).size
+  }
+
+  const prefManifest = {
+    format: 'vsallm-preference-shards-v1',
+    enableStepWmRefresh: false,
+    preferencesInput: preferenceRecords.length,
+    preferencesPacked: prefCnt,
+    episodesPacked: epCnt,
+    uniqueTexts: uniqueTexts.length,
+    reasons: reasonList,
+    reasonCounts,
+    dropped,
+    shards: [shardEntry]
+  }
+  writeFileSync(join(outDir, 'manifest.json'), JSON.stringify(prefManifest, null, 2) + '\n')
+  return prefManifest
+}
+
+// CLI entry point: `node training/replay-and-pack.mjs --run A|B [--workers 10] [--limit N] [--pref-jsonl PATH] [--out runs/pack-runA]`
 if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2)
   const opt = (flag, def) => {
@@ -2374,6 +2788,11 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
     return i >= 0 ? args[i + 1] : def
   }
   const runKind = opt('--run', 'A').toUpperCase()
+  const enableStepWmRefresh = opt('--step-wm-refresh', 'false') === 'true'
+  if (enableStepWmRefresh) {
+    throw new Error('--step-wm-refresh true is not enabled on vsaLLM main (use exp/agentic-wm-runc worktree)')
+  }
+  const prefJsonl = opt('--pref-jsonl', '')
   const limit = Number(opt('--limit', '0')) || Infinity
   const numWorkers = Number(opt('--workers', '10')) || 10
   const withHoldout = opt('--with-holdout', 'true') !== 'false'
@@ -2715,6 +3134,36 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
     writeFileSync(join(holdoutDir, 'manifest.json'), JSON.stringify(holdoutSummary, null, 2) + '\n')
   }
 
+  let preferencesSummary = null
+  if (prefJsonl && existsSync(resolve(prefJsonl))) {
+    const rawPrefs = readFileSync(resolve(prefJsonl), 'utf8')
+      .split('\n')
+      .filter(l => l.trim())
+      .map(l => JSON.parse(l))
+    const cleanPrefs = rawPrefs.filter(rec => {
+      const checkTurns = [...(rec.prior_turns ?? []), ...(rec.state_turn ? [{say: rec.state_turn.say}] : [])]
+      if (hasBenchmarkOrProposalLeak({turns: checkTurns})) return false
+      for (const t of checkTurns) {
+        const n = normUtt(t?.say)
+        const toks = n.split(' ').filter(Boolean)
+        if (toks.length >= 4 && holdoutUtterances.has(n)) return false
+        for (let gi = 0; gi + 5 <= toks.length; gi++) {
+          if (holdoutFiveGrams.has(toks.slice(gi, gi + 5).join(' '))) return false
+        }
+      }
+      return true
+    })
+    preferencesSummary = await packPreferencesToBinaryShards(cleanPrefs, {
+      outDir: join(outDir, 'prefs'),
+      vocab: trainPacked.vocab,
+      enableStepWmRefresh: false,
+      chunkerPath,
+      wasmPath,
+      csPath,
+      catalogDir
+    })
+  }
+
   const turnMixPct = Object.fromEntries(
     Object.entries(turnMix).map(([k, v]) => [k, `${((100 * v) / Math.max(1, totalTurns)).toFixed(1)}% (${v})`])
   )
@@ -2722,6 +3171,8 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
   const meta = {
     format: 'vsallm-binary-shards-v1',
     run: runKind,
+    enableStepWmRefresh: false,
+    ...(preferencesSummary ? {preferences: preferencesSummary} : {}),
     contractVersion: trainPacked.config.contractVersion,
     menuHash: trainPacked.config.dataset,
     datasetHash: trainPacked.config.dataset,

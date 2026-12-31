@@ -8,6 +8,7 @@
 //   3. JavaScript Pure-Float32 vs Browser WebAssembly (`kernels.wasm`)
 // over 100% of the packed validation set (`holdout/validation-conversations.jsonl` <-> `holdout/shard-00.bin`).
 
+import {SOPWORLDS_ROOT} from './workspace-root.mjs'
 import assert from 'node:assert/strict'
 import {existsSync, readFileSync, writeFileSync} from 'node:fs'
 import {createHash} from 'node:crypto'
@@ -15,6 +16,7 @@ import {join, resolve} from 'node:path'
 import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads'
 import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
 import {createVsaModel} from '../src/vsa/network.mjs'
+import {unpack} from '../src/vsa/archive.mjs'
 import {openSyntaxReader, readVisitorMessage} from '../src/cognitive/reading.mjs'
 import {createEmptySessionState, createEmptyHistory} from '../src/cognitive/state.mjs'
 import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
@@ -29,18 +31,19 @@ import {openNodeCatalog} from '../src/kb/catalog-node.mjs'
 import {replayConversation, createEpisodeFeatureExtractor} from '../training/replay-and-pack.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const SOPWORLDS = SOPWORLDS_ROOT
 
 function extractRawDecisionIndices(config, enc, dec) {
-  if (dec.stop) return {op: 0, args: []}
-  if (dec.missingSlot) return {op: config.ops.indexOf(dec.missingSlot.type), args: []}
+  const value = dec.valueEstimate ?? null
+  if (dec.stop) return {op: 0, args: [], value}
+  if (dec.missingSlot) return {op: config.ops.indexOf(dec.missingSlot.type), args: [], value}
   const op = config.ops.indexOf(dec.call.type)
   const slots = config.slots[op] ?? []
   const args = slots.map(k => {
     const h = dec.call.args?.[k]
     return h === undefined ? -1 : enc.handles.indexOf(h)
   })
-  return {op, args}
+  return {op, args, value}
 }
 
 async function evaluateEncodedEpisodesInWorker({
@@ -76,7 +79,8 @@ async function evaluateEncodedEpisodesInWorker({
         ep: epObj.ep,
         stepPos: st.stepPos,
         op: rawF32.op,
-        args: rawF32.args
+        args: rawF32.args,
+        value: rawF32.value
       })
       if (stepperWasm) {
         const decW = stepperWasm(rep)
@@ -85,7 +89,8 @@ async function evaluateEncodedEpisodesInWorker({
           ep: epObj.ep,
           stepPos: st.stepPos,
           op: rawW.op,
-          args: rawW.args
+          args: rawW.args,
+          value: rawW.value
         })
       }
     }
@@ -123,12 +128,21 @@ export async function verifyPyJsParity({
   const pyArchivePreds = pyPayload.archiveFloat32Preds
   const pyPreQuantPreds = pyPayload.preQuantFloat32Preds
 
+  const rawZipBuf = readFileSync(archivePath)
+  const archiveFiles = await unpack(
+    rawZipBuf.buffer.slice(rawZipBuf.byteOffset, rawZipBuf.byteOffset + rawZipBuf.byteLength)
+  )
+  const archiveManifest = archiveFiles.get('manifest.json') ?? {}
+  const enableStepWmRefresh = Boolean(archiveManifest.enableStepWmRefresh)
+  const hasValueHead = Boolean(archiveManifest.hasValueHead || archiveManifest.tensors?.['value_head.weight'])
+
   const config = await compileVsaLlmMenu()
   const wasmBytes = existsSync(wasmPath) ? readFileSync(wasmPath) : null
   const reader = await openSyntaxReader(readFileSync(chunkerPath), {wasm: wasmBytes})
   const cs = existsSync(csPath) ? await loadCommonsense(readFileSync(csPath)) : null
   const catalog = openNodeCatalog(catalogDir)
   const kb = createKnowledgeBase({commonsense: cs, catalog})
+  await kb.ensureCycles()
   const helper = createEpisodeFeatureExtractor(config)
 
   const valConvs = readFileSync(valJsonlPath, 'utf8')
@@ -140,7 +154,13 @@ export async function verifyPyJsParity({
   const replayedConvs = []
   const sigVotes = new Map()
   for (const conv of valConvs) {
-    const res = await replayConversation(conv, {config, reader, kb, featureHelper: helper})
+    const res = await replayConversation(conv, {
+      config,
+      reader,
+      kb,
+      enableStepWmRefresh,
+      featureHelper: helper
+    })
     if (!res.ok) continue
     replayedConvs.push({conv, steps: res.steps})
     for (const st of res.steps) {
@@ -169,6 +189,7 @@ export async function verifyPyJsParity({
 
   // Pass 1b: Encode all kept episodes sequentially on a FRESH single `kb` instance matching `holdout/shard-00.bin` cold start!
   const kb2 = createKnowledgeBase({commonsense: cs, catalog})
+  await kb2.ensureCycles()
   const encodedEpisodes = []
   let epCounter = 0
   for (const {conv, steps} of replayedConvs) {
@@ -217,7 +238,13 @@ export async function verifyPyJsParity({
           pIdx > 0
             ? [...history, {turn: turnIndex, reading: readRes.parts.slice(0, pIdx).flat(), calls: [], sameTurnPrefix: true}]
             : history
-        const wm = await buildWorkingMemory({sessionState: currentState, history: partHistory, partReading, kb: kb2, enableDeduction: true})
+        let wm = await buildWorkingMemory({
+          sessionState: currentState,
+          history: partHistory,
+          partReading,
+          kb: kb2,
+          enableDeduction: true
+        })
         const encoded = encodePartForDecision(config, currentState, history, partReading, wm)
 
         const inputSig = createHash('sha256')
@@ -235,12 +262,13 @@ export async function verifyPyJsParity({
         let reasonState = currentState.reasonState
         const partCalls = []
         const partOutcomes = []
+        const stepActions = expectedStep.allStepActions ?? expectedStep.decisions
         const epSteps = []
 
-        for (let dIdx = 0; dIdx < expectedStep.decisions.length; dIdx++) {
-          const goldDec = expectedStep.decisions[dIdx]
+        for (let dIdx = 0; dIdx < stepActions.length; dIdx++) {
+          const goldDec = stepActions[dIdx]
           const stepPos = encoded.enc.features.length - 1
-          if (keepEpisode) {
+          if (keepEpisode && !goldDec.simulatedMistake) {
             epSteps.push({
               stepPos,
               featLen: encoded.enc.features.length,
@@ -250,8 +278,9 @@ export async function verifyPyJsParity({
           }
           if (!goldDec.call) break
 
+          const stepNum = goldDec.stepNumber ?? dIdx + 1
           const execRes = await executeSelectedTool(goldDec.call, {
-            stepNumber: dIdx + 1,
+            stepNumber: stepNum,
             turnIndex,
             sessionState: currentState,
             history: partHistory,
@@ -263,16 +292,20 @@ export async function verifyPyJsParity({
             batchStore
           })
           reasonState = execRes.reasonState
-          appendStepResultWires(encoded, execRes.wires)
-          const stepUpdate = applyPartUpdatesToSessionState(currentState, {
-            partCalls: [goldDec.call],
-            partOutcomes: [execRes.outcome],
-            reasonState,
-            turnIndex
-          })
-          currentState = stepUpdate.nextState
-          reasonState = currentState.reasonState
-          turnPriorValues.push(...stepUpdate.priorValues)
+          if (enableStepWmRefresh) {
+            throw new Error('enableStepWmRefresh=true is not enabled on vsaLLM main (use exp/agentic-wm-runc worktree)')
+          } else {
+            appendStepResultWires(encoded, execRes.wires)
+            const stepUpdate = applyPartUpdatesToSessionState(currentState, {
+              partCalls: [goldDec.call],
+              partOutcomes: [execRes.outcome],
+              reasonState,
+              turnIndex
+            })
+            currentState = stepUpdate.nextState
+            reasonState = currentState.reasonState
+            turnPriorValues.push(...stepUpdate.priorValues)
+          }
           partCalls.push(goldDec.call)
           partOutcomes.push(execRes.outcome)
         }
@@ -362,6 +395,10 @@ export async function verifyPyJsParity({
   let int8OpMatches = 0
   let int8FullMatches = 0
   let wasmFullMatches = 0
+  let valueHeadCompared = 0
+  let valueHeadMatches = 0
+  let maxValueHeadAbsDiff = 0
+  let maxValueHeadWasmAbsDiff = 0
   const sampleDisagreements = []
 
   const sameArgs = (a, b) => a.length === b.length && a.every((v, i) => v === b[i])
@@ -378,6 +415,24 @@ export async function verifyPyJsParity({
       else if (sampleDisagreements.length < 5) sampleDisagreements.push({index: i, kind: 'arg', jsP, pyP})
     } else if (sampleDisagreements.length < 5) {
       sampleDisagreements.push({index: i, kind: 'op', jsP, pyP})
+    }
+
+    if (pyP.value !== undefined && pyP.value !== null) {
+      assert(
+        jsP.value !== undefined && jsP.value !== null,
+        `Missing JS valueEstimate at decision ${i} while Python archive exported value=${pyP.value}`
+      )
+      valueHeadCompared++
+      const diff = Math.abs(Number(jsP.value) - Number(pyP.value))
+      if (diff > maxValueHeadAbsDiff) maxValueHeadAbsDiff = diff
+      if (diff <= 1e-4) valueHeadMatches++
+      else if (sampleDisagreements.length < 5) {
+        sampleDisagreements.push({index: i, kind: 'value_head', jsVal: jsP.value, pyVal: pyP.value, diff})
+      }
+      if (jsPredsWasm.length === jsPredsF32.length && jsPredsWasm[i].value !== null) {
+        const wDiff = Math.abs(Number(jsP.value) - Number(jsPredsWasm[i].value))
+        if (wDiff > maxValueHeadWasmAbsDiff) maxValueHeadWasmAbsDiff = wDiff
+      }
     }
 
     if (pyPreQuantPreds) {
@@ -404,14 +459,24 @@ export async function verifyPyJsParity({
     ? Number((int8FullMatches / total).toFixed(6))
     : 'unmeasured-for-epoch-soup'
   const jsFloat32VsWasmAgreement = jsPredsWasm.length ? Number((wasmFullMatches / total).toFixed(6)) : null
+  const valueHeadAgreement =
+    valueHeadCompared > 0 ? Number((valueHeadMatches / valueHeadCompared).toFixed(6)) : null
 
   assert(
     float32FullDecisionAgreement >= minFloat32Agreement,
     `Python-vs-JS float32 decision agreement ${float32FullDecisionAgreement} fell below required ${minFloat32Agreement} (disagreements: ${JSON.stringify(sampleDisagreements)})`
   )
+  if (hasValueHead || valueHeadCompared > 0) {
+    assert(
+      valueHeadCompared === jsPredsF32.length && valueHeadAgreement >= minFloat32Agreement,
+      `value_head float32 agreement ${valueHeadAgreement} (maxAbsDiff=${maxValueHeadAbsDiff}) fell below ${minFloat32Agreement}`
+    )
+  }
 
   return {
     archivePath,
+    enableStepWmRefresh,
+    hasValueHead,
     decisionsCompared: jsPredsF32.length,
     episodesCompared: totalEpisodesDone,
     wallSeconds: Number(((performance.now() - t0) / 1000).toFixed(2)),
@@ -420,6 +485,13 @@ export async function verifyPyJsParity({
     int8VsPreQuantOpAgreement,
     int8VsPreQuantDecisionAgreement,
     jsFloat32VsWasmAgreement,
+    ...(valueHeadCompared > 0
+      ? {
+          valueHeadAgreement,
+          maxValueHeadAbsDiff: Number(maxValueHeadAbsDiff.toFixed(7)),
+          maxValueHeadWasmAbsDiff: Number(maxValueHeadWasmAbsDiff.toFixed(7))
+        }
+      : {}),
     sampleDisagreements
   }
 }
