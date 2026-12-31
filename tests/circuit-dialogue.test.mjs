@@ -11,6 +11,13 @@ const reader = {read(say) {
 const read = t => frame(reader.read(t))
 const history = [{reading:read('Sam planted red roses.')},{reading:read('The next batch was blue.')}]
 
+test('the conversation policy can distinguish articles and names from an explicit one',()=>{
+  const current=read('A saw an item with 1 mark.')
+  assert.deepEqual(current.amounts.map(a=>a.index),[5])
+  assert.deepEqual(current.tokens,['a','saw','an','item','with','#','mark'])
+  assert.equal(current.resolve(0,0),'A')
+})
+
 test('candidate references never include the future, the reply or a supplied gold span',()=>{
   const q = read('What did Sam plant?')
   assert(!intentChoices([],q).candidates.includes('recall'))

@@ -15,6 +15,17 @@ const library = compositionLibrary(train)
 const subtractId = arithmeticTarget(diff.expression).id
 const multiplyId = arithmeticTarget(product.expression).id
 
+test('implicit quantities remain alternatives without receiving invented operand labels',()=>{
+  const problem=view('A','left','an','item','and','one','of','3')
+  assert.deepEqual(problem.tokens,['a','left','an','item','and','#','of','#'])
+  assert.deepEqual(problem.amounts.map(a=>a.index),[0,2,5,7])
+  const row=trainRow('one-in-text',['-',3,1],2)
+  const decisions=[...compositionDecisions(library,row,problem)]
+  assert.deepEqual(decisions[2].targets,[3])
+  assert.equal(decisions[2].alternatives.length,5)
+  assert.deepEqual([...compositionDecisions(library,row,view('3','and','an','item'))][2].targets,[0])
+})
+
 // Exercise the shared execution protocol with synthetic selections only.
 function replay(machine, decisions, lastTie = false) {
   let state = machine.next()

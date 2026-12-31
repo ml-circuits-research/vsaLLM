@@ -10,7 +10,8 @@ function menu(role,actions,keys) {
 
 export function frame(reading) {
   const {words,chunks,gaps} = reading
-  const {tokens,amounts} = goalView(reading)
+  const {tokens,amounts:candidates} = goalView(reading)
+  const amounts = candidates.filter(a=>!a.implicit)
   const slots = new Array(words.length)
   for (const chunk of chunks) slots.fill(chunk,chunk.first,chunk.last+1)
   return {words,chunks,gaps,tokens,amounts,slots,

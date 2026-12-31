@@ -1,6 +1,7 @@
 // The specialists receive different working views. No expected answer,
 // source program, future question or benchmark identifier enters either view.
 import {parseNumberToken} from '../kb/units.mjs'
+import {classesOf} from '../vendor/nlu/words.mjs'
 import {choose} from './choice-memory.mjs'
 import {runArithmetic} from './arithmetic-circuits.mjs'
 import {deductionProposals, runDeduction} from './deduction-circuits.mjs'
@@ -11,10 +12,16 @@ export function goalView({words, chunks}) {
   const tokens = words.map((word, index) => {
     const value = parseNumberToken(word)
     if (!Number.isFinite(value)) return word.toLowerCase()
+    // An indefinite article can imply a quantity. It must not turn a name
+    // or a determiner into an explicit numeral before the policy even runs.
+    if (classesOf(word).includes('article')) {
+      amounts.push({index,value,implicit:true})
+      return word.toLowerCase()
+    }
     amounts.push({index, value})
     return '#'
   })
-  const keys = new Set(['bias', 'arity=' + amounts.length])
+  const keys = new Set(['bias', 'arity=' + amounts.filter(a=>!a.implicit).length])
   for (let i = 0; i < tokens.length; i++) {
     keys.add('lex=' + tokens[i])
     if (i) keys.add('pair=' + tokens[i - 1] + '/' + tokens[i])
@@ -41,6 +48,7 @@ export function argumentChoices(p, view, refs) {
     const features = ['at=' + j, 'rev=' + (amounts.length - 1 - j),
       'order=' + amounts.map(x => Math.sign(value - x.value)).join('/'),
       'min=' + amounts.every(x => value <= x.value), 'max=' + amounts.every(x => value >= x.value)]
+    if (amounts[j].implicit) features.push('implicit')
     for (const offset of [-2, -1, 1, 2]) features.push('near' + offset + '=' + tokens[index + offset])
     for (const [k, prev] of refs.entries()) {
       features.push('distance' + k + '=' + (j - prev), 'same' + k + '=' + (j === prev))

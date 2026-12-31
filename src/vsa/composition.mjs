@@ -43,6 +43,7 @@ function pointerMenu(procedure, view, calls, usedInputs, usedCalls, refs) {
       'used=' + used + '/' + kind, 'at=' + ref + '/' + kind]
     if (input) {
       const {index} = view.amounts[ref]
+      if (view.amounts[ref].implicit) keys.push('implicit')
       keys.push('rev=' + (n - 1 - ref), 'unusedBefore=' + unused,
         'step/at=' + step + '/' + ref, 'rank=' + view.amounts.filter(a => a.value < value).length)
       if (!used) unused++

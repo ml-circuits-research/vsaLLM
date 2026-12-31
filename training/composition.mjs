@@ -17,7 +17,9 @@ function plan(expression, amounts) {
   const steps = []
   function visit(node) {
     if (Number.isFinite(node)) {
-      return {value:node, refs:amounts.flatMap(({value}, i) => value === node ? [i] : [])}
+      // A literal in a supplied expression does not label an implicit
+      // occurrence in a sentence as evidence for that operand.
+      return {value:node, refs:amounts.flatMap(({value,implicit}, i) => !implicit && value === node ? [i] : [])}
     }
     const left = visit(node[1]), right = visit(node[2])
     const output = {refs:[amounts.length + steps.length]}

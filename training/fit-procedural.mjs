@@ -23,7 +23,7 @@ for (const row of train) {
   const {id,values} = arithmeticTarget(row.expression)
   const view = goalView(reader.read(row.say))
   const i = library.findIndex(p => p.id === id)
-  const positions = values.map(value => view.amounts.flatMap((a, j) => a.value === value ? [j] : []))
+  const positions = values.map(value => view.amounts.flatMap((a, j) => !a.implicit && a.value === value ? [j] : []))
   if (i < 0) coverage.missingMethod++
   if (positions.some(a => !a.length)) coverage.missingOperand++
   if (positions.some(a => a.length > 1)) coverage.ambiguousOperand++
