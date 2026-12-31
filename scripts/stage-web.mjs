@@ -117,7 +117,9 @@ export async function stageWebBundle({
   const backup = join(scratch, 'previous')
   let committed = false
   try {
+    const navigation = intoNluDemo ? await import(join(nluDemoDir, 'scripts/demo-nav.mjs')) : null
     const manifest = buildBundle({
+      navigation,
       targetDir: bundle, archiveBytes, archiveManifest, config,
       chunkerPath, commonsensePath, wasmPath, catalogDir, includeKnowledgeShards
     })
@@ -139,6 +141,7 @@ export async function stageWebBundle({
 }
 
 function buildBundle({
+  navigation,
   targetDir, archiveBytes, archiveManifest, config,
   chunkerPath, commonsensePath, wasmPath, catalogDir, includeKnowledgeShards
 }) {
@@ -179,6 +182,7 @@ function buildBundle({
     })
   }
 
+  navigation?.installDemoNav(targetDir, 'vsaLLM')
   const files = inventoryDir(targetDir)
 
   // Verify ZERO forbidden WebMeet archives exist in the staged directory!
