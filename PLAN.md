@@ -129,3 +129,36 @@ node scripts/inspect-circuit-reuse.mjs ../.worktrees/vsallm-jsminibrain
 The last two controls were added after inspecting initial matches. Greedy replacement can obscure a smaller executed match behind a larger unexecuted one. That explains why a smaller dictionary can score more witnessed matches. The compiler emits conditionals for overloaded addition and loop control. Removing them also removes genuine logic. The difference is **not** a count of compiler artifacts. The last control found 24 two-node occurrences and three three-node occurrences. None of the fragments are installed in proceduralMemory or accepted as training labels.
 
 **Next check.** Recover the graph before editor expansion and record the origin of compiler-generated nodes. Compare the same original problem IDs. Count useful substitutions only after varying inputs, checking outputs against independent evidence and testing an unseen parent composition. Keep semantic selection and conversational transfer as separate questions. Do not scale by duplicating these traces.
+
+## 6. First three-policy rollout, 31 December 2026
+
+The first fit is integrated at `3badf66`, with training data at `sop-llm-dataset@7234a6d7`. V6c was neither invoked nor used to initialize the policies. The program library began empty. The first two training runs used `441d9c7` and `a950c1e8`. Training and rollout use the same local syntacticChunker weights and WASM kernels. The demo remains V6c.
+
+| Measurement | Result | Interpretation |
+|---|---|---|
+| proceduralVSA on internal arithmetic holdout | 253/272 correct, 17 wrong, 2 missing. Only 5/16 correct on nested operations. | 11 learned procedures. A large share of the result is simple single-operation transfer. |
+| deductionVSA on **given premises** | 233/260 requested positives were derivable and all 233 returned. None of 185 negative or unknown queries was emitted. | 45 learned procedures. All 280 other outputs are unjudged. This does not establish a selection gain over structural unification. |
+| New policy on internal holdouts | 445/445 relation answers, 314/383 recall, 253/272 arithmetic, 220/234 arithmetic split into turns. | Same generators. Whole and segmented arithmetic share parents. Keep them separate. |
+| New system on the demo | 120 right, 399 wrong, 86 empty out of 605. Median final-turn latency 2.6 ms. All 2,509 turns ran. | Same 605 conversations and unchanged official final-answer scorer. No publication. |
+| Same weights with deduction disabled | 120 right, 399 wrong, 86 empty, median 2.2 ms. Two final responses changed. | Only 7 conversations had any selected derivation with deduction on. |
+| Saved references | V6c 202/605. Qwen3 1.7B Q8 native thinking 357/605. | Development comparisons. Different execution engines, decoding and resources. Latencies cannot be used as a hardware-normalized speed comparison. |
+
+The source and rollouts are traceable from the [summary and per-turn files](https://github.com/ml-circuits-research/nlu-demo/tree/1d2c4a62/benchmarks/webmeet/results/vsallm-dev). They contain the archive hashes, predictions, decisions and timings. The integrated model uses a single learned action and terminal response per turn, direct typed relation assertions, a learned history span and delegated numeric computation. It does not yet support general composition, public retrieval, proper revision of typed assertions, or multi-goal plans. A missing support signal can still lead to a confident wrong reply. Treat this as an intermediate experiment only.
+
+**Why the internal results flatter the system.** The 1,456 recall training dialogues are all distinct. The final question has 916 surface forms and 276 after replacing repeated references. A single masked form accounts for 388 rows. The same generators supply internal evaluation. The training slot subset had been filtered for legacy replay success. The multi-turn math variants and group assignments are deterministic. The demo conversations are already development data. The complete raw results stay available even if this version loses.
+
+**Next causal tests.** The first system produced 326 connection statements in 55 graph conversations. No conversation contained a directed two-edge chain with distinct endpoints under exact string identity. Ignoring case alone would make such a chain possible in 45 conversations. That is a diagnostic on model-produced mentions only. Train identity pointers from co-referring annotations and compare aligned premises, supported implications and the actual answers with and without deduction. Never insert missing edges. Generalize from bare facts to reuse of role bindings across all relations.
+
+All 55 arithmetic requests reached the history-based calculation tool, but just 17 were correct. The additional `compositions-v1` source at `305c4ac2` contains 1,829 train rows across 643 ordered expression shapes and 459 internal holdouts. The earlier 11 procedures cover only 34/459 root shapes by occurrence. Inducing from both training partitions would cover 324/459 using 270 procedures. This measures visibility only. Compare selection of whole programs against learned composition with explicit references to partial results. Avoid running the complete library as an oracle at inference time. Measure an unchanged run before attributing a gain to the change.
+
+Reproduction through pworker from vsaLLM. Run each fit with `--trial` first. The internal results live under each named run in `results.json`. Inputs and hashes are committed. Intermediate weights remain outside Git.
+
+```sh
+node training/fit-procedural.mjs r28-procedural-1
+node training/fit-deduction.mjs r28-deduction-1
+node training/fit-dialogue.mjs r28-conversation-1
+node scripts/eval-circuit-dialogue.mjs --runtime scripts/circuit-runtime.mjs --run runs/r28-conversation-1 --out runs/r28-eval-1.json
+node scripts/eval-circuit-dialogue.mjs --runtime scripts/circuit-runtime.mjs --run runs/r28-conversation-1 --out runs/r28-without-deduction.json --without-deduction
+```
+
+The evaluation switch was recorded in `b24a9e6`. The first three pworker fits were `job-6e9537ac3782`, `job-b7a895c14683`, `job-1315672e3367`. The two complete rollouts were `job-255a62ce8df9` and `job-1e4b7165df44`.
