@@ -44,6 +44,7 @@ const DATASET_ROOT = resolve(SOPWORLDS_ROOT, 'sop-llm-dataset')
 const BATCHES_ROOT = join(DATASET_ROOT, 'datasets/common/simulation/batches')
 const BENCHMARKS_ROOT = resolve(SOPWORLDS_ROOT, 'nlu-demo/benchmarks/webmeet/cases')
 const INDEP_VAL_PATH = resolve(ROOT, 'eval/independent-everyday-val.jsonl')
+const UNFILT_VAL_PATH = resolve(ROOT, 'eval/independent-public-unfiltered-val.jsonl')
 const CHUNKER_PATH = resolve(SOPWORLDS_ROOT, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz')
 const WASM_PATH = resolve(SOPWORLDS_ROOT, 'wireVM-webmeet/models/common/assets/kernels.wasm')
 const CS_PATH = resolve(SOPWORLDS_ROOT, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz')
@@ -192,6 +193,11 @@ function buildLeakIndex() {
       for (const t of row?.turns ?? []) if (typeof t?.say === 'string') addText(t.say)
     }
   }
+  if (existsSync(UNFILT_VAL_PATH)) {
+    for (const row of readJsonlAny(UNFILT_VAL_PATH)) {
+      for (const t of row?.turns ?? []) if (typeof t?.say === 'string') addText(t.say)
+    }
+  }
   return {forbidden5, forbiddenExact}
 }
 
@@ -207,6 +213,7 @@ function hasLeak(utterances, leakIdx) {
 
 function discoverBatchTrainFiles() {
   const candidates = [
+    ['vsallm-review19-v8', 'vsallm-review19-v8/authored/train.jsonl', 'all'],
     ['vsallm-public-train-v7', 'vsallm-public-train-v7/authored/train.jsonl.gz', 'all'],
     ['vsallm-public-train-v7', 'vsallm-public-train-v7/authored/train.jsonl', 'all'],
     ['vsallm-generic-v6', 'vsallm-generic-v6/authored/train.jsonl.gz', 'all'],
@@ -351,8 +358,9 @@ export async function generateV6Prefs({
   const wantSlotCorr = 220
   const maxAtLocSetup = Math.floor(wantSetupPerKind * 0.20)
   const setupCapBySource = {
-    'vsallm-public-train-v7': Math.floor(wantSetupPerKind * 0.45),
-    'vsallm-generic-v6': Math.floor(wantSetupPerKind * 0.30),
+    'vsallm-review19-v8': Math.floor(wantSetupPerKind * 0.25),
+    'vsallm-public-train-v7': Math.floor(wantSetupPerKind * 0.35),
+    'vsallm-generic-v6': Math.floor(wantSetupPerKind * 0.25),
     'vsallm-everyday-v2': Math.floor(wantSetupPerKind * 0.15),
     'vsallm-capabilities-v5': Math.floor(wantSetupPerKind * 0.15)
   }
@@ -703,6 +711,62 @@ export async function generateV6Prefs({
             })) {
               slotCorrCount++
             }
+          }
+        }
+      }
+    }
+  }
+
+  // Second pass: guarantee `qNoAckReasonQueryCount >= minQNoAckReasonQuery` (`Astra Review 19 §1`)
+  if (qNoAckReasonQueryCount < minQNoAckReasonQuery) {
+    for (const src of files) {
+      if (qNoAckReasonQueryCount >= minQNoAckReasonQuery) break
+      if (src.role === 'social') continue
+      let rows
+      try {
+        rows = readJsonlAny(src.path)
+      } catch {
+        continue
+      }
+      const indices = rng.shuffle(rows.map((_, i) => i))
+      for (const rIdx of indices) {
+        if (qNoAckReasonQueryCount >= minQNoAckReasonQuery) break
+        const conv = rows[rIdx]
+        const turns = Array.isArray(conv?.turns) ? conv.turns : []
+        if (!turns.length || turns.some(t => !t || typeof t !== 'object' || (t.drawn && t.drawn !== 'nothing') || t.mentionsBoardNode)) continue
+        if (hasLeak(turns.map(t => String(t?.say ?? '')), leakIdx)) continue
+        for (let ti = 0; ti < turns.length; ti++) {
+          if (qNoAckReasonQueryCount >= minQNoAckReasonQuery) break
+          const t = turns[ti]
+          const say = String(t?.say ?? '').trim()
+          if (!say) continue
+          const ext = extractAnyTurnCalls(t)
+          if (!ext.ok || !ext.calls.length || ext.calls[0].type !== 'tool.reason-query') continue
+          const readRes = readVisitorMessage(say, reader)
+          if (readRes.parts.length !== 1) continue
+          const proj = projectPartReading(readRes.parts[0])
+          if (!proj.isQuestion) continue
+          const rep = await replayConversation(
+            {id: `p-qrq-${src.tag}-${rIdx}-${ti}`, turns: turns.slice(0, ti + 1)},
+            {config, reader, kb, featureHelper: helper}
+          )
+          const chosen0 = rep.ok ? rep.steps?.at(-1)?.decisions?.[0]?.call : null
+          if (chosen0?.type !== 'tool.reason-query') continue
+          const badAct = rng.pick(['act.interest', 'act.plain', 'act.musing'])
+          if (addPref({
+            id: `pref-qnoack-${qNoAckCount + 1}`,
+            family: 'question_never_dialog_ack',
+            pref_reason: 'question_never_dialog_ack',
+            sourceTag: src.tag,
+            relTag: chosen0.type,
+            prior_turns: turns.slice(0, ti),
+            state_turn: {say, partIndex: 0, prefix_calls: []},
+            chosen_decision: chosen0,
+            rejected_decision: dialogNoop(badAct),
+            value_target: 1.0
+          })) {
+            qNoAckCount++
+            qNoAckReasonQueryCount++
           }
         }
       }

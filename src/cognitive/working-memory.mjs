@@ -1379,31 +1379,45 @@ export async function deriveConclusions(retrieved, kb, partReading, {round = 1, 
 
   // 1c. Multi-Turn & Multi-Clause Story Arithmetic Deduction + Mandatory `unused_quantity` Abstention (`Opus §3.4, §3.5`)
   // Skip ONLY when the question is a genuine taxonomic `how many <category>` query (`kb.isKindOf` matches a stated item
-  // that is NOT the exact same noun phrase as `<category>`, e.g. `"How many musical instruments"` vs `"two banjos"`).
+  // that is NOT the exact same noun phrase as `<category>`, working across ALL WordNet hypernyms!).
   let hasUnusedQuantityDoubt = false
-  const looksTaxonomicKindCountQ =
-    isQuestion &&
-    qSent?.howDegree === 'many' &&
-    typeof kb?.isKindOf === 'function' &&
-    (() => {
-      const allClsEarly = proj.clauses ?? []
-      const hmCl = allClsEarly.find(c => (c.isQuestion || c.form === 'interrogative') && (c.sentIdx ?? 0) === (qSent.sentIdx ?? 0))
-      const hmComp = (hmCl?.complements ?? []).find(c => !c.marker && c.kind === 'nominal')
-      const toks = String(hmComp?.expandedText || hmComp?.text || '').trim().split(/\s+/).filter(Boolean)
-      const qPhrase = toks.slice(toks[0]?.toLowerCase() === 'how' ? 2 : 0)
-      const qTermLow = qPhrase.at(-1)?.toLowerCase() || ''
-      if (!qTermLow) return false
-      const qSing = (typeof kb?.singularOf === 'function' ? kb.singularOf(qTermLow) : qTermLow) || qTermLow
-      const declComps = allClsEarly
-        .filter(c => !c.isQuestion && c.form === 'declarative')
-        .flatMap(c => (c.complements ?? []).filter(cm => !cm.marker))
-      if (!declComps.length) return false
-      // If any declarative complement already uses the asked noun (`"apples"`), it is regular story arithmetic!
-      if (declComps.some(cm => String(cm.expandedText || cm.text || '').toLowerCase().includes(qSing))) return false
-      // Only defer to `3b-tax` when `qPhrase` is a known taxonomic hypernym root (`musical_instrument`, `vehicle`, etc.)
-      const qRootKey = qPhrase.map((w, i) => (i === qPhrase.length - 1 ? qSing : w.toLowerCase())).join('_')
-      return ['musical_instrument', 'vehicle', 'animal', 'domestic_animal', 'food_or_beverage', 'clothing', 'plant', 'container'].includes(qRootKey)
-    })()
+  let looksTaxonomicKindCountQ = false
+  if (isQuestion && qSent?.howDegree === 'many' && typeof kb?.isKindOf === 'function') {
+    const allClsEarly = proj.clauses ?? []
+    const hmCl = allClsEarly.find(c => (c.isQuestion || c.form === 'interrogative') && (c.sentIdx ?? 0) === (qSent.sentIdx ?? 0))
+    const hmComp = (hmCl?.complements ?? []).find(c => !c.marker && c.kind === 'nominal')
+    const toks = String(hmComp?.expandedText || hmComp?.text || '').trim().split(/\s+/).filter(Boolean)
+    const startIdx = toks[0]?.toLowerCase() === 'how' && toks[1]?.toLowerCase() === 'many' ? 2 : toks[0]?.toLowerCase() === 'many' ? 1 : 0
+    const qPhrase = []
+    for (let i = startIdx; i < toks.length; i++) {
+      const lw = toks[i].toLowerCase()
+      if (CLOSED_CLASS_WORDS.has(lw) || ['do', 'does', 'did', 'are', 'is', 'have', 'has', 'had', 'can', 'will'].includes(lw)) break
+      qPhrase.push(toks[i])
+    }
+    const singW = w => (typeof kb?.singularOf === 'function' ? kb.singularOf(w) : w.toLowerCase()) || w.toLowerCase()
+    const targetSing = qPhrase.length
+      ? [...qPhrase.slice(0, -1).map(w => w.toLowerCase()), singW(qPhrase.at(-1).toLowerCase())].join(' ').toLowerCase()
+      : ''
+    const declComps = allClsEarly
+      .filter(c => !c.isQuestion && c.form === 'declarative')
+      .flatMap(c => (c.complements ?? []).filter(cm => !cm.marker))
+    if (
+      targetSing &&
+      targetSing !== 'item' &&
+      targetSing !== 'thing' &&
+      declComps.length > 0 &&
+      !declComps.some(cm => String(cm.expandedText || cm.text || '').toLowerCase().includes(targetSing))
+    ) {
+      for (const cm of declComps) {
+        const dtToks = String(cm.expandedText || cm.text || '').replace(/^(?:the|a|an)\s+/i, '').trim().split(/\s+/).filter(Boolean)
+        const hs = dtToks.length ? singW(dtToks.at(-1).toLowerCase()) : ''
+        if (hs && hs !== targetSing && !CLOSED_CLASS_WORDS.has(hs) && (await kb.isKindOf(hs, targetSing))) {
+          looksTaxonomicKindCountQ = true
+          break
+        }
+      }
+    }
+  }
   if (conclusions.length === 0 && isQuestion && !looksTaxonomicKindCountQ) {
     const storyCalc = await deduceStoryArithmetic({
       sessionState: retrieved.rawSessionState,
