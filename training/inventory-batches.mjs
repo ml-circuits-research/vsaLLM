@@ -176,7 +176,8 @@ export function classifyConversation(conv, {batchName, relFile}) {
       return {usable: false, reason: 'sketch-offer-move', turns: turns.length}
     }
 
-    const calls = [...(Array.isArray(t.calls) ? t.calls : []), ...(Array.isArray(t.reason) ? t.reason : [])]
+    const flatPartCalls = Array.isArray(t.partCalls) ? t.partCalls.flatMap(pc => (Array.isArray(pc) ? pc : [])) : []
+    const calls = [...(Array.isArray(t.calls) ? t.calls : []), ...(Array.isArray(t.reason) ? t.reason : []), ...flatPartCalls]
     for (const c of calls) {
       if (!c?.type) continue
       if (c.type === 'tool.draw-sketch') {

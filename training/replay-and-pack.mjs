@@ -1240,7 +1240,8 @@ export async function replayConversationsAndAudit(
 
 // Categorize a turn for Run A / Run B turn-mix balance reporting & corpus diet hygiene.
 export function categorizeTurnRecord(turn) {
-  const calls = [...(Array.isArray(turn?.reason) ? turn.reason : []), ...(Array.isArray(turn?.calls) ? turn.calls : [])]
+  const flatPartCalls = Array.isArray(turn?.partCalls) ? turn.partCalls.flatMap(pc => (Array.isArray(pc) ? pc : [])) : []
+  const calls = [...(Array.isArray(turn?.reason) ? turn.reason : []), ...(Array.isArray(turn?.calls) ? turn.calls : []), ...flatPartCalls]
   const types = calls.map(c => c?.type).filter(Boolean)
   if (types.some(t => t.startsWith('tool.knowledge-'))) return 'knowledge'
   if (types.includes('tool.session-offer-correction') || types.includes('tool.session-apply-correction')) {
