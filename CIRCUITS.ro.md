@@ -30,6 +30,22 @@ Un circuit SOP Lang poate reprezenta o funcție. Când îl folosim într-un plan
 
 **Comparația cu ce știm deja.** Putem compara comportamentul și structura circuitelor obținute cu algoritmii din codul nostru. Dacă le-am folosit și la pregătirea exemplelor, descriem rezultatul ca învățare ghidată. O soluție diferită poate fi la fel de corectă.
 
+### Prima țintă este recuperarea capacităților vsaLLM de astăzi
+
+Pornim de la sarcinile rezolvate de versiunea V6c. Vrem ca noua arhitectură să poată rezolva aceleași clase de cereri folosind proceduri învățate. Păstrăm separat erorile cunoscute ale implementării vechi. Răspunsurile pe care le produce pot conține greșeli.
+
+**Cum pregătim datele pentru fiecare capacitate**
+
+1. **Recuperăm situația.** Păstrăm cererea, istoricul real, starea sesiunii, sursele de cunoștințe și efectul cerut. Verificăm dacă exemplul vechi conține metoda sau doar afișarea unei concluzii deja calculate.
+2. **Facem vizibilă rezolvarea.** În pregătirea datelor urmărim codul care a calculat concluzia, inclusiv calculele ascunse astăzi în unelte sau deducție. Păstrăm ce s-a citit, ce a depins de ce, condițiile deciziilor și rezultatele folosite ulterior. Separăm interpretarea cererii de algoritmul pur. Dacă metoda nu se poate recupera, exemplul poate verifica un rezultat, dar nu inventăm pași intermediari.
+3. **Construim variații care disting deciziile.** Păstrăm relațiile și schimbăm domeniul, datele și formularea. Apoi păstrăm aproape aceeași formulare și schimbăm singura condiție care cere o altă metodă sau o altă legătură. Generăm și cazuri în care este suficientă citirea unui fapt ori lipsește o informație. Verificăm rezultatele printr-o implementare separată, prin relații care trebuie să rămână adevărate sau prin contraexemple. Notăm ce nu putem confirma.
+4. **Învățăm procedurile și alegerea lor.** Din aceste rezolvări învățăm biblioteca. Antrenăm din prima etapă componenta mică `proceduralVSA` să ordoneze metodele utile pentru scopul curent și pentru fiecare subproblemă. La început poate folosi aceeași reprezentare neuronală ca vsaLLM, cu o ieșire proprie pentru căutare. vsaLLM învață pe lista găsită efectiv să aleagă metoda, să lege argumentele, să deschidă subprobleme și să încheie răspunsul.
+5. **Refacem conversația.** Fiecare pas primește rezultatele produse până atunci de noul sistem. La o întrerupere, o corecție sau o alegere greșită folosim starea rezultată efectiv. Nu completăm din vechea implementare o concluzie pe care noul sistem nu a obținut-o.
+
+**Cum poate `proceduralVSA` recunoaște o procedură fără nume dat de noi?** Derivăm o reprezentare din structura circuitului, legăturile dintre intrări și ieșiri, condițiile de aplicare și efectul observat când variem fiecare argument. Învățăm ce relații din cerere și din starea curentă corespund acestor proprietăți. Păstrăm separat proprietățile dovedite și regularitățile observate pe exemple. Metode diferite care pot continua corect același plan rămân alternative valide.
+
+**Cum știm ce am recuperat?** Comparăm cu V6c pe aceleași clase de cereri și aceleași stări inițiale. Urmărim rezultatul cerut, ce s-a schimbat în sesiune și dacă răspunsul poate fi folosit corect la pasul următor. Menținem vizibile separat cazurile fără o procedură învățată, cele în care metoda nu a fost găsită și cele în care modelul a compus greșit metode disponibile. Reproducerea nivelului actual rămâne un obiectiv de demonstrat.
+
 ### Cum prelucrăm codul pe care îl avem
 
 **Memoria pornește goală o singură dată.** La analiza fiecărui program încercăm mai întâi să reconstruim soluția cu procedurile învățate până atunci. Când reușim, obținem un exemplu nou de folosire a lor. Nu avem nevoie de o definiție nouă pentru fiecare rezolvare.
@@ -127,7 +143,7 @@ Costul căutării poate crește foarte mult. De aceea folosim și programe compl
 
 ### Granița dintre limbaj și proceduri
 
-O operație elementară trebuie să poată fi definită independent de problema utilizatorului. Refolosim din jsMiniBrain semantica funcțiilor, a controlului execuției și a circulației valorilor. Nu ascundem un algoritm complet într-o operație a interpretorului, într-o concluzie pregătită în `Deduction` sau într-un apel la o implementare externă. Înaintea extragerii publicăm inventarul operațiilor de bază și îl păstrăm stabil. O procedură descoperită trebuie să poată fi desfăcută până la aceste operații.
+O operație elementară trebuie să poată fi definită independent de problema utilizatorului. Refolosim din jsMiniBrain semantica funcțiilor, a controlului execuției și a circulației valorilor. Nu ascundem un algoritm complet într-o operație a interpretorului, într-o concluzie pregătită în `Deduction` sau într-un apel la o implementare externă. Înaintea extragerii publicăm inventarul operațiilor de bază și îl păstrăm stabil. O procedură descoperită trebuie să poată fi desfăcută până la aceste operații. Dacă o operație veche include un algoritm, îi analizăm implementarea ca material de antrenare. Nu îl reintroducem printr-o traducere specială a numelui operației.
 
 Folosim codul actual pentru generarea problemelor și pentru verificări independente, în afara execuției noului model. Dacă o funcție existentă a fost folosită pentru a produce exemple, marcăm originea lor. Când acestea sunt doar intrări și ieșiri, nu le atribuim o succesiune inventată de apeluri. Când avem execuții, distingem dependențele observate pe acele intrări de comportamentul general al programului. O definiție creată în conversație rămâne locală.
 
@@ -488,9 +504,9 @@ O submulțime poate lăsa resurse libere. Poate fi chiar vidă când există luc
 Comparăm soluții de antrenare din probleme diferite. În exemplu avem o căutare între stări. Într-o altă problemă poate apărea aceeași structură de căutare, cu alte reguli de trecere între stări.
 
 1. Normalizăm numele locale și păstrăm ordinea operanzilor, legăturile și efectele. Indexăm fragmentele după structură pentru a evita comparațiile între toate perechile de programe.
-2. Căutăm mai întâi potriviri cu structura și comportamentul procedurilor deja învățate. Comparăm fragmentele rămase și combinațiile de apeluri care se repetă. Păstrăm structura comună și transformăm diferențele compatibile în parametri. Dacă diferența este un calcul complet, parametrul poate fi el însuși o funcție. Dacă aceeași valoare apare în două locuri legate, păstrăm dependența.
+2. Căutăm mai întâi potriviri cu structura și comportamentul procedurilor deja învățate. Păstrăm graful original și descompunerile alternative verificate, inclusiv când unele fragmente se suprapun. Comparăm fragmentele rămase și combinațiile de apeluri care se repetă. Păstrăm structura comună și transformăm diferențele compatibile în parametri. Dacă diferența este un calcul complet, parametrul poate fi el însuși o funcție. Dacă aceeași valoare apare în două locuri legate, păstrăm dependența.
 3. Un rezultat posibil este `cautăMinim(stareInițială, scop, alternative, tranziție, cost)`. Regula care verifică disponibilitatea oamenilor aparține exemplului de planificare. Căutarea poate fi reutilizată în alte domenii dacă sunt respectate condițiile ei de aplicare.
-4. Înlocuim fragmentele din programele inițiale cu apeluri ale funcției candidate. Păstrăm o abstracție dacă reduce descrierea întregii colecții, inclusiv definiția și argumentele, dacă păstrează comportamentul și dacă poate fi folosită pe alte probleme. Verificăm separat dacă modelului îi este mai ușor să o aleagă. O bibliotecă mare cu funcții aproape identice poate înrăutăți alegerea. Verificăm dacă delimitările propuse corespund și subproblemelor întâlnite în cereri. Frecvența în cod nu stabilește singură ce merită învățat.
+4. Înlocuim fragmentele din programele inițiale cu apeluri ale funcției candidate. Păstrăm o abstracție dacă reduce descrierea întregii colecții, inclusiv definiția și argumentele, dacă păstrează comportamentul și dacă poate fi folosită pe alte probleme. La compunere urmărim ce condiții ale apelurilor interne au fost deja satisfăcute pe fiecare ramură și ce trebuie cerut încă apelantului. O condiție nedemonstrată rămâne explicită. Verificăm separat dacă modelului îi este mai ușor să o aleagă. O bibliotecă mare cu funcții aproape identice poate înrăutăți alegerea. Verificăm dacă delimitările propuse corespund și subproblemelor întâlnite în cereri. Frecvența în cod nu stabilește singură ce merită învățat.
 
 Derivăm biblioteca doar din antrenare. Când generăm etichete pentru o familie, verificăm și cazul în care biblioteca a fost construită fără acea familie. Altfel am putea învăța doar să recuperăm o soluție pe care tocmai am pus-o acolo.
 
