@@ -1,10 +1,16 @@
 // No raw language, supervision or case identifiers outside the reader.
 // All content decisions on this path belong to one of the three fitted models.
+import {solveComposed} from './composition.mjs'
 import {frame, intentChoices, recallChoices, responseChoices} from './dialogue-choices.mjs'
 import {linkMentions} from './mention-choices.mjs'
 import {ground} from './relation-grounding.mjs'
 import {choose} from './choice-memory.mjs'
 import {derive,goalView,solveArithmetic} from './specialists.mjs'
+
+export function solveGoal(procedural, goal) {
+  return procedural.provenance.mode === 'composition' ?
+    solveComposed(procedural,goal) : solveArithmetic(procedural,goal)
+}
 
 export function composeGoal(readings) {
   const chunks = [], words = []
@@ -40,7 +46,7 @@ export function dialogueSession({reader,conversation,deduction,procedural,identi
       if (action === 'solve' || action === 'solveHistory') {
         const readings = action === 'solve' ? [current] : [...history.map(t=>t.reading),current]
         const goal = composeGoal(readings)
-        const result = solveArithmetic(procedural,goal)
+        const result = solveGoal(procedural,goal)
         trace.goal = {origin:'vsaLLM',scope:action,amounts:goal.amounts}
         trace.solution = {origin:'proceduralVSA',...result}
         evidence.value = result.result
