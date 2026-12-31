@@ -29,6 +29,7 @@ import {
   LEADING_ART,
   PREPOSITIONS,
   FIRST_PERSON,
+  MODALS,
   SECOND_PERSON,
   WH_WORDS,
   ANAPHOR_WORDS,
@@ -1212,7 +1213,7 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
   }
 
   const out = []
-  const pushBookingSlot = (field, category, value, unit = '', pq = null) => {
+  const pushBookingSlot = (source, field, category, value, unit = '', pq = null) => {
     const cleanV = String(value ?? '').trim().replace(/[.,;!?]+$/g, '').trim()
     if (!cleanV) return
     if (out.some(x => x.field === field && lower(x.value) === lower(cleanV))) return
@@ -1240,7 +1241,11 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
       origin: 'told',
       source: 'reading.candidate',
       candidate: true,
-      isBookingSlot: true
+      isBookingSlot: true,
+      // Keep Reading provenance on the candidate payload for Execution, outside the model's slots.
+      sourceSentIdx: source?.sentIdx ?? (proj.sentences.length === 1 ? proj.sentences[0].sentIdx : null),
+      sourceChunkId: source?.chunkId ?? null,
+      sourceTokenIndex: source?.tokenIndex ?? null
     })
   }
 
@@ -1262,7 +1267,7 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
     }
     return 'time'
   }
-  const recordClock = (clk, rawSpan = '', tokPos = 0) => {
+  const recordClock = (source, clk, rawSpan = '', tokPos = 0) => {
     if (!clk) return
     const slot = classifyClockSlotNear(tokPos)
     const cleanSpan = String(rawSpan ?? '')
@@ -1272,25 +1277,25 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
       .replace(/[.,;!?]+$/g, '')
       .trim()
     const val = clk.spoken ? clk.rawSpoken : clk.formatted || cleanSpan
-    pushBookingSlot(slot, 'time', val, 'clock')
-    if (slot !== 'time') pushBookingSlot('time', 'time', val, 'clock')
+    pushBookingSlot(source, slot, 'time', val, 'clock')
+    if (slot !== 'time') pushBookingSlot(source, 'time', 'time', val, 'clock')
   }
   if (standaloneSent?.standaloneClock) {
-    recordClock(standaloneSent.standaloneClock, standaloneSent.standaloneClockSpan, 0)
+    recordClock(standaloneSent, standaloneSent.standaloneClock, standaloneSent.standaloneClockSpan, 0)
   }
   for (const cEntry of proj.clocks) {
-    recordClock(cEntry.clock, cEntry.spanText, cEntry.tokenIndex ?? 0)
+    recordClock(cEntry, cEntry.clock, cEntry.spanText, cEntry.tokenIndex ?? 0)
   }
   for (const cl of clauses) {
     for (const comp of cl.complements ?? []) {
       const clk = parseClockTime(comp.expandedText || comp.text) || parseClockTime(comp.text)
-      if (clk) recordClock(clk, comp.expandedText || comp.text, comp.tokenPos ?? 0)
+      if (clk) recordClock({sentIdx: cl.sentIdx, chunkId: comp.chunkId}, clk, comp.expandedText || comp.text, comp.tokenPos ?? 0)
     }
   }
 
   // 2. Party size (`party_size`) from closed-class `partySelfQuantity` + `proj.numbers` (`person_or_group` / `seat_or_ticket`) + `for/of <N>` PPs
   if (proj.partySelfQuantity === 1) {
-    pushBookingSlot('party_size', 'quantity', '1', 'people')
+    pushBookingSlot(null, 'party_size', 'quantity', '1', 'people')
   }
   for (const n of proj.numbers) {
     if (n.isRate || n.isPercent || n.isFraction) continue
@@ -1300,14 +1305,14 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
         ((await kb?.isKindOf?.(n.countNoun, 'person_or_group')) ||
           (await kb?.isKindOf?.(n.countNoun, 'seat_or_ticket'))))
     ) {
-      pushBookingSlot('party_size', 'quantity', String(n.value), 'people')
+      pushBookingSlot(n, 'party_size', 'quantity', String(n.value), 'people')
     }
   }
   for (const m of proj.nominalMentions) {
     if (m.marker === 'for' || m.marker === 'of') {
       const bareN = parseNumberToken(m.cleanText.toLowerCase())
       if (bareN !== null && Number.isInteger(bareN) && bareN >= 1 && bareN <= 40) {
-        pushBookingSlot('party_size', 'quantity', String(bareN), 'people')
+        pushBookingSlot(m, 'party_size', 'quantity', String(bareN), 'people')
       }
     }
   }
@@ -1315,7 +1320,7 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
     if (cl.verbLemma === 'be' && cl.subjectNP?.isFirstPerson && cl.complements?.length === 1 && !cl.complements[0].marker) {
       const bareN = parseNumberToken(cl.complements[0].text.toLowerCase())
       if (bareN !== null && Number.isInteger(bareN) && bareN >= 1 && bareN <= 40) {
-        pushBookingSlot('party_size', 'quantity', String(bareN), 'people')
+        pushBookingSlot({sentIdx: cl.sentIdx, chunkId: cl.complements[0].chunkId}, 'party_size', 'quantity', String(bareN), 'people')
       }
     }
   }
@@ -1324,9 +1329,9 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
   for (const n of proj.numbers) {
     if (n.unit === 'night') {
       const pq = parseQuantityPhrase(`${n.value} nights`)
-      pushBookingSlot('stay', 'duration', String(n.value), 'night', pq)
+      pushBookingSlot(n, 'stay', 'duration', String(n.value), 'night', pq)
     } else if (n.countNoun === 'star') {
-      pushBookingSlot('stars', 'preference', String(n.value), 'star')
+      pushBookingSlot(n, 'stars', 'preference', String(n.value), 'star')
     }
   }
 
@@ -1341,7 +1346,7 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
             : m.negatedNear && baseTier === 'cheap'
               ? 'expensive'
               : baseTier
-        pushBookingSlot('price_range', 'preference', effTier, '')
+        pushBookingSlot(m, 'price_range', 'preference', effTier, '')
       }
     }
   }
@@ -1351,13 +1356,13 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
     const cleanLow = m.cleanText.toLowerCase()
     const parts = m.cleanText.split(/\s+/).filter(Boolean)
     if (await kb?.isCycleMember?.(cleanLow, 'week')) {
-      pushBookingSlot('day', 'day', m.cleanText, '')
+      pushBookingSlot(m, 'day', 'day', m.cleanText, '')
     } else if (parts.length === 2 && (await kb?.isCycleMember?.(parts[0].toLowerCase(), 'year')) && /^\d{1,2}(?:st|nd|rd|th)?$/i.test(parts[1])) {
-      pushBookingSlot('day', 'day', m.cleanText, '')
+      pushBookingSlot(m, 'day', 'day', m.cleanText, '')
     } else if (/^\d{1,2}(?:st|nd|rd|th)$/i.test(parts[0]) && m.ofText && (await kb?.isCycleMember?.(m.ofText.toLowerCase(), 'year'))) {
-      pushBookingSlot('day', 'day', `${parts[0]} of ${m.ofText}`, '')
+      pushBookingSlot(m, 'day', 'day', `${parts[0]} of ${m.ofText}`, '')
     } else if (m.marker === 'on' && /^\d{1,2}(?:st|nd|rd|th)$/i.test(m.cleanText)) {
-      pushBookingSlot('day', 'day', m.cleanText, '')
+      pushBookingSlot(m, 'day', 'day', m.cleanText, '')
     }
   }
 
@@ -1381,7 +1386,7 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
         }
         const ant = kb?.antonymsOf ? await kb.antonymsOf(pmLow) : null
         if (ant?.antonyms?.includes('bad') || ant?.antonyms?.includes('old')) continue
-        pushBookingSlot('cuisine', 'preference', pm, '')
+        pushBookingSlot(m, 'cuisine', 'preference', pm, '')
         pushedMod = true
       }
       if (pushedMod) continue
@@ -1392,7 +1397,7 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
         if (!isCompassArea(pm) && (await kb?.isDemonymOrOrigin?.(pm))) demMod.push(pm)
       }
       if (demMod.length) {
-        for (const dm of demMod) pushBookingSlot('cuisine', 'preference', dm, '')
+        for (const dm of demMod) pushBookingSlot(m, 'cuisine', 'preference', dm, '')
         continue
       }
     }
@@ -1404,7 +1409,7 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
       (await isVenueOrTransport(m.headLow)) &&
       (/^[A-Z]/.test(m.headWord) || m.preModifiers.length >= 1)
     ) {
-      pushBookingSlot('cuisine', 'preference', m.headLow, '')
+      pushBookingSlot(m, 'cuisine', 'preference', m.headLow, '')
       continue
     }
     if (
@@ -1413,7 +1418,7 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
       !(await kb?.classifyPriceTier?.(m.cleanText)) &&
       (await kb?.isDemonymOrOrigin?.(m.cleanText))
     ) {
-      pushBookingSlot('cuisine', 'preference', m.cleanText, '')
+      pushBookingSlot(m, 'cuisine', 'preference', m.cleanText, '')
     }
   }
 
@@ -1425,11 +1430,11 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
     if ((await kb?.isCycleMember?.(firstLow)) || CLOSED_CLASS_WORDS.has(m.cleanText.toLowerCase())) continue
 
     if (m.marker === 'from' && m.isProper) {
-      pushBookingSlot('departure', 'place', m.cleanText, '')
+      pushBookingSlot(m, 'departure', 'place', m.cleanText, '')
       continue
     }
     if (m.marker === 'to' && m.prevWordBeforeMarker !== 'close' && m.isProper) {
-      pushBookingSlot('destination', 'place', m.cleanText, '')
+      pushBookingSlot(m, 'destination', 'place', m.cleanText, '')
       continue
     }
 
@@ -1444,7 +1449,7 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
 
     if (compMod && !(await kb?.isDemonymOrOrigin?.(m.cleanText))) {
       const lowComp = compMod.toLowerCase()
-      pushBookingSlot('location', 'place', lowComp === 'center' ? 'centre' : lowComp, '')
+      pushBookingSlot(m, 'location', 'place', lowComp === 'center' ? 'centre' : lowComp, '')
       continue
     }
     const sem = kb?.classifyValueSemantics
@@ -1458,7 +1463,7 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
     ) {
       const plRes = !m.isProper && sem?.category !== 'place' && m.tokenCount === 1 ? await kb?.find?.(firstLow, 'knowledge.places') : null
       if (sem?.category === 'place' || m.isProper || (m.prevWordBeforeMarker === 'close' && m.marker === 'to') || plRes?.status === 'found') {
-        pushBookingSlot('location', 'place', m.cleanText, '')
+        pushBookingSlot(m, 'location', 'place', m.cleanText, '')
       }
     }
   }
@@ -1719,6 +1724,8 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
         quantifier: 'all',
         origin: 'told',
         source: 'reading.candidate',
+        sourceSentIdx: cl.sentIdx ?? 0,
+        sourceChunkId: comp.chunkId,
         candidate: true
       })
     }
@@ -1746,48 +1753,113 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
   return candidates
 }
 
+// Review 20 §2. A model-selected booking candidate or role is a hint, never permission
+// to store a question. Follow the value's syntactic-chunk attachment (including nested
+// PPs) to its own verb. Never borrow a request or assertion from a different clause.
+function questionWriteEvidence({proj, reading, fact, value, role, field, openQuestion}) {
+  const chunks = reading.flatMap(row => row.chunks ?? [])
+  const byId = new Map(chunks.map(c => [c.id, c]))
+  const mentions = proj.nominalMentions.filter(m => {
+    if (fact?.sourceSentIdx != null && m.sentIdx !== fact.sourceSentIdx) return false
+    if (fact?.sourceChunkId) return m.chunkId === fact.sourceChunkId
+    const quantifier = byId.get(m.chunkId)?.meta?.quantifier
+    return lower(m.cleanText) === lower(value) || lower(m.text) === lower(value) ||
+      (quantifier != null && String(quantifier) === value)
+  })
+  const mention = mentions.length === 1 ? mentions[0] : null
+  const sentIdx = fact?.sourceSentIdx ?? mention?.sentIdx
+  const sent = proj.sentences.find(s => s.sentIdx === sentIdx)
+  const chunkId = fact?.sourceChunkId ?? mention?.chunkId
+  let head = byId.get(chunkId)
+  const seen = new Set()
+  while (head && head.kind !== 'verb' && !seen.has(head.id)) {
+    seen.add(head.id)
+    head = byId.get(head.verb)
+  }
+  const clause = head?.kind === 'verb'
+    ? sent?.clauses.find(c => c.verbId === head.id)
+    : sent?.clauses.length === 1 ? sent.clauses[0] : null
+  const source = {
+    sentIdx: sentIdx ?? null,
+    chunkId: chunkId ?? null,
+    tokenIndex: fact?.sourceTokenIndex ?? null,
+    verbId: clause?.verbId ?? null,
+    isBookingSlot: Boolean(fact?.isBookingSlot)
+  }
+  const accept = evidence => ({...source, evidence, allowed: true})
+  const reject = evidence => ({...source, evidence, allowed: false})
+  if (!sent || (!clause && sent.clauses.length)) return reject('unresolved-value-clause')
+  if (clause?.negated || clause?.complements.some(c => c.chunkId === chunkId && c.negated)) {
+    return reject('negated-value-clause')
+  }
+
+  const booking = fact?.isBookingSlot || lower(role) === 'booking'
+  const explicitRole = role && !['visitor', 'user', 'assistant'].includes(lower(role))
+  if (!sent.isQuestion && !clause?.isQuestion && clause?.form !== 'interrogative') {
+    // Keep Review 18's protection against converting a visitor's word problem into personal facts.
+    if (booking || explicitRole || openQuestion || proj.startsHedgedDeclarative) return accept('declaration')
+    return reject('question-part-without-explicit-role')
+  }
+
+  if (
+    !sent.isWhQuestion && openQuestion && clause?.isFragment &&
+    (!openQuestion.field || areFieldsCompatibleForRecall(openQuestion.field, field))
+  ) {
+    return accept('answer-to-open-question')
+  }
+  if (!sent.isWhQuestion && proj.startsHedgedDeclarative && sent === proj.sentences[0] && explicitRole) {
+    return accept('hedged-declaration')
+  }
+  if (booking) {
+    if (!clause?.verbId && (sent.prospectivePhrases.length || sent.hasInstead)) {
+      return accept('booking-proposal')
+    }
+    const subject = clause?.subjectNP
+    const attached = clause?.verbId ? chunks.filter(c => c.verb === clause.verbId) : []
+    const wh = proj.nominalMentions.filter(m => m.sentIdx === sentIdx && m.isWh)
+    const asksForInformation = sent.isWhQuestion &&
+      (!wh.length || wh.some(m => attached.some(c => c.id === m.chunkId)))
+    const modal = attached.some(c => c.kind === 'auxiliary' && MODALS.has(lower(c.text)))
+    const directedRequest = modal && (subject?.isFirstPerson || subject?.isSecondPerson)
+    const politeRequest = sent.hasPlease && (!subject || subject.isSecondPerson) &&
+      attached.some(c => c.kind === 'discourse')
+    if (!asksForInformation && (directedRequest || politeRequest)) {
+      return accept('booking-request')
+    }
+  }
+  return reject('interrogative-value-clause')
+}
+
 export async function executeSessionRemember(
   call,
   {sessionState, workingMemory = null, wireById = null, resolveWireText, turnIndex = 0, reading = [], kb = null}
 ) {
-  // Guard against storing interrogative clauses ("How many tortoises do I keep?" must NEVER overwrite "two tortoises")!
-  // Opus Review 18 §3.3: Also guard multi-sentence parts that end in a question ("I own a bassoon... How many musical instruments do I own?")
-  // unless responding to an open assistant question.
-  const selectedWmFactEarly =
-    resolveSelectedWmFact(call.args?.value, workingMemory, wireById) ??
-    resolveSelectedWmFact(call.args?.role, workingMemory, wireById)
-  // Opus Review 18 §3.3: Block storing visitor `quantity`/`hobby`/list items inside a question-ending message
-  // (e.g. `"I own a bassoon, two oboes, a harp and three lutes. How many musical instruments do I own?"`),
-  // while still permitting booking slot updates, hedged declarative corrections, and explicit 3rd-person role facts
-  // (`"My aunt Greta is a nurse. What is Greta's job?"`)!
-  const hasExplicitThirdPersonRole =
-    Boolean(call.args?.role && call.args.role !== 'arg.none') &&
-    !['visitor', 'user', 'assistant'].includes(String(resolveWireText(call.args?.role) || '').toLowerCase())
-  if (
-    Array.isArray(reading) &&
-    reading.length > 0 &&
-    !selectedWmFactEarly?.isBookingSlot &&
-    !hasExplicitThirdPersonRole
-  ) {
-    const projGuard = projectPartReading(reading)
-    if (
-      isInterrogativePartReading(reading) ||
-      (projGuard.isQuestion && !projGuard.startsHedgedDeclarative && !sessionState?.openQuestion)
-    ) {
-      return {
-        status: 'rejected',
-        reason: 'interrogative-clause-cannot-be-stored',
-        origin: 'tool.session-remember'
-      }
-    }
-  }
   const subjectHint = strip(call.args?.subject ?? 'party.user', 'party.') || 'user'
   const fieldHint = strip(call.args?.field ?? '', 'field.')
-
-  // Direct `@wm.f*` / `@wm.fact*` resolution when the policy selects a prepared `wm.fact` wire!
   const selectedWmFact =
     resolveSelectedWmFact(call.args?.value, workingMemory, wireById) ??
     resolveSelectedWmFact(call.args?.role, workingMemory, wireById)
+  const proj = Array.isArray(reading) && reading.length ? projectPartReading(reading) : null
+  let guardDiagnostic
+  if (proj?.isQuestion) {
+    const value = selectedWmFact?.value ?? resolveWireText(call.args?.value)
+    const role = selectedWmFact?.role ?? (call.args?.role && call.args.role !== 'arg.none' ? resolveWireText(call.args.role) : '')
+    const field = selectedWmFact?.field || fieldHint
+    guardDiagnostic = questionWriteEvidence({
+      proj, reading, fact: selectedWmFact, value, role, field, openQuestion: sessionState?.openQuestion
+    })
+    if (!guardDiagnostic.allowed) {
+      return {
+        status: 'rejected',
+        reason: 'interrogative-clause-cannot-be-stored',
+        origin: 'tool.session-remember',
+        guardrailBlocked: true,
+        guardDiagnostic,
+        originalHints: {subject: subjectHint, field: fieldHint, role, value},
+        ...(selectedWmFact?.id ? {selectedRef: selectedWmFact.id} : {})
+      }
+    }
+  }
 
   let resolved
   if (selectedWmFact && selectedWmFact.value) {
@@ -2025,7 +2097,6 @@ export async function executeSessionRemember(
     previousValue: previous ? previous.value : null
   }
 
-  const proj = Array.isArray(reading) && reading.length ? projectPartReading(reading) : null
   const committedStorySentences = proj
     ? proj.sentences.filter(s => !s.isQuestion && !s.isEntityDeclaration && !(s.negatedSpatialEdges?.length > 0))
     : []
@@ -2038,6 +2109,7 @@ export async function executeSessionRemember(
     updated,
     previousValue: previous ? previous.value : null,
     committedFact: factRecord,
+    ...(guardDiagnostic ? {guardDiagnostic} : {}),
     ...(committedStorySentences.length ? {committedStorySentences} : {}),
     ...(selectedWmFact?.id ? {selectedRef: selectedWmFact.id} : {}),
     ...(retractedPremiseIds.length ? {retractedPremiseIds} : {}),

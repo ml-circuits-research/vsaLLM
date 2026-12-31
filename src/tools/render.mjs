@@ -236,11 +236,10 @@ export function executeReasonRender(call, {reasonState, workingMemory, resolveWi
     if (fact) {
       // Opus Review 18 §2.3: Never leak a booking slot (`Booking: <name>`) from a `reason-render` turn!
       if (fact.role === 'booking' || fact.isBookingSlot || String(fact.subject ?? '').toLowerCase() === 'booking') {
-        const altConc = (workingMemory?.conclusions ?? []).find(Boolean)
-        if (altConc) return renderWorkingMemoryConclusion(altConc, format, focus)
         return {
           status: 'rejected',
           reason: 'booking-fact-not-renderable-by-reason-render',
+          selectedRef: targetId,
           origin: 'tool.reason-render'
         }
       }
