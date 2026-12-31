@@ -582,8 +582,34 @@ async function findInheritedUnitInClauses(clauses, targetClause, kb) {
   return null
 }
 
-// Resolve `(subject, owner/role, aliases, field, semanticCategory, value, deltaInfo, targetMatch, resolutions)`
-// using `soplang-nlu` syntactic clause + `knowledgeBase` + unified `sessionState` within Review 79 & 81 rules!
+// Classify the relation expressed by the clause, not just the type of its value.
+// A proper name may also occur in a geographic, calendar or occupation catalog.
+// Candidate construction and literal execution must use the same evidence.
+async function complementSemantics({kb, proj, clause, subject, comp, value, modifier}) {
+  const nominal = comp && proj.nominalMentions.find(m =>
+    m.sentIdx === clause.sentIdx && m.chunkId === comp.chunkId)
+  const participant = clause.subjectNP?.isFirstPerson || clause.subjectNP?.isSecondPerson
+  const bareIdentity = participant && !subject.attributeField &&
+    clause.predicate?.kind === 'copular' && !clause.negated &&
+    comp?.kind === 'nominal' && !comp.marker && !comp.negated &&
+    nominal?.isProper && nominal.text === nominal.cleanText && nominal.text === value &&
+    !comp.possessorTokens?.length && !comp.ofTokens?.length && !comp.trailingModifier
+  if (subject.attributeField === 'name' || bareIdentity) {
+    return {field: 'name', category: 'name', compatibleFields: ['name'], normalizedValue: value,
+      evidence: bareIdentity ? 'syntactic-participant-identity' : 'syntactic-attribute-head'}
+  }
+  if (!kb?.classifyValueSemantics) {
+    return {category: 'other', field: subject.attributeField || null, unit: '', normalizedValue: value}
+  }
+  return kb.classifyValueSemantics(value, {
+    marker: comp?.marker ?? '',
+    verbLemma: clause.verbLemma,
+    trailingModifier: modifier,
+    subjectHead: subject.attributeField || clause.subjectNP?.rawTokens?.at(-1) || '',
+    chunkKind: comp?.kind ?? ''
+  })
+}
+
 async function resolveSyntacticToldFact({
   subjectHint,
   fieldHint,
@@ -725,15 +751,8 @@ async function resolveSyntacticToldFact({
       .filter(c => c !== valueComp && c.marker && ['for', 'by', 'as'].includes(c.marker))
       .map(c => `${c.marker} ${c.text}`.trim())
       .join(' ')
-  const sem = kb?.classifyValueSemantics
-    ? await kb.classifyValueSemantics(resolvedValue, {
-        marker: valueComp?.marker ?? '',
-        verbLemma: clause.verbLemma,
-        trailingModifier: siblingLivelihoodMod,
-        subjectHead: subjInfo.attributeField || clause.subjectNP?.rawTokens?.at(-1) || '',
-        chunkKind: valueComp?.kind ?? ''
-      })
-    : {category: 'other', field: null, compatibleFields: []}
+  const sem = await complementSemantics({kb, proj: projectPartReading(reading), clause,
+    subject: subjInfo, comp: valueComp, value: resolvedValue, modifier: siblingLivelihoodMod})
 
   if (
     ['work', 'day', 'time', 'place', 'pet', 'preference', 'hobby'].includes(sem.category) &&
@@ -917,7 +936,8 @@ async function resolveSyntacticToldFact({
     if (!resolvedField || !allowed.has(resolvedField)) {
       const nextField = sem.field || [...allowed][0] || resolvedField
       if (nextField && nextField !== resolvedField) {
-        resolutions.push({slot: 'field', from: resolvedField, to: nextField, evidence: `strong:kb-value-semantics-${sem.category}`})
+        resolutions.push({slot: 'field', from: resolvedField, to: nextField, evidence:
+          sem.evidence ? 'strong:' + sem.evidence : `strong:kb-value-semantics-${sem.category}`})
         resolvedField = nextField
       }
     }
@@ -1561,7 +1581,6 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
         }
       }
 
-      const subjHead = subjInfo.attributeField || cl.subjectNP?.rawTokens?.at(-1) || ''
       const siblingMod =
         comp.trailingModifier ||
         (qualifierPP ? `${qualifierPP.marker} ${qualifierPP.text}`.trim() : '') ||
@@ -1569,15 +1588,8 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
           .filter(c => c !== comp && c.marker && ['for', 'by', 'as'].includes(c.marker))
           .map(c => `${c.marker} ${c.text}`.trim())
           .join(' ')
-      const sem = kb?.classifyValueSemantics
-        ? await kb.classifyValueSemantics(valText, {
-            marker: comp.marker ?? '',
-            verbLemma: cl.verbLemma,
-            trailingModifier: siblingMod,
-            subjectHead: subjHead,
-            chunkKind: comp.kind ?? ''
-          })
-        : {category: 'other', field: subjInfo.attributeField || null, unit: '', normalizedValue: valText}
+      const sem = await complementSemantics({kb, proj, clause: cl, subject: subjInfo,
+        comp, value: valText, modifier: siblingMod})
 
       let field = subjInfo.attributeField || sem.field || ''
       let category = sem.category && sem.category !== 'other' ? sem.category : inheritedCategory || FIELD_TO_CATEGORY[field] || ''
