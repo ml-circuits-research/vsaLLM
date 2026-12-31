@@ -74,12 +74,7 @@ const kb = {
     assert.equal(source, 'knowledge.places')
     return {status: 'found', records: [record]}
   },
-  get(batch, field, direction) {
-    assert.equal(batch.query, 'North Bay')
-    assert.equal(field, 'kb.country')
-    assert.equal(direction, 'direction.out')
-    return {status: 'found', citations: ['fixture'], values: ['Canada']}
-  }
+  get() { throw Error('The legacy renderer must not choose the source') }
 }
 
 test('only the selected query and schema reach execution and evidence names the exact record', async () => {
@@ -95,8 +90,11 @@ test('a lookup cannot replace ambiguous, degraded or unsupported results', async
   for (const [reason, change] of [
     ['degraded', {find: async () => ({status: 'found', records: [record], degraded: true})}],
     ['pending', {find: async () => ({status: 'pending'})}],
-    ['non-unique-value', {get: () => ({status: 'found', citations: ['fixture'], values: ['A','B']})}],
-    ['uncited-field', {get: () => ({status: 'found', values: ['Canada']})}],
+    ['non-unique-value', {find: async () => ({status:'found',records:[
+      record,{...record,id:'k.example.2',fields:{...record.fields,country:'Different'}}]})}],
+    ['non-unique-value', {find: async () => ({status:'found',records:[
+      {...record,fields:{...record.fields,country:['A','B']}}]})}],
+    ['uncited-field', {find: async () => ({status:'found',records:[{...record,source:null}]})}],
     ['no-direct-slot', {find: async () => ({status: 'found', records: [
       {...record, fields: {name: 'North Bay', note: 'Canada'}}]})}]
   ]) {
@@ -105,6 +103,15 @@ test('a lookup cannot replace ambiguous, degraded or unsupported results', async
     assert.equal(result.value, null)
     assert.equal(result.evidenceId, null)
   }
+})
+
+test('matching sources retain separate evidence without multiplying answers', async () => {
+  const other={...record,id:'k.example.2',source:'other'}
+  const result=await lookup(positive,library,current,{...kb,
+    find:async()=>({status:'found',records:[other,record]})})
+  assert.equal(result.value,'Canada')
+  assert.deepEqual(result.trace.citations,['other','fixture'])
+  assert.deepEqual(result.trace.projections.map(e=>e.id),[other.id,record.id])
 })
 
 test('a find-only prediction cannot read a field even when the record exists', async () => {

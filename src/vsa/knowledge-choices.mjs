@@ -80,18 +80,29 @@ export async function lookup(model, library, current, kb) {
   if (hit.degraded) return empty('degraded')
   if (hit.status !== 'found') return empty(hit.status)
   if (!field) return empty('find-only')
-  const result = kb.get({...hit, query, source}, field, direction)
-  trace.fieldStatus = result.status
-  trace.citations = result.citations ?? []
-  if (result.status !== 'found' || !trace.citations.length) return empty('uncited-field')
-  if (result.values?.length !== 1) return empty('non-unique-value')
-  const value = String(result.values[0]).trim()
-  // A formatted reply or a different field containing the same text does
-  // not certify this attribution. Require the exact selected source slot.
-  const evidence = hit.records.find(r => r.id.startsWith('k.') && r.source && value &&
-    [r.fields.name, r.fields.word].some(v => typeof v === 'string' && v.toLowerCase() === query.toLowerCase()) &&
-    [r.fields[slot]].flat().some(v => v != null && String(v).trim() === value))
-  if (!evidence) return empty('no-direct-slot')
-  trace.evidence = {id: evidence.id, source: evidence.source, slot}
+  // The historical answer renderer could prefer a record type or supplement
+  // the result from a different catalog. Read only the requested typed slot,
+  // preserving every direct source and every conflict before any rendering.
+  if (direction !== 'direction.out' || !slot) return empty('unsupported-projection')
+  const projections = []
+  for (const r of hit.records) {
+    if (!r.id?.startsWith('k.') || !r.fields || !Object.hasOwn(r.fields,slot)) continue
+    const matches = [r.fields.name,r.fields.word].some(v =>
+      typeof v==='string' && v.toLowerCase()===query.toLowerCase())
+    if (!matches) continue
+    for (const raw of [r.fields[slot]].flat()) {
+      if (raw==null || typeof raw==='object' || !String(raw).trim()) continue
+      projections.push({id:r.id,source:r.source,slot,value:String(raw).trim()})
+    }
+  }
+  trace.projections=projections
+  if (!projections.length) return empty('no-direct-slot')
+  if (projections.some(e=>!e.source)) return empty('uncited-field')
+  if (new Set(projections.map(p=>p.value)).size!==1) return empty('non-unique-value')
+  const [evidence]=projections
+  const {value}=evidence
+  trace.fieldStatus='found'
+  trace.citations=[...new Set(projections.map(p=>p.source))]
+  trace.evidence = {id:evidence.id,source:evidence.source,slot}
   return {value, evidenceId: evidence.id, trace}
 }
