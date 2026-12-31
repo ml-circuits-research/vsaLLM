@@ -1,0 +1,71 @@
+# One policy for conversation and executable SOP Lang solutions
+
+Owner direction, 31 December 2026. This is a research plan. The published V6c has no program construction tools. Separate jsMiniBrain model development ends here. The old branch and published artifacts remain historical controls. JavaScript export is outside the critical path.
+
+## What should transfer
+
+A follow-up can preserve an operation and change one argument, preserve arguments and change the operation, or change a persistent fact. “And yours?” after a question about a name changes the subject. “And at 12?” after a calculation changes a parameter. “Remember 12 as my new limit” requires a separate, intentional session write. Train on these distinctions across domains. Measure whether joint training improves both directions over matched single-domain controls.
+
+Keep the [six-step loop](COGNITIVE-ARCHITECTURE.md). Reading uses soplang-nlu. Retrieval and Deduction expose grounded candidates from sessionState, history and knowledgeBase. The single vsaLLM Decision policy selects every call, reference, retry, clarification, response and STOP. Execution returns typed outcomes. Update commits authorized effects. No keyword routing, hidden subplanner, automatic repair, independent coding policy, answer lookup or hidden-test feedback.
+
+## 1. Can the policy see the distinction?
+
+Write each family as initial state, request, required effects, forbidden effects and a follow-up that reveals the resulting state. Record selected references, original hints, actual outcomes and response evidence. Compare the tensors **seen by Decision** in training replay and the page path, including candidate order and truncation. Check both differing meanings with similar words and equivalent meanings with different wording.
+
+| Family | Controlled change | Expected effect |
+| --- | --- | --- |
+| Participant binding | Reverse who names whom, keep the value. Vary whether that value also occurs as a place. | Only the selected subject's relevant field changes. A session alias coexists with the assistant's product identity. |
+| Force of the utterance | Report, ask, compare, quote, propose, accept or decline the same content. | Reads never write. Proposals bind participants and content. Acceptance refers to the right offer. |
+| Negation and revision | Move negation between two claims, vary the prior value and alternate proofs. | Invalidate only the contested fact and conclusions that lose their last support. |
+| Multiple goals | Vary message boundaries, clause order and irrelevant material. | Each selected effect has its own provenance. Report omissions, duplicate writes and unrelated actions separately. |
+| Follow-up and repair | Reuse the same short utterance after different prior questions, including a failed answer. | Preserve relevant arguments and replace the changed one. Reopen an unanswered request or ask for a missing argument when needed. |
+| Computation | Change one operand, order, quantifier, grouping key, comparison, or aggregation. | Bind the new value at the correct position. A trial run alone cannot change a saved preference. |
+
+The old coding input could merge (10,4)→6 and (11,3)→8 with (2,4)→6 and (3,5)→8 under an identical prompt. Preserve each public example's identity, ordered typed inputs, output and source. Test sensitivity to swapping only arguments and to varying only an output. Hide evaluation answers, hidden examples and labels entirely. A few examples can fit multiple rules. Include disambiguating instructions and genuinely ambiguous cases.
+
+## 2. Can the available tools express the intended effect?
+
+- Verify `session-remember`, `session-recall`, `session-offer-correction`, `session-apply-correction`, `dialog-say` and `reason-render` by replaying reference actions outside model scoring. Check read-only equality and the subject of a pending offer first. Extend a contract only when an effect is missing. A single selected assertion cannot authorize other clauses.
+- Test explicit source references and action outcomes before adding prediction heads. `src/cognitive/loop.mjs` constructs workingMemory per part. Expose newly created typed results to later choices in that same part. Keep stable references to claims, participants, open issues and versions of results. A failed action must remain distinguishable from a fulfilled goal. Do not calculate an intention checklist from text in the runtime.
+- If calibrated data still leaves omissions, compare the current decoder with learned source selection and auxiliary prediction of remaining effects from the executed prefix. Allow repeated selection of a fragment, links across fragments and spans with no action. Only training gets reference coverage. Measure early STOP separately from wrong references and exhausted limits.
+- For programs, reuse the pure graph semantics in `exp/jsminibrain@a189800` under `src/jsminibrain/{ir.mjs,preview.mjs,schemas/js-ir/}`. Keep decomposition offline. Audit sourced concepts before reuse in the existing knowledgeBase. No second runtime catalog, source execution, native runner, JavaScript compiler or legacy weights on the inference path.
+
+Proposed interface for the experiment, subject to reference replay
+
+1. Bind typed parameters to source references. Represent scoped iteration variables and function parameters explicitly. Lists keep their order and identity.
+2. `program.node(op, operands, scope)` returns an immutable expression reference. The model chooses the operator, dependency edges and scope. Replacing a dependency creates a new expression. No task-specific operators.
+3. `program.run(root, bindings)` validates types, arity, scopes, dependency cycles and resource limits, then evaluates using the pure interpreter. Return a typed result or diagnostic with source and version. Keep interpreter limits separate from policy STOP. The program has no session-write or external I/O capability.
+4. Decision may render a result, change an expression, request clarification, explicitly store a supported fact, or stop. A subsequent request can bind new values to a prior expression. Invalidate dependent results on correction. Preserve a trace for the original answer.
+
+Version `src/tools/menu.mjs` and verify the archive contract in `src/vsa/network.mjs`. Repack and refit the one policy for a changed menu. Preserve the exact V6c comparison path.
+
+## 3. Does a reusable program actually help?
+
+For a list of charges and threshold t, sum the individual excesses. With [8,12,15] and t=10 the answer is 7. At t=12 it is 3. Counting qualifying charges at 10 gives 2. Summing the qualifying charges gives 27. Vary list length independently of expression complexity. Include grouping, operation order, graph traversal with cycles and shared descendants, and follow-ups that alternate reads and writes.
+
+| Arm | Neural choices | Deterministic work |
+| --- | --- | --- |
+| A | Scalar operations per item | Execute one selected operation |
+| B | General collection operators and operands | Apply each selected operator immediately and return values |
+| C | The same operators on parameter references, then run | Evaluate the composed expression on bound values and allow later reuse |
+
+A versus B isolates moving repetition into primitives. B versus C tests deferred composition and reuse. Give B equal access to past operations, results and data. Keep training families, parameter capacity, example access, candidate sources, splits, seeds and inference opportunities matched. Report supervision volume, training compute and sensitivity to budget. Avoid forcing A to fail at the default eight calls. First compare where all reference solutions fit, then report actual resource curves, unsupported cases and truncations. Include direct existing reasoning tools where applicable.
+
+Compare first answers, fresh inputs, longer lists, unseen compositions and changed goals separately. Count neural decisions, interpreter steps, elapsed time and memory. Check behavior on independent inputs, allowing equivalent programs. If B explains the gain, prefer B for one-shot questions. If C helps only on reuse, limit the claim accordingly. If neither helps, inspect the earliest divergence before generating more data.
+
+## 4. Evidence and training order
+
+From this repository, with the old worktree at `a189800`, run
+
+```sh
+node scripts/inspect-program-transfer.mjs ../.worktrees/vsallm-jsminibrain
+```
+
+This checks the manifest and raw train file in `sop-llm-dataset/datasets/common/simulation/batches/jsminibrain-v2`. The 7,093 rows include 2,619 constructions, 3,017 draft-and-repair episodes, 1,445 repairs and 12 clarifications. Constructions contain 941 distinct ordered node-operator sequences. These are syntactic counts. Of the recorded constructions, 2,292 use more than eight calls including verification and submission. This is a mismatch with direct single-part replay under the current default, not a lower bound on solution size.
+
+The script also round-trips one authored program through SOP Lang and checks six inputs. The same expression handles an empty list and a thousand items. No policy runs. This establishes interpreter behavior only.
+
+1. Audit every retained source episode through the target executor. Separate fresh construction, repair and clarification. Preserve failures. Check additional inputs independently of the supplied outputs to catch constant-answer programs. Track counts after conversion, filtering and packing.
+2. Split entire conversations, worlds and normalized solution families before paraphrasing. Hold out both unfamiliar wording and novel operator compositions separately. Use state and intended effect to commission natural requests. Verify resulting labels by execution and independently check wording against intent. Use actual policy states for recovery episodes. Keep reference traces out of inference.
+3. Compare existing data to contrastive data with fixed representation. Then change one representation choice under fixed data. Run data checks before fits and use pworker for heavy jobs. Evaluate supervised replay, actual choices and final outcomes separately. Keep the browser path identical.
+4. Compare dialogue alone, computation alone as an experimental control, and joint training of the same architecture. Include mixed turns, subsequent corrections and ordinary conversation where no program should run. Only one learned policy is considered for deployment. Report answers, persistent state, omissions, forbidden actions, unresolved questions, resource failures and losses by family. No aggregate substitute for those measures.

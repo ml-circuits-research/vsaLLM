@@ -4,7 +4,7 @@
 
 `vsaLLM` investigates how well a single small learned neural-symbolic policy can conduct a multi-turn conversation when paired with structured session memory, sourced public knowledge (`knowledgeBase`), a symbolic deduction solver, and content-verbalizing tools — with **zero** reliance on generative LLMs, external routers, or WebMeet's drawing/profiling policies.
 
-See [PROPOSAL.md](PROPOSAL.md) for the research specification and [COGNITIVE-ARCHITECTURE.md](COGNITIVE-ARCHITECTURE.md) for the six-step cognitive loop.
+See the [current research plan](PLAN.md) for the proposed integration of executable SOP Lang programs, [PROPOSAL.md](PROPOSAL.md) for the original research specification and [COGNITIVE-ARCHITECTURE.md](COGNITIVE-ARCHITECTURE.md) for the six-step cognitive loop.
 
 ## Independence Boundary
 
