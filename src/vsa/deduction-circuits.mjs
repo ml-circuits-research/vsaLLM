@@ -179,3 +179,66 @@ export function deductionCandidates(library, premises) {
   }
   return candidates
 }
+
+// Candidate generation for learning happens before strict binding. Keep the
+// input relation types and connectedness, but let the policy compare the role
+// wiring itself. No execution, inferred conclusion or aggregate validity bit.
+function proposalFeatures(proc, facts) {
+  const features = [proc.id, 'arity:' + facts.length]
+  const variables = []
+  const categoryIds = new Map()
+  function categoryId(value) {
+    if (!categoryIds.has(value)) categoryIds.set(value, categoryIds.size)
+    return categoryIds.get(value)
+  }
+  function category(pos, role, expected, observed) {
+    if (expected === undefined && observed === undefined) return
+    const pair = categoryId(expected) + '/' + categoryId(observed)
+    features.push('category:' + role + ':' + pair, 'field:' + pos + ':' + role + ':' + pair)
+  }
+  function variable(pos, role, expected, observed) {
+    for (const prev of variables) {
+      const pair = Number(expected === prev.expected) + '/' + Number(observed === prev.observed)
+      features.push('sharing:' + pair, 'roles:' + prev.role + ':' + role + ':' + pair,
+        'wire:' + prev.pos + '.' + prev.role + ':' + pos + '.' + role + ':' + pair)
+    }
+    variables.push({pos, role, expected, observed})
+  }
+  for (const [i, fact] of facts.entries()) {
+    const p = proc.body[i]
+    features.push('in:' + i + ':' + p.rel)
+    variable(i, 'subject', p.subject, fact.subject)
+    variable(i, 'object', p.object, fact.object)
+    if (typeof p.prop === 'number') variable(i, 'prop', p.prop, fact.prop)
+    else category(i, 'prop', p.prop, fact.prop)
+    category(i, 'polarity', p.polarity, fact.polarity)
+    category(i, 'weight', p.weight, fact.weight)
+  }
+  return features
+}
+
+export function deductionProposals(library, premises) {
+  const proposals = []
+  if (!Array.isArray(premises)) return proposals
+  for (const proc of library) {
+    if (!intact(proc) || proc.body.length > premises.length) continue
+    function visit(refs, terms) {
+      if (refs.length === proc.body.length) {
+        proposals.push({id: proc.id, refs, features: proposalFeatures(proc, refs.map(i => premises[i]))})
+        return
+      }
+      const pattern = proc.body[refs.length]
+      for (const [ref, fact] of premises.entries()) {
+        if (!valid(fact) || refs.includes(ref) || pattern.rel !== fact.rel ||
+            (fact.prop === undefined) !== (pattern.prop === undefined) ||
+            (refs.length && fact.scope !== premises[refs[0]].scope)) continue
+        const values = [fact.subject, fact.object]
+        if (typeof pattern.prop === 'number') values.push(fact.prop)
+        if (refs.length && !values.some(v => terms.has(v))) continue
+        visit([...refs, ref], new Set([...terms, ...values]))
+      }
+    }
+    visit([], new Set())
+  }
+  return proposals
+}

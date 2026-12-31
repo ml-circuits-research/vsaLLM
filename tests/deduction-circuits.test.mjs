@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {deductionCandidates, induceDeductions, runDeduction} from '../src/vsa/deduction-circuits.mjs'
+import {deductionProposals} from '../src/vsa/deduction-circuits.mjs'
 
 const edge = (subject, object, rel = 'link', prop) => ({
   subject, object, rel, ...(prop === undefined ? {} : {prop})
@@ -126,4 +127,57 @@ test('execution preserves exact conditions and scope, rejects invalid bindings w
   const broken = transport(lib[0])
   broken.head.rel = 'changed'
   assert.equal(runDeduction(broken, facts, [0, 1]), null)
+})
+
+test('proposal generation retains incorrect role orders without exposing a derived answer', () => {
+  const library = induceDeductions([first, second])
+  const proposed = deductionProposals(library, first.premises)
+  assert.deepEqual(proposed.map(p => p.refs), [[0, 1], [1, 0]])
+  assert.deepEqual(proposed, deductionProposals(library, second.premises))
+  assert.notDeepEqual(proposed[0].features, proposed[1].features)
+  for (const p of proposed) {
+    assert.deepEqual(Object.keys(p).sort(), ['features', 'id', 'refs'])
+    assert(p.features.every(f => typeof f === 'string'))
+    assert.doesNotMatch(JSON.stringify(p), /Alpha|Beta|Gamma|path|result|valid|verdict/)
+  }
+  assert.deepEqual(runDeduction(library[0], first.premises, proposed[0].refs), first.conclusion)
+  assert.equal(runDeduction(library[0], first.premises, proposed[1].refs), null)
+  assert.deepEqual(deductionProposals(library, [
+    ...first.premises, edge('Unrelated', 'Other'), {...edge('Beta', 'Delta'), scope: 'private'}
+  ]), proposed)
+})
+
+test('proposals contrast attribute, sign and quantifier assignments before execution', () => {
+  const input = { ...edge('A', 'B', 'cmp', 'smaller'), polarity: 'positive', weight: 'universal' }
+  const library = induceDeductions(['g1', 'g2'].map(group =>
+    train(group, [{...input, subject: group}], edge('B', group, 'cmp', 'larger'))))
+  const [good] = deductionProposals(library, [input])
+  for (const change of [{prop: 'faster'}, {polarity: 'negative'}, {weight: 'existential'}]) {
+    const changed = [{...input, ...change}]
+    const [other] = deductionProposals(library, changed)
+    assert.equal(good.id, other.id)
+    assert.deepEqual(good.refs, other.refs)
+    assert.notDeepEqual(good.features, other.features)
+    assert.doesNotMatch(JSON.stringify(other), /smaller|larger|faster|negative|existential/)
+    assert.equal(runDeduction(library[0], changed, other.refs), null)
+  }
+})
+
+test('all verified bindings survive proposal generation, including alternate conjunction supports', () => {
+  function example(g) {
+    return train(g, [edge('P' + g, 'R' + g, 'holds', 'Q' + g),
+      edge(g, 'P' + g, 'holds'), edge(g, 'Q' + g, 'holds')], edge(g, 'R' + g, 'holds'))
+  }
+  const library = induceDeductions([example('a'), example('b')])
+  const facts = [...example('c').premises, edge('d', 'Qc', 'holds'), edge('d', 'Pc', 'holds')]
+  const candidates = deductionCandidates(library, facts)
+  const proposals = deductionProposals(library, facts)
+  assert.equal(candidates.length, 2)
+  assert(proposals.length > candidates.length)
+  const checked = proposals.flatMap(({id, refs}) => {
+    const result = runDeduction(library.find(p => p.id === id), facts, refs)
+    return result ? [{id, refs, result}] : []
+  })
+  assert.deepEqual(checked, candidates.map(({id, refs, result}) => ({id, refs, result})))
+  assert.doesNotMatch(JSON.stringify(proposals), /Pc|Qc|Rc/)
 })
