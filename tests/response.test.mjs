@@ -6,6 +6,27 @@ import {scoreOffer,withoutEvidence} from '../training/response.mjs'
 const trace = {decisions:[]}
 const action = 'recall'
 const offer = value => ({action,evidence:{value},trace,menu:offerChoices(action,{value},trace)})
+
+test('the same negative observation permits different verdicts, never a verbatim boolean',()=>{
+  const action = 'solveRelation'
+  const goal = {subject:'s',object:'t',rel:'predicate'}
+  const trace = {decisions:[],goal:{relation:goal}}
+  const options = evidence => ({action,trace,evidence,menu:offerChoices(action,evidence,trace)})
+  const present = options({observation:true}), absent = options({observation:false})
+  assert.deepEqual(present.menu.candidates,absent.menu.candidates)
+  assert.deepEqual(absent.menu.candidates,['stop','unknown','yes','no','decline'])
+  assert.notDeepEqual(present.menu.alternatives,absent.menu.alternatives)
+  for (const answer of ['unknown','no']) {
+    assert.equal(scoreOffer({action,goal,answer},absent),answer)
+    assert.equal(scoreOffer({action,goal,answer},present),'decline')
+  }
+  assert.equal(scoreOffer({action,goal,answer:'yes'},present),'yes')
+  assert.equal(scoreOffer({action,goal,answer:'yes'},absent),'decline')
+  assert.equal(scoreOffer({action,goal,answer:0},options({value:0})),'answer')
+  assert.equal(scoreOffer({action,goal,answer:0},absent),'decline')
+  assert.deepEqual(options({observation:{empty:true}}).menu.candidates,['stop','unknown','decline'])
+  assert.deepEqual(options({}).menu.candidates,['stop','decline'])
+})
 test('the answer target depends on the actual selected span, not just its availability',()=>{
   const example = {action,answer:'Ivy'}
   assert.equal(scoreOffer(example,offer('Ivy')),'answer')

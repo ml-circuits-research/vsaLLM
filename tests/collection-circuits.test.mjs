@@ -53,9 +53,9 @@ test('iteration transfers to longer inputs, duplicates, cycles, mixed order and 
       assert.equal(runCollection(p,pairs,['0']), 2)
       continue
     }
-    assert.equal(runCollection(p,pairs,['0','42']), op === 'first_true' ? 42 : 'yes')
-    assert.equal(runCollection(p,[...pairs].reverse(),['tail','branch']), op === 'first_true' ? 44 : 'yes')
-    assert.equal(runCollection(p,pairs,['0','island']), 'unknown')
+    assert.equal(runCollection(p,pairs,['0','42']), op === 'first_true' ? 42 : true)
+    assert.equal(runCollection(p,[...pairs].reverse(),['tail','branch']), op === 'first_true' ? 44 : true)
+    assert.deepEqual(runCollection(p,pairs,['0','island']), op === 'first_true' ? {empty:true} : false)
     if (op === 'first_true') {
       const ops = p.wires.map(w => get(w, 'op'))
       for (const name of ['scan','union','member','map','first_true']) assert(ops.includes(name))

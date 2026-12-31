@@ -119,7 +119,8 @@ export function dialogueSession({reader,conversation,deduction,procedural,identi
           if (goal) {
             const result = solveCollection(procedural.collectionHead,sessionState.facts,goal)
             trace.solution = {origin:'proceduralVSA',...result}
-            evidence.value = result.result
+            if (typeof result.result === 'number') evidence.value = result.result
+            else if (result.result != null) evidence.observation = result.result
           }
         } else {
           evidence.query = goal

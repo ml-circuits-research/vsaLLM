@@ -15,7 +15,7 @@ function certainty(step) {
 
 export function offerChoices(action,evidence,trace) {
   const base = responseChoices(action,evidence)
-  const options = base.candidates.filter(o=>o!=='unknown'||evidence.query)
+  const options = base.candidates.filter(o=>o!=='unknown'||evidence.query||evidence.observation!=null)
   options.push('decline')
   const cues = ['action='+action,'count='+trace.decisions.length,
     'available='+(evidence.value!=null),'goal='+trace.goal?.amounts?.length,

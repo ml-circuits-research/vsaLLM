@@ -76,11 +76,11 @@ test('the same choices run with real typed references, no expected output, and d
     vectors.push(alternatives[selected])
     step = steps.next(selected)
   }
-  assert.equal(step.value.result, 'yes')
+  assert.equal(step.value.result, true)
   const head = fixture(vectors)
   const actual = solveCollection(head, facts, goal)
   assert.equal(actual.status, 'returned')
-  assert.equal(actual.result, 'yes')
+  assert.equal(actual.result, true)
   assert.deepEqual(actual.inputs, ['s','t'])
   assert.deepEqual(actual.refs, [0,1])
   assert.deepEqual(actual.support, [{index:1, scope:'example', turn:0, version:1},
@@ -101,7 +101,7 @@ test('the model can reject a completed computation and cannot silently repair du
     let step = steps.next(second + 1)
     if (!second) assert.equal(step.value.status, 'duplicate-role')
     else {
-      assert.equal(step.value.computed, 'yes')
+      assert.equal(step.value.computed, true)
       step = steps.next(0)
       assert.equal(step.value.status, 'abstain-finish')
     }

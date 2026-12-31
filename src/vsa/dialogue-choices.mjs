@@ -95,7 +95,7 @@ export function recallChoices(history,current,anchor=null,state=[]) {
 
 // Typed equality is a feature. The model can decline a reading, including
 // one that shares participants with an assertion but reverses their roles.
-export function responseChoices(action,{query,facts=[],derived=[],value}={}) {
+export function responseChoices(action,{query,facts=[],derived=[],value,observation}={}) {
   const keys = new Set(['bias','after='+action,'available='+(value!=null),'question='+query?.rel])
   if (query) {
     for (const [source,rows] of [['direct',facts],['derived',derived]]) {
@@ -109,8 +109,11 @@ export function responseChoices(action,{query,facts=[],derived=[],value}={}) {
       }
     }
   }
+  const predicate = typeof observation === 'boolean'
+  if (predicate) keys.add('predicate='+observation)
+  if (observation?.empty) keys.add('empty-result')
   const legal = ['stop','unknown']
-  if (query) legal.push('yes','no')
+  if (query || predicate) legal.push('yes','no')
   if (value!=null) legal.push('answer')
   return menu('response',legal,[...keys])
 }

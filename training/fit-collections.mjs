@@ -5,7 +5,7 @@ import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {runCollection} from '../src/vsa/collection-circuits.mjs'
 import {collectionSteps, solveCollection} from '../src/vsa/collection-choices.mjs'
-import {induceCollections} from './collection-circuits.mjs'
+import {induceCollections, matchesCollectionOutcome} from './collection-circuits.mjs'
 import {graphShapes} from './inspect-graph-diversity.mjs'
 import {source, saveFit} from './specialist-run.mjs'
 
@@ -27,8 +27,8 @@ function bindings(programs, examples) {
   const plans = []
   for (const p of programs) {
     for (const refs of permutations(Array.from({length:p.arity}, (_, i) => i))) {
-      if (examples.every(r => runCollection(p, r.edges.map(e => [e.subject, e.object]),
-        refs.map(i => argsOf(r.goal)[i])) === r.answer)) plans.push({id:p.id, refs})
+      if (examples.every(r => matchesCollectionOutcome(runCollection(p, r.edges.map(e => [e.subject, e.object]),
+        refs.map(i => argsOf(r.goal)[i])), r.answer))) plans.push({id:p.id, refs})
     }
   }
   return plans
@@ -39,7 +39,7 @@ function* supervise(library, row, plans, prefix = []) {
   let step = steps.next()
   for (const index of prefix) step = steps.next(index)
   if (step.done) {
-    assert.equal(step.value.result, plans.length ? row.answer : null)
+    assert(plans.length ? matchesCollectionOutcome(step.value.result,row.answer) : step.value.result === null)
     return
   }
   const {decision, candidates, alternatives, slot} = step.value
@@ -117,10 +117,11 @@ export function measureCollections(head, train, held, plans) {
     const task = row.sourceTask
     const aligned = options.some(p => p.id === id && p.refs.length === refs.length &&
       p.refs.every((v,i) => v === refs[i]))
+    const right = matchesCollectionOutcome(result,row.answer)
     const stats = {total:1, available:+!!options.length, relation:+(relation === row.edges[0].rel),
       method:+options.some(p => p.id === id), bindings:+aligned,
-      right:+(result === row.answer), wrong:+(result !== null && result !== row.answer),
-      unknown:+(result === 'unknown'), abstained:+status.startsWith('abstain-'),
+      right:+right, wrong:+(result !== null && !right),
+      negativeObservation:+(result === false), abstained:+status.startsWith('abstain-'),
       unanswered:+(result === null), modalRight:+(modal[task]?.answer === row.answer)}
     byStatus[status] = (byStatus[status] ?? 0) + 1
     const counters = [total, byTask[task] ??= {}]
@@ -136,7 +137,7 @@ export function measureCollections(head, train, held, plans) {
       for (const [field, n] of Object.entries(stats)) counter[field] = (counter[field] ?? 0) + n
     }
   }
-  return {input: 'isolated typed facts and explicit goal only, no reading or dialogue policy',
+  return {input: 'isolated typed facts and explicit goal only, no reading, dialogue policy or verdict',
     modalUnit: 'one training vote per named relation set and ordered goal per task',
     modal, total, byTask, byStatus, unique, uniqueByTask, unseenGraph, unseenQuery}
 }

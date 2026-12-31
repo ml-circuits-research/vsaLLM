@@ -3,6 +3,7 @@
 import {wordsOf} from '../src/vendor/nlu/reader-input.mjs'
 import {dialogueSession} from '../src/vsa/dialogue-session.mjs'
 import {fitChoices} from './fit-choice-memory.mjs'
+import {matchesCollectionOutcome} from './collection-circuits.mjs'
 
 const norm = s => wordsOf(String(s)).map(w=>w.text.toLowerCase()).join(' ')
 export const reservedForResponse = r => parseInt(r.group.slice(-8),16)%5===0
@@ -15,14 +16,16 @@ export function scoreOffer(row,{action,menu,evidence,trace}) {
         evidence.query[k]===target[k])) return 'decline'
     return menu.candidates.includes(row.verdict) ? row.verdict : 'decline'
   }
-  if (evidence.value==null || row.answer==null || !menu.candidates.includes('answer')) return 'decline'
-  if (action==='lookup' && (trace.lookup?.evidence?.id!==row.evidenceId ||
-      trace.lookup.lookup?.field!==row.lookup.field)) return 'decline'
   if (action==='solveRelation') {
     const selected=trace.goal?.relation
     if (!selected || !['rel','subject','object'].every(k=>selected[k]===row.goal[k])) return 'decline'
-    return evidence.value===row.answer?'answer':'decline'
+    if (!matchesCollectionOutcome(evidence.observation ?? evidence.value,row.answer)) return 'decline'
+    const target = Number.isSafeInteger(row.answer) ? 'answer' : row.answer
+    return menu.candidates.includes(target) ? target : 'decline'
   }
+  if (evidence.value==null || row.answer==null || !menu.candidates.includes('answer')) return 'decline'
+  if (action==='lookup' && (trace.lookup?.evidence?.id!==row.evidenceId ||
+      trace.lookup.lookup?.field!==row.lookup.field)) return 'decline'
   if (typeof row.answer==='number') {
     const delta = Math.abs(evidence.value-row.answer)
     const tolerance = Number.EPSILON*row.expression.flat(Infinity).length*Math.max(1,Math.abs(row.answer))

@@ -5,10 +5,20 @@ import {collectionInputs, collectionInputsFor, collectionOperators, collectionNo
   collectionValue, collectionProgram, runCollection} from '../src/vsa/collection-circuits.mjs'
 import {get} from '../src/vsa/wires.mjs'
 
+// The graph batches annotate only observed numeric answers. Their two
+// reachability verdicts describe presence and absence in the supplied
+// pairs. New sources with unobserved goals need independent evidence labels.
+// This conversion scores typed execution offline. It never emits a reply.
+export function matchesCollectionOutcome(result, answer) {
+  if (Number.isSafeInteger(answer)) return result === answer
+  if (answer === 'yes') return result === true
+  return (answer === 'unknown' || answer === 'no') && result === false
+}
+
 function example(row) {
   if (row?.split !== 'train' || row.partial || typeof row.group !== 'string' || !row.group.trim() || !row.goal?.rel ||
       !Array.isArray(row.edges) || !row.edges.length ||
-      !['yes', 'unknown'].includes(row.answer) && !Number.isSafeInteger(row.answer)) return null
+      !['yes', 'unknown', 'no'].includes(row.answer) && !Number.isSafeInteger(row.answer)) return null
   const source = row.edges[0]
   if (row.edges.some(e => !e.rel || e.rel !== source.rel || e.scope !== source.scope ||
       e.polarity !== 'mod.pos' || e.weight !== 'wt.all' || e.prop !== undefined)) return null
@@ -71,7 +81,7 @@ export function induceCollections(rows, {maxCost = 9, onSearch = () => {}} = {})
   for (const [key, examples] of families) {
     const [rel, arity] = JSON.parse(key)
     const groups = new Set(examples.map(x => x.group))
-    const answers = new Set(examples.map(x => x.answer))
+    const answers = new Set(examples.map(x => Number.isSafeInteger(x.answer) ? x.answer : x.answer === 'yes'))
     const report = {rel, arity, maxCost, examples: examples.length, groups: groups.size,
       outcomes: answers.size, checked: 0, cost: null, matched: 0, ids: []}
     if (groups.size < 2 || answers.size < 2) {
@@ -80,14 +90,14 @@ export function induceCollections(rows, {maxCost = 9, onSearch = () => {}} = {})
     }
     // Put one witness per outcome first, but check every surviving candidate
     // against every annotation, including alternative orderings of a relation.
-    const probes = [...answers].map(v => examples.find(x => x.answer === v))
+    const probes = [...answers].map(v => examples.find(x => matchesCollectionOutcome(v,x.answer)))
     const sorted = [...new Set([...probes, ...examples])]
     const output = [...answers].some(Number.isSafeInteger) ? 'num' : 'bool'
     for (const expr of expressions(arity, maxCost)) {
       if (report.cost !== null && expr.cost > report.cost) break
       if (expr.type !== output) continue
       report.checked++
-      if (!sorted.every(x => collectionValue(expr, x.env) === x.answer)) continue
+      if (!sorted.every(x => matchesCollectionOutcome(collectionValue(expr, x.env), x.answer))) continue
       report.cost = expr.cost
       report.matched++
       const program = collectionProgram(expr, arity)
@@ -111,5 +121,5 @@ export function collectionTargets(library, row, ids) {
   const output = Number.isSafeInteger(x.answer) ? 'num' : 'bool'
   return library.filter(p => p.arity === x.values.length &&
     (ids ? ids.includes(p.id) : get(p.wires[1], 'return_type') === output) &&
-    runCollection(p, x.pairs, x.values) === x.answer).map(p => p.id)
+    matchesCollectionOutcome(runCollection(p, x.pairs, x.values), x.answer)).map(p => p.id)
 }

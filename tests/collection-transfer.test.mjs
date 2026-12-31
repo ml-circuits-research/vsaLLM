@@ -34,9 +34,9 @@ function steps(row) {
     trace.references = []
     trace.finalAction = 'solveRelation'
     trace.goal = {relation:goal}
-    trace.solution = {origin:'proceduralVSA', status:'returned', result:row.answer,
+    trace.solution = {origin:'proceduralVSA', status:'returned', result:row.answer==='yes',
       support:row.edges.map(({turn}, index) => ({turn, index, version:index+1, scope:'session'}))}
-    trace.response = 'answer'
+    trace.response = row.answer
     return {reply:row.answer, trace}
   })
 }
@@ -45,7 +45,7 @@ function harness() {
   const held = fixture()
   const inputs = [], calls = [], typed = []
   const outputs = held.map(steps)
-  const results = held.map(row => ({status:'returned', result:row.answer}))
+  const results = held.map(row => ({status:'returned', result:row.answer==='yes'}))
   function createSession(...args) {
     const turns = outputs[calls.length]
     calls.push(args)
@@ -110,7 +110,7 @@ test('ordered roles, actual writes and support are checked independently of the 
   h.outputs[2].at(-1).trace.solution.support[0].version = 17
   h.results[0] = {status:'abstain-method', result:null}
   h.results[1] = Error('private')
-  h.results[2].result = 'no'
+  h.results[2].result = true
   const {overall, pairs, allLayouts} = await h.run()
   assert.equal(overall.right, 8)
   assert.equal(overall.exactFacts, 7)

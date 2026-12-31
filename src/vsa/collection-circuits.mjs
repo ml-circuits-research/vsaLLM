@@ -110,10 +110,11 @@ export function collectionValue(expr, env) {
   if (!expr || !env || expr.free || expr.mask !== (1 << env.length) - 1) return null
   try {
     const value = expr.evaluate(env)
-    // Membership is evidence of presence only. A failed search never
-    // establishes a negative fact about the external world.
-    if (expr.type === 'bool') return value ? 'yes' : 'unknown'
-    if (expr.type === 'num') return value === null ? 'unknown' : Number.isSafeInteger(value) ? value : null
+    // Only report what the expression computed on its supplied inputs.
+    // false, a completed search without a number, and invalid execution
+    // are distinct. The executor has no authority to issue a verdict.
+    if (expr.type === 'bool' && typeof value === 'boolean') return value
+    if (expr.type === 'num') return value === null ? {empty:true} : Number.isSafeInteger(value) ? value : null
   } catch { return null }
   return null
 }

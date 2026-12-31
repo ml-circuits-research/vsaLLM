@@ -7,6 +7,7 @@ import {dirname, join, resolve, sep} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {parseArgs} from 'node:util'
 import {solveCollection} from '../src/vsa/collection-choices.mjs'
+import {matchesCollectionOutcome} from '../training/collection-circuits.mjs'
 import {source} from '../training/specialist-run.mjs'
 import {loadFit, loadRuntime} from './circuit-runtime.mjs'
 import {REPO_ROOT} from './workspace-root.mjs'
@@ -72,7 +73,7 @@ function classify(row, played, typed) {
   const entered = !!actual && trace.solution?.origin === 'proceduralVSA'
   const solution = entered ? trace.solution : null
   const returned = solution?.status === 'returned' && solution.result != null
-  const correctResult = returned && solution.result === answer
+  const correctResult = returned && matchesCollectionOutcome(solution.result,answer)
   const got = matchingFacts(edges, facts)
   const exactFacts = !!played && got === edges.length && got === facts.length
   const goalRelation = actual?.rel === goal.rel
@@ -84,9 +85,10 @@ function classify(row, played, typed) {
   const declined = trace.response === 'decline'
   const missing = !!played && !declined && !reply.trim()
   const right = !declined && reply === String(answer)
-  const supportedRight = right && trace.response === 'answer' && correctResult && exactGoal && exactSupport
+  const matchingReply = trace.response === (typeof answer === 'number' ? 'answer' : answer)
+  const supportedRight = right && matchingReply && correctResult && exactGoal && exactSupport
   const typedReturned = typed?.status === 'returned' && typed.result != null
-  const typedRight = typedReturned && typed.result === answer
+  const typedRight = typedReturned && matchesCollectionOutcome(typed.result,answer)
   return {sourceItemId, sourceTask, layout, contrast, kind, counts:{
     total:1, right, supportedRight, wrong:!!played && !right && !declined && !missing,
     declined, missing, broken:!played, expectedUnknown:answer === 'unknown',
@@ -95,7 +97,7 @@ function classify(row, played, typed) {
     exactInputs:exactFacts && exactGoal, returned, correctResult,
     expectedFacts:edges.length, matchingFacts:got, extraFacts:facts.length - got,
     typedRight, typedWrong:typedReturned && !typedRight, typedMissing:!!typed && !typedReturned,
-    typedBroken:!typed, typedUnknown:typed?.result === 'unknown'
+    typedBroken:!typed, typedNegative:typed?.result === false
   }}
 }
 
@@ -178,7 +180,7 @@ async function main() {
     split:'held', segmented,provenance, conversation:conversation.sha256, collections:head.sha256,
     right:'literal final response, excluding declines',
     supportedRight:'correct answer selected from the returned result with exact facts, support and goal',
-    typedRight:'separate call with supplied typed facts and goal only',
+    typedRight:'separate call with supplied typed facts and goal only, scores observations without issuing verdicts',
     pairsUnit:'both siblings in one layout', allLayoutsUnit:'one problem in all four layouts', ...result}))
 }
 
