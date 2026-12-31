@@ -114,7 +114,11 @@ async function evaluateSliceInProcess({
       for (let pIdx = 0; pIdx < readRes.parts.length; pIdx++) {
         const expectedStep = steps[stepCursor++]
         const partReading = readRes.parts[pIdx]
-        const wm = await buildWorkingMemory({sessionState: currentState, history, partReading, kb, enableDeduction: true})
+        const partHistory =
+          pIdx > 0
+            ? [...history, {turn: turnIndex, reading: readRes.parts.slice(0, pIdx).flat(), calls: [], sameTurnPrefix: true}]
+            : history
+        const wm = await buildWorkingMemory({sessionState: currentState, history: partHistory, partReading, kb, enableDeduction: true})
         const encoded = encodePartForDecision(config, currentState, history, partReading, wm)
 
         const inputSig = createHash('sha256')
@@ -168,6 +172,7 @@ async function evaluateSliceInProcess({
             stepNumber: dIdx + 1,
             turnIndex,
             sessionState: currentState,
+            history: partHistory,
             reasonState,
             workingMemory: wm,
             kb,
