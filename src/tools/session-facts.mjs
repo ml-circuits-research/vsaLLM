@@ -513,6 +513,93 @@ export function projectFactsAsPremises(sessionState) {
   return projected
 }
 
+// A correction cue does not change polarity. A negated verb scopes over its
+// complements, while a negation attached after a positive complement can
+// exclude just the later alternative. Keep the denied chunks for checking the
+// original pointer BEFORE any resolution to a sibling clause.
+function personalFactScope(reading, clauses) {
+  const chunks = reading.flatMap(row => row.chunks ?? [])
+  const byId = new Map(chunks.map(c => [c.id, c]))
+  const denied = new Set(chunks.filter(c => c.kind !== 'discourse' && (c.negated || c.meta?.negated)).map(c => c.id))
+  for (const cl of clauses) {
+    const negative = cl.negated || cl.predicate?.polarity === 'neg'
+    const localNegation = cl.complements.some(c => c.negated || denied.has(c.chunkId))
+    const negativeModifier = cl.complements.some(c => c.kind === 'modifier' && (c.negated || denied.has(c.chunkId)))
+    const whole = denied.has(cl.verbId) || denied.has(cl.subjectNP?.chunkId) || negativeModifier || (negative && !localNegation)
+    if (whole && cl.verbId) denied.add(cl.verbId)
+    for (const c of cl.complements) {
+      if (whole || c.negated || denied.has(c.coordinatedWith)) denied.add(c.chunkId)
+    }
+  }
+  if (!denied.size) return null
+  // Include embedded clauses and dependent PPs whose head was denied.
+  for (const chunk of chunks) {
+    const seen = new Set()
+    for (let head = byId.get(chunk.verb); head && !seen.has(head.id); head = byId.get(head.verb)) {
+      if (denied.has(head.id)) {
+        denied.add(chunk.id)
+        break
+      }
+      seen.add(head.id)
+    }
+  }
+  const affirmative = []
+  for (const cl of clauses) {
+    const complements = cl.complements.filter(c => !denied.has(c.chunkId)).map(c => {
+      // A negated apposition is neither a longer value nor an alias.
+      if (chunks.some(ch => ch.verb === c.chunkId && denied.has(ch.id))) {
+        return {...c, expandedText: c.text, namedEntity: ''}
+      }
+      return c
+    })
+    if (complements.length) affirmative.push({...cl, complements})
+  }
+  const sourceOf = fact => fact?.sourceChunkId ?? (fact?.sourceTokenIndex == null
+    ? null
+    : chunks.find(c => c.parts?.includes(fact.sourceTokenIndex))?.id)
+  return {affirmative, denied, byId, sourceOf}
+}
+
+function checkPersonalValuePolarity({reading, call, fact, wireById, resolveWireText}) {
+  const scope = personalFactScope(reading, extractReadingClauses(reading))
+  const factDenied = fact?.polarity === 'neg' || fact?.polarity < 0
+  if (!scope && !factDenied) return {}
+  const value = fact && fact.id === call.args.value ? fact.value : resolveWireText(call.args.value)
+  const reject = (chunkId, evidence) => ({
+    rejection: {
+      status: 'rejected',
+      reason: 'negated-value-cannot-be-stored',
+      origin: call.type,
+      guardrailBlocked: true,
+      guardDiagnostic: {chunkId, verbId: scope?.byId.get(chunkId)?.verb ?? null, evidence, allowed: false},
+      originalHints: {...call.args, value},
+      ...(fact?.id ? {selectedRef: fact.id} : {})
+    }
+  })
+  const source = scope?.sourceOf(fact)
+  if (factDenied || scope?.denied.has(source)) return reject(source, 'negated-fact')
+  if (source && call.args.value === fact.id && scope.byId.has(source)) {
+    return {clauses: scope.affirmative.filter(cl => cl.complements.some(c => c.chunkId === source))}
+  }
+
+  const spans = wireById?.get(call.args.value)?.spanMeta?.spans ?? []
+  const matching = new Set()
+  for (const chunk of scope.byId.values()) {
+    const selected = spans.length
+      ? spans.some(s => chunk.parts?.some(i => s.from <= i && i <= s.to))
+      : lower(chunk.text) === lower(value)
+    if (selected) {
+      if (scope.denied.has(chunk.id)) return reject(chunk.id, 'negated-value-clause')
+      matching.add(chunk.id)
+    }
+  }
+  // A literal can be shared by several mentions. Never use the first
+  // uncommitted clause when its selected value has no affirmative source.
+  const supported = scope.affirmative.filter(cl => cl.complements.some(c => matching.has(c.chunkId)))
+  if (!supported.length) return reject(null, 'unresolved-value-in-negated-part')
+  return {clauses: supported}
+}
+
 // Find the clause in `reading` corresponding to the current `session-remember` step
 function selectClauseForRememberStep(clauses, {rawValue, rawRole, sessionState, turnIndex}) {
   if (!clauses.length) return null
@@ -591,12 +678,12 @@ async function resolveSyntacticToldFact({
   rawRole,
   explicitUnit,
   reading,
+  clauses = extractReadingClauses(reading),
   kb,
   sessionState,
   turnIndex
 }) {
   const resolutions = []
-  const clauses = extractReadingClauses(reading)
   const unifiedFacts = unifiedActiveFacts(sessionState, kb)
 
   if (!clauses.length) {
@@ -1476,7 +1563,9 @@ async function extractBookingSlotCandidatesFromProjection(proj, clauses, kb, ses
 export async function extractPreparedFactCandidates(partReading, sessionState = null, kb = null) {
   const proj = projectPartReading(partReading)
   const clauses = proj.clauses
-  const bookingCandidates = await extractBookingSlotCandidatesFromProjection(proj, clauses, kb, sessionState)
+  const scope = personalFactScope(partReading, clauses)
+  const bookingCandidates = (await extractBookingSlotCandidatesFromProjection(proj, clauses, kb, sessionState))
+    .filter(c => proj.isQuestion || !scope?.denied.has(scope.sourceOf(c)))
   if (bookingCandidates.length) return bookingCandidates
   if (!clauses.length) return []
   // Reject genuine WH / auxiliary-inverted recall questions ("How many tortoises do I keep?", "What is my favourite drink?")
@@ -1487,9 +1576,8 @@ export async function extractPreparedFactCandidates(partReading, sessionState = 
   const candidates = []
   let lastClauseQuant = null // for inherited unit / countNoun across coordinated or consecutive clauses
 
-  for (const cl of clauses) {
+  for (const cl of scope?.affirmative ?? clauses) {
     if ((!startsHedgedDeclarative && (cl.form === 'interrogative' || cl.isQuestion)) || cl.form === 'imperative' || cl.isEntityDeclaration) continue
-    if (cl.negated && !cl.hasCorrectionCue && !cl.isFragment) continue
     if (!cl.complements?.length) continue
 
     const rawSubjFirst = cl.subjectNP?.rawTokens?.[0]?.toLowerCase() ?? ''
@@ -1861,6 +1949,8 @@ export async function executeSessionRemember(
     }
   }
 
+  const polarity = checkPersonalValuePolarity({reading, call, fact: selectedWmFact, wireById, resolveWireText})
+  if (polarity.rejection) return polarity.rejection
   let resolved
   if (selectedWmFact && selectedWmFact.value) {
     let fField = selectedWmFact.field || selectedWmFact.relation || fieldHint
@@ -1875,7 +1965,7 @@ export async function executeSessionRemember(
     let selectedWorkVerb = selectedWmFact.workVerb || ''
     const selResolutions = [{slot: 'value', from: String(call.args?.value), to: selectedWmFact.value, evidence: 'strong:prepared-wm.fact'}]
     if (fieldHint === 'work' && fField !== 'work' && Array.isArray(reading) && reading.length && typeof kb?.deriveAgentiveRole === 'function') {
-      const rClauses = extractReadingClauses(reading).filter(c => !c.isQuestion && c.verbLemma)
+      const rClauses = (polarity.clauses ?? extractReadingClauses(reading)).filter(c => !c.isQuestion && c.verbLemma)
       const hitCl =
         rClauses.find(c => (c.complements ?? []).some(cm => lower(cm.text).includes(lower(selectedWmFact.value)))) ||
         rClauses[0]
@@ -1933,6 +2023,7 @@ export async function executeSessionRemember(
       rawRole,
       explicitUnit,
       reading,
+      clauses: polarity.clauses,
       kb,
       sessionState,
       turnIndex
@@ -2199,7 +2290,7 @@ function allocateStableOfferId(sessionState) {
 
 export async function executeSessionOfferCorrection(
   call,
-  {sessionState, workingMemory = null, wireById = null, turnIndex = 0, resolveWireText, kb = null}
+  {sessionState, workingMemory = null, wireById = null, turnIndex = 0, resolveWireText, kb = null, reading = []}
 ) {
   const kind = strip(call.args?.kind ?? 'corr.swap_recent', 'corr.')
   const fieldFilter =
@@ -2407,6 +2498,8 @@ export async function executeSessionOfferCorrection(
     }
   }
 
+  const polarity = checkPersonalValuePolarity({reading, call, fact: selectedWmFact, wireById, resolveWireText})
+  if (polarity.rejection) return polarity.rejection
   const existingMatch = [...currentFacts].reverse().find(
     f =>
       areFieldsCompatibleForRecall(field, f.field, f.semanticCategory) &&

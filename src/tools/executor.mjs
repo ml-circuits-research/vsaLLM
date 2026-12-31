@@ -327,7 +327,7 @@ export async function executeSelectedTool(
       outcome = await executeSessionRemember(call, {sessionState, workingMemory, wireById, resolveWireText, turnIndex, reading, kb})
       break
     case 'tool.session-offer-correction':
-      outcome = await executeSessionOfferCorrection(call, {sessionState, workingMemory, wireById, resolveWireText, turnIndex, kb})
+      outcome = await executeSessionOfferCorrection(call, {sessionState, workingMemory, wireById, resolveWireText, turnIndex, kb, reading})
       break
     case 'tool.session-apply-correction':
       outcome = executeSessionApplyCorrection(call, {sessionState, workingMemory, turnIndex})
