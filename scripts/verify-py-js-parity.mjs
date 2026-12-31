@@ -164,6 +164,7 @@ export async function verifyPyJsParity({
     if (!res.ok) continue
     replayedConvs.push({conv, steps: res.steps})
     for (const st of res.steps) {
+      if (st.unsupervisedSetupFallback) continue
       const tKey = JSON.stringify(st.decisions.map(d => d.call ?? 'STOP'))
       let m = sigVotes.get(st.inputSignature)
       if (!m) {
@@ -256,7 +257,7 @@ export async function verifyPyJsParity({
           }))
           .digest('hex')
         const tKey = JSON.stringify(expectedStep.decisions.map(d => d.call ?? 'STOP'))
-        const keepEpisode = canonicalSig.get(inputSig) === tKey
+        const keepEpisode = !expectedStep.unsupervisedSetupFallback && canonicalSig.get(inputSig) === tKey
 
         const batchStore = new Map()
         let reasonState = currentState.reasonState
