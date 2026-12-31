@@ -2,7 +2,19 @@
 
 [English](CIRCUITS.md) · Propunere de arhitectură · 31 decembrie 2026 · Neimplementată în demo
 
-**Ideea centrală este să învățăm două lucruri diferite.** Din soluții verificate extragem proceduri pe care le putem refolosi. Din enunțuri și conversații învățăm când se potrivește fiecare procedură, ce argumente primește și când trebuie schimbată strategia. Cu cât sistemul are mai multă experiență, cu atât mai puține lucruri ar trebui să construiască de la zero.
+## Prioritatea actuală
+
+**Vrem ca sistemul să poată învăța metode noi și să le combine, fără să-i schimbăm codul pentru fiecare clasă de probleme.** Primul lucru pe care trebuie să-l construim este procesul complet prin care mai multe rezolvări dau naștere unei proceduri reutilizabile. Aceasta poate deveni apoi o parte din altă procedură învățată prin același proces.
+
+**Putem preda sistemului o metodă pe care o cunoaștem deja.** Autorul datelor contează pentru proveniență. Mecanismul prin care se formează procedura stabilește ce a învățat sistemul.
+
+- **Învățare din exemple pregătite de noi.** Folosim inclusiv codul nostru ca să producem probleme, valori intermediare, decizii și rezultate. Variem separat condițiile care schimbă metoda și detaliile care ar trebui să o lase neschimbată. Dacă sistemul deduce din aceste exemple o procedură parametrizată pe care o poate executa și combina singur, procedura este învățată.
+- **Descoperire din programe.** Putem da ca date de antrenare și programe scrise de noi. Sistemul caută singur ce părți merită păstrate, ce rămâne comun și ce trebuie să devină argument. O metodă cunoscută și redescoperită astfel este la fel de utilă ca una nouă.
+- **Ce excludem.** Nu introducem direct procedura dorită, nici tradusă mecanic în fire, nici ascunsă într-o operație de bază, într-o regulă de deducție, în datele oferite la rulare sau într-un apel către codul original. Traducerea unui program este permisă ca pregătire a datelor. Nu este suficientă pentru a-l admite în memoria comună.
+
+**Cum păstrăm generalitatea.** La o familie nouă de probleme trebuie să putem adăuga exemple și să reluăm procesul de învățare cu aceleași mecanisme. Dacă pentru a reuși trebuie să introducem o regulă care recunoaște familia sau care îi furnizează rezolvarea, tocmai am identificat o lipsă în arhitectură. O consemnăm și lucrăm la reprezentarea sau operația generală care lipsește. Nu închidem cazul printr-o excepție.
+
+**Prima dificultate tehnică este alegerea granițelor unei funcții.** O procedură prea specifică reproduce o singură rezolvare. Una prea generală lasă aproape toată munca în seama apelantului. Căutăm structura care păstrează relațiile esențiale, transformă diferențele utile în parametri și reduce munca necesară când o compunem cu alte metode. Verificăm și ce legături trebuie păstrate când aceeași informație este folosită în mai multe ramuri.
 
 Un circuit SOP Lang poate reprezenta o funcție. Când îl folosim într-un plan mai mare, modelul îl poate alege ca întreg. O funcție nouă devine disponibilă printr-o referință în memorie. Rețeaua trebuie să învețe să aleagă după sens și condiții de aplicare, inclusiv când n-a mai întâlnit numele funcției.
 
@@ -14,9 +26,9 @@ Un circuit SOP Lang poate reprezenta o funcție. Când îl folosim într-un plan
 |---|---|
 | Limbajul SOP Lang și executorul general pentru valori, operații elementare, referințe, funcții, condiții și repetare | Ce operații formează împreună o metodă, ce se poate reutiliza, ce intrări și ce rezultate trebuie să aibă metoda |
 | Un mecanism care compară soluții, extrage structuri comune și le verifică | Biblioteca de proceduri, inclusiv metode mai complexe construite din cele învățate anterior |
-| O rețea care poate indica funcții prin referințe și lega argumente | Când merită folosită fiecare metodă, ce rezultate intermediare se combină și cum se adaptează la o cerere nouă |
+| O rețea care poate indica funcții prin referințe și poate lega argumente | Când merită folosită fiecare metodă, ce rezultate intermediare se combină și cum se adaptează la o cerere nouă |
 
-**Rolul codului actual.** Îl folosim în pregătirea datelor. Putem varia intrările, urmări calculele, identifica situațiile în care două alegeri se comportă diferit și compara soluțiile obținute. Păstrăm separat implementări de referință pentru a verifica ce a fost descoperit independent. Un algoritm pe care l-am dat ca sursă de învățare nu poate fi și dovada că sistemul l-a descoperit independent.
+**Comparația cu ce știm deja.** Putem compara comportamentul și structura circuitelor obținute cu algoritmii din codul nostru. Dacă le-am folosit și la pregătirea exemplelor, descriem rezultatul ca învățare ghidată. O soluție diferită poate fi la fel de corectă.
 
 ### Cum se formează o procedură
 
@@ -96,6 +108,12 @@ O combinație verificată care reapare în soluții diferite poate deveni ea în
 4. **Decision** aparține vsaLLM. Poate folosi o procedură, adapta argumentele, combina proceduri, cere o informație sau deschide un subscop. Caută din nou pentru fiecare subscop. Construiește doar partea care lipsește. Aceasta este strategia pe care vrem să o învețe, fără o succesiune obligatorie impusă prin cod.
 5. **Execution** rulează circuitul ales cu argumentele alese, verifică tipurile și produce rezultatul, dovezile și eventualele limite.
 6. **Update** păstrează efectele autorizate și leagă rezultatul de scopul pentru care a fost calculat. Următoarea decizie vede ce s-a rezolvat, ce trebuie comunicat și ce a rămas deschis.
+
+### Cum folosim exemplele când nu avem programul
+
+Putem învăța și din perechi de intrări și rezultate. În pregătirea datelor căutăm compoziții ale operațiilor elementare și ale procedurilor deja învățate. Dinspre rezultat căutăm ce l-ar putea produce. Dinspre intrări păstrăm calculele intermediare care ar putea fi refolosite. Dacă avem urme de execuție, ele restrâng căutarea. Păstrăm alternativele care explică observațiile. Dacă două ipoteze se comportă diferit pe alte intrări, putem cere codului nostru de referință rezultate tocmai pentru acele intrări.
+
+Costul căutării poate crește foarte mult. De aceea folosim și programe complete, din care avem direct dependențele. Dacă exemplele nu disting ipotezele, păstrăm incertitudinea. Nu alegem de mână algoritmul pe care speram să îl învețe.
 
 ### Granița dintre limbaj și proceduri
 
@@ -266,7 +284,7 @@ Un circuit de calcul nu poate salva pe ascuns date despre utilizator, răspunde 
 ### 4.1 Când poate un circuit să folosească rezultatul altuia
 
 - **Identitatea.** O ieșire păstrează apelul, intrările și subiectul despre care s-a calculat. Mai multe rezultate despre același subiect pot fi legate prin aceeași referință. Dacă provin din colecții separate, modelul alege criteriul de asociere. Poziția în listă și egalitatea valorilor nu stabilesc în sine identitatea.
-- **Sensul.** O procedură își declară condițiile și ce poate garanta. Un rezultat poate fi suficient pentru un subscop și insuficient pentru altul. Păstrăm răspunsul parțial, ce s-a demonstrat, ce lipsește și motivul opririi. Algoritmul poate schimba metoda internă numai păstrând obiectivul ales de model.
+- **Sensul.** O procedură își declară condițiile și ce poate garanta. Un rezultat poate fi suficient pentru un subscop și insuficient pentru altul. Păstrăm răspunsul parțial, ce s-a demonstrat, ce lipsește și motivul opririi. O valoare necunoscută poate avea limite cunoscute numai dacă premisele le justifică. Algoritmul poate schimba metoda internă numai păstrând obiectivul ales de model.
 - **Ipotezele.** O simulare poate schimba ori ascunde un singur atribut fără să modifice situația reală. Fiecare rezultat păstrează ipoteza și sursele de care depinde, inclusiv versiunea unei colecții folosite în întregime. O corecție retrage doar justificările care și-au pierdut suportul. Retragerea unei premise nu dovedește contrariul ei.
 - **Execuția.** O intrare deschisă permite continuarea planificării. Un apel nu se execută cu argumente obligatorii omise, chiar dacă există un singur candidat. După alegerea execuției, numai dependențele explicite ale circuitului pur permit calculul automat al pașilor interiori.
 - **Răspunsul.** Modelul indică ce scopuri acoperă răspunsul. Separăm rezultatul calculat de informația comunicată efectiv. O propoziție poate conține mai multe cerințe. Un apel nu marchează drept folosite toate propozițiile din fragment. Nici acoperirea tuturor propozițiilor nu dovedește că toate cerințele au primit răspuns.
