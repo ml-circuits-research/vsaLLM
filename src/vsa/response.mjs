@@ -31,6 +31,10 @@ export function offerChoices(action,evidence,trace) {
   if (trace.recall) {
     const {length,age,inside,shape,atBoundary}=trace.recall
     cues.push('span='+length,'age='+age,'inside='+inside,'shape='+shape,'boundary='+atBoundary)
+    if (trace.recall.versions!=null) {
+      const {support,versions} = trace.recall
+      cues.push('versioned='+(versions>0),'supported='+support?.active,'linked='+support?.slot)
+    }
   }
   // Preserve the typed relational match features for every candidate,
   // including declining. The response model must learn whether they suffice.

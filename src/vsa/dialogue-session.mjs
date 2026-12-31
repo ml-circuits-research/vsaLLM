@@ -8,6 +8,7 @@ import {frame, intentChoices, recallChoices, responseChoices} from './dialogue-c
 import {linkMentions} from './mention-choices.mjs'
 import {ground} from './relation-grounding.mjs'
 import {choose} from './choice-memory.mjs'
+import {applyUpdates,updateProposals} from './update-choices.mjs'
 import {derive,goalView,solveArithmetic} from './specialists.mjs'
 
 export function solveGoal(procedural, goal) {
@@ -33,23 +34,38 @@ function decide(model,trace,slot,menu) {
 }
 
 export function dialogueSession({reader,conversation,deduction,procedural,identity,linkReferences=false,kb,observeOffer}) {
-  const history = [], sessionState = {facts:[],consequences:[]}
+  const history = [], sessionState = {facts:[],consequences:[],values:[]}
   const {model,library} = conversation
   return {
     async turn(text) {
       const current = frame(reader.read(text))
       const trace = {identity,decisions:[],turn:history.length}
-      const action = decide(model,trace.decisions,'action',intentChoices(history,current,{knowledge:!!conversation.lookupLibrary}))
+      const action = decide(model,trace.decisions,'action',intentChoices(history,current,
+        {knowledge:!!conversation.lookupLibrary,updates:!!conversation.updateHead}))
       const evidence = {}
+      if (action==='update') {
+        const head = conversation.updateHead
+        const output = updateProposals(head.model,head.library,current,sessionState.values)
+        const commit = applyUpdates(sessionState.values,history.length,current,head.library,output)
+        trace.update = {...output,commit}
+      }
       if (action === 'recall') {
-        const first = decide(model,trace.decisions,'start',recallChoices(history,current))
-        const last = first && decide(model,trace.decisions,'end',recallChoices(history,current,first))
+        const selector = conversation.recallHead ?? model
+        const state = sessionState.values
+        const first = decide(selector,trace.decisions,'start',recallChoices(history,current,null,state))
+        const last = first && decide(selector,trace.decisions,'end',recallChoices(history,current,first,state))
         if (last) {
           const reading = history[first.turn].reading
           evidence.value = reading.resolve(first.index,last.index)
           trace.recall = {turn:first.turn,age:history.length-first.turn,length:last.index-first.index+1,
             inside:current.tokens.includes(reading.tokens[first.index]),
             shape:shapeOf(evidence.value),atBoundary:last.index===reading.slots[first.index]?.last}
+          if (conversation.updateHead) {
+            const link = state.find(s=>s.turn===first.turn && s.first===first.index && s.last===last.index)
+            trace.recall.versions=state.length
+            if (link) trace.recall.support = {version:link.version,active:link.active,
+              service:link.service,slot:link.slot,previous:link.previous}
+          }
         }
       }
       if (action==='lookup') {

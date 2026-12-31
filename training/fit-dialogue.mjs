@@ -15,6 +15,7 @@ import {dialogueSession} from '../src/vsa/dialogue-session.mjs'
 import {trainKnowledge} from './knowledge-choices.mjs'
 import {loadHostedKnowledge} from './build-circuit-knowledge.mjs'
 import {reservedForResponse,trainResponses} from './response.mjs'
+import {attachUpdates,trainRecall} from './versioned-recall.mjs'
 
 const [name,...flags] = process.argv.slice(2)
 const linkReferences = true
@@ -30,6 +31,8 @@ const hygiene = loadExclusions()
 const linked = JSON.parse(readFileSync(join(SOPWORLDS_ROOT,
   'sop-llm-dataset/datasets/common/simulation/batches/vsaLLM/vsaLLM/dialogue-v1/manifest.json'))).related
 const provenance = {...memory.provenance,chunker,wasm,specialists:{},linkReferences,knowledge:knowledge.provenance,catalog}
+const updateRun = flags.find(f=>f.startsWith('--updates='))?.slice(10)
+const updateHead = updateRun && attachUpdates(updateRun,memory,provenance)
 function specialist(data,run) {
   const fit = loadFit(join(REPO_ROOT,'runs',run))
   const {model,batch,checks} = data.provenance
@@ -95,17 +98,19 @@ function* observations() {
       const current = cached.get(t.say)
       prefix.push(t.say)
       const final = i===row.turns.length-1
-      const action = final ? row.action : row.action==='query' ? 'assert' : 'stop'
+      const labeled = row.updates?.some(u=>u.turn===i)
+      const action = final ? row.action : labeled ? 'update' : row.action==='query' ? 'assert' : 'stop'
       const key = JSON.stringify([prefix,action])
-      if (!final && (seen.has(key)||row.action==='lookup')) {
+      if (!final && (seen.has(key)||row.action==='lookup'||(row.updates && !labeled))) {
         counts.identicalPrefix++
         history.push({reading:current})
         continue
       }
       seen.add(key)
-      const choices = intentChoices(history,current,{knowledge:true})
+      if (labeled) counts.updates=(counts.updates??0)+1
+      const choices = intentChoices(history,current,{knowledge:true,updates:!!updateHead})
       yield supervise('intent',choices,[choices.candidates.indexOf(action)])
-      if (action==='recall') {
+      if (action==='recall' && !updateHead) {
         const tokens = wordsOf(row.answer).map(w=>norm(w.text))
         const starts = recallChoices(history,current)
         const matches = starts.candidates.flatMap((ref,k)=>{
@@ -126,21 +131,67 @@ function* observations() {
   }
 }
 
-const training = {get length(){return counts.linking+counts.binding+counts.lookup+counts.intent+counts.start+counts.end},
+const training = {get length(){return counts.linking+counts.binding+counts.lookup+counts.intent+(counts.start??0)+(counts.end??0)},
   [Symbol.iterator]:observations}
 async function finish(conversation) {
-  const lookupLibrary = support.library
+  const heads = {lookupLibrary:support.library}
+  const settings = {reader,deduction,procedural,linkReferences,kb}
+  if (updateHead) {
+    heads.updateHead=updateHead
+    const trained=await trainRecall(memory.train.filter(actor),{...settings,conversation:{...conversation,...heads}})
+    heads.recallHead=trained.recallHead
+    provenance.recallFit=trained.summary
+  }
   const rows = [...examples('train')].filter(reservedForResponse)
-  const {response,summary} = await trainResponses(rows,{reader,conversation:{...conversation,lookupLibrary},deduction,procedural,linkReferences,kb},hygiene,exclusionReason)
+  const {response,summary} = await trainResponses(rows,{...settings,conversation:{...conversation,...heads}},hygiene,exclusionReason)
   provenance.responseFit = summary
-  return {lookupLibrary,response}
+  return {...heads,response}
 }
 async function evaluate(conversation) {
   const groups = {}
+  const changes = {aligned:0,labeledTurns:0,authorized:0,labels:0,roleAndSpan:0,
+    priorLinks:0,bothVersions:0,unlabeledWrites:0,invalid:0,finalSupported:0,answerWithSupport:0,
+    linkedActive:0,linkedSuperseded:0}
   for (const row of examples('held')) {
     const session = dialogueSession({reader,conversation,deduction,procedural,linkReferences,kb})
     let last
-    for (const t of row.turns) last = await session.turn(t.say)
+    const values=[]
+    if (row.updates) changes.aligned++
+    for (const [turn,t] of row.turns.entries()) {
+      last = await session.turn(t.say)
+      const u=last.trace.update
+      const labels=row.updates?.filter(a=>a.turn===turn)??[]
+      if (labels.length) {
+        changes.labeledTurns++
+        changes.authorized+=+!!u
+      }
+      if (u && !u.commit.accepted) changes.invalid++
+      const added=u?.commit.accepted?u.proposals:[]
+      if (!labels.length) changes.unlabeledWrites+=added.length
+      const spans=wordsOf(t.say)
+      for (const a of labels) {
+        changes.labels++
+        const p=added.find(x=>x.service===a.service && x.slot===a.slot &&
+          spans[x.first].start===a.start && spans[x.last].end===a.exclusiveEnd)
+        changes.roleAndSpan+=+!!p
+        if (a.previous) {
+          changes.priorLinks++
+          const prior=p?.previous==null?null:values[p.previous]
+          if (prior?.turn===a.previous.turn && prior.start===a.previous.start &&
+              prior.exclusiveEnd===a.previous.exclusiveEnd) changes.bothVersions++
+        }
+      }
+      for (const p of added) values.push({turn,start:spans[p.first].start,exclusiveEnd:spans[p.last].end})
+    }
+    const link=last.trace.recall?.support
+    if (link) changes[link.active?'linkedActive':'linkedSuperseded']++
+    if (row.support) {
+      changes.finalSupported++
+      if (last.trace.response==='answer' && link?.active && link.slot===row.target.slot &&
+          link.service===row.target.service && values[link.version-1]?.turn===row.support.turn &&
+          values[link.version-1]?.start===row.support.start &&
+          values[link.version-1]?.exclusiveEnd===row.support.exclusiveEnd) changes.answerWithSupport++
+    }
     const action = last.trace.decisions[0].selected
     const group = groups[row.lookup?.field ?? row.action] ??= {total:0,declined:0,finalAction:0,empty:0,right:0,byAction:{}}
     group.total++
@@ -154,7 +205,7 @@ async function evaluate(conversation) {
       group.right+=+(error<=Number.EPSILON*row.expression.flat(Infinity).length*Math.max(1,Math.abs(row.answer)))
     } else group.right+=+(norm(last.reply)===norm(wordsOf(row.answer).map(w=>w.text).join(' ')))
   }
-  return {groups}
+  return updateHead ? {groups,changes} : {groups}
 }
 console.log(JSON.stringify({stage:'prepared',name,trial,coverage}))
 await saveFit({name,trial,decisions:training,library,provenance,evaluate,finish})

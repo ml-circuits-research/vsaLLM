@@ -91,3 +91,27 @@ export function updateProposals(model, library, current, state) {
   trace.reason = step.value.reason
   return {proposals: step.value.proposals, trace}
 }
+
+// Prepare the entire transaction before superseding any earlier observation.
+// A syntactically valid prefix is not a completed decision.
+export function applyUpdates(state, turn, current, library, {proposals,trace}) {
+  const before = state.length
+  const rejected = reason => ({accepted:false,before,after:before,reason})
+  if (trace.reason !== 'stop' && trace.reason !== 'end-of-input') return rejected(trace.reason)
+  const staged = []
+  for (const item of proposals) {
+    const {first,last,value,previous} = item
+    if (!Number.isInteger(first) || !Number.isInteger(last) || first < 0 ||
+        last < first || last >= current.tokens.length || first <= staged.at(-1)?.last ||
+        value !== current.resolve(first,last)) return rejected('invalid-evidence')
+    if (!library.some(s=>sameRole(s,item)) || staged.some(s=>sameRole(s,item))) return rejected('invalid-role')
+    const prior = state.findIndex(s=>s.active && sameRole(s,item))
+    if (previous !== (prior < 0 ? null : prior)) return rejected('invalid-predecessor')
+    staged.push({...item,active:true,turn,version:before+staged.length+1})
+  }
+  for (const item of staged) {
+    if (item.previous!==null) state[item.previous].active=false
+    state.push(item)
+  }
+  return {accepted:true,before,after:state.length}
+}

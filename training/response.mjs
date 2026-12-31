@@ -46,7 +46,8 @@ export async function trainResponses(rows,settings,exclusions,exclusionReason) {
     }})
     for (const [i,t] of row.turns.entries()) {
       await session.turn(t.say)
-      if (i!==row.turns.length-1 && last.action==='assert' && row.action==='query') {
+      if (i!==row.turns.length-1 && ((last.action==='assert' && row.action==='query') ||
+          (last.action==='update' && row.action==='recall' && row.answer!=null && row.updates?.some(u=>u.turn===i)))) {
         training.push({alternatives:last.menu.alternatives,targets:[last.menu.candidates.indexOf('stop')]})
         counts.targets.stop = (counts.targets.stop??0)+1
       }

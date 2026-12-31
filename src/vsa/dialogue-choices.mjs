@@ -17,7 +17,7 @@ export function frame(reading) {
     resolve:(first,last)=>words.slice(first,last+1).join(' ')}
 }
 
-export function intentChoices(history,current,{knowledge=false}={}) {
+export function intentChoices(history,current,{knowledge=false,updates=false}={}) {
   const {tokens,amounts,slots,gaps} = current
   const past = history.flatMap(t=>t.reading.tokens)
   const keys = new Set(['bias','first='+!past.length,'now='+amounts.length,
@@ -35,12 +35,13 @@ export function intentChoices(history,current,{knowledge=false}={}) {
   if (past.length) actions.push('recall','solveHistory')
   actions.push('solve')
   if (knowledge) actions.push('lookup')
+  if (updates) actions.push('update')
   return menu('act',actions,[...keys])
 }
 
 // Candidate references are generated uniformly from the exchange record.
 // The start and end are chosen separately. A span cannot cross a turn.
-export function recallChoices(history,current,anchor=null) {
+export function recallChoices(history,current,anchor=null,state=[]) {
   const candidates = [null], role = anchor ? 'finish' : 'start'
   const alternatives = [[[role,'none']]]
   const request = new Set(current.tokens)
@@ -50,6 +51,7 @@ export function recallChoices(history,current,anchor=null) {
     const age = history.length-turn
     const matches = tokens.map(w=>request.has(w))
     const count = matches.filter(Boolean).length
+    const links = state.filter(s=>s.turn===turn)
     for (let i=anchor?.index ?? 0; i<words.length; i++) {
       const c = slots[i]
       const from = anchor?.index ?? i
@@ -58,6 +60,14 @@ export function recallChoices(history,current,anchor=null) {
         'role='+c?.role, 'kind='+c?.kind, 'marker='+c?.marker, 'fromEnd='+(c?.last-i),
         'fromStart='+(i-c?.first), 'matches='+count, 'inQuestion='+matches[i],
         'boundary='+(i===c?.last)+'/'+(i===c?.first), 'length='+(i-from+1)]
+      // All source spans stay eligible, including historical values. The
+      // selector learns the relevance of a version to this particular query.
+      for (const s of links) {
+        if (from!==s.first || (anchor && i!==s.last)) continue
+        features.push('active='+s.active,'changed='+(s.previous!==null),'field='+s.slot,
+          'scope='+s.service,'stateSize='+(s.last-s.first+1))
+        for (const w of request) features.push('ask='+w+'/'+s.slot,'version='+w+'/'+s.active)
+      }
       if (anchor) {
         features.push('chunk='+(c===slots[from]),'size='+(c?.last-from),
           'start='+tokens[from]+'/'+(i-from),'left='+tokens[from-1]+'/'+(i-from))
