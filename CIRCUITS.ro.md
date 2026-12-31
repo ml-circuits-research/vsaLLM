@@ -30,10 +30,18 @@ Un circuit SOP Lang poate reprezenta o funcție. Când îl folosim într-un plan
 
 **Comparația cu ce știm deja.** Putem compara comportamentul și structura circuitelor obținute cu algoritmii din codul nostru. Dacă le-am folosit și la pregătirea exemplelor, descriem rezultatul ca învățare ghidată. O soluție diferită poate fi la fel de corectă.
 
+### Cum prelucrăm codul pe care îl avem
+
+**Memoria pornește goală o singură dată.** La analiza fiecărui program încercăm mai întâi să reconstruim soluția cu procedurile învățate până atunci. Când reușim, obținem un exemplu nou de folosire a lor. Nu avem nevoie de o definiție nouă pentru fiecare rezolvare.
+
+Codul scris de noi ne ajută și la **descoperirea granițelor**. Putem urmări ce informații citește o parte a programului, ce decizii depind de ele și care rezultate intermediare sunt folosite împreună. Variem separat datele și condițiile. Astfel putem observa ce rămâne stabil, ce trebuie parametrizat și unde două metode încetează să fie echivalente. Numele funcțiilor și împărțirea în fișiere din programul inițial sunt indicii pentru analiză, fără autoritate asupra viitoarei biblioteci.
+
+Căutăm o metodă nouă în două locuri. În părțile care rămân neacoperite și în **combinațiile de metode cunoscute care reapar împreună**. A doua situație permite învățarea la un nivel superior chiar dacă putem deja executa fiecare pas. Păstrăm accesul la structura internă. Dacă gruparea veche ascunde o structură comună mai bună, putem redeschide acel circuit și compara alte împărțiri. Astfel ordinea în care întâlnim programele nu fixează definitiv biblioteca.
+
 ### Cum se formează o procedură
 
 1. **Reprezentăm soluții întregi.** Din programe de antrenare obținem circuitele elementare și relațiile dintre rezultate. Păstrăm condițiile, ordinea și schimbările de stare care contează pentru rezultat. La prima trecere nu avem încă proceduri comune.
-2. **Descoperim ce se repetă.** Căutăm structuri comune în soluții diferite, chiar dacă autorii le-au împărțit în funcții diferite. Învățăm unde merită trasată granița unei proceduri. Ceea ce diferă între utilizări poate deveni parametru, inclusiv o altă funcție.
+2. **Încercăm refolosirea, apoi descoperim ce se repetă.** Comparăm cu procedurile deja învățate. Căutăm structuri comune în soluții diferite, chiar dacă autorii le-au împărțit în funcții diferite. Învățăm unde merită trasată granița unei proceduri. Ceea ce diferă între utilizări poate deveni parametru, inclusiv o altă funcție.
 3. **Verificăm prin înlocuire.** Refacem soluțiile folosind procedura propusă și verificăm că păstrează comportamentul relevant. Urmărim dacă aceeași structură poate fi folosită în alte combinații. Dacă doar am tradus o funcție existentă, consemnăm traducerea separat. Dacă avem numai intrări și răspunsuri, ele pot verifica ipoteze, dar nu ne spun singure ce algoritm le-a produs.
 4. **Repetăm la nivelul următor.** O procedură verificată devine disponibilă ca unitate în alte circuite. Aplicăm din nou același mecanism asupra soluțiilor rescrise. Astfel pot apărea proceduri mai puternice fără să proiectăm noi câte o unealtă pentru fiecare familie de probleme.
 5. **Învățăm folosirea lor.** Din aceleași soluții reconstruim ce informații avea modelul la fiecare alegere. Îl antrenăm să găsească metode, să compună apeluri, să refolosească rezultate și să construiască partea pentru care încă nu are o metodă.
@@ -58,7 +66,7 @@ Un **circuit** este o metodă reutilizabilă din `proceduralMemory`. Un **apel**
 | Aceeași operație trebuie aplicată repetat | Modelul alege o funcție și cum se aplică. Circuitul execută iterația, ramificarea sau recursia și transmite starea între pași. |
 | Se schimbă o premisă ori apare o cerință nouă | Urmărim dependențele. Păstrăm rezultatele încă valabile și redeschidem ce a rămas fără justificare. |
 
-Aceste relații se pot combina la orice nivel. Nu le folosim drept categorii de mesaje. Diferența esențială este între **am nevoie de toate aceste rezultate** și **am mai multe căi de a obține același rezultat**. Putem reprezenta ambele în același graf. În primul caz trebuie satisfăcute toate intrările necesare. În al doilea, o cale justificată poate fi suficientă.
+Aceste relații se pot combina la orice nivel. Le reprezentăm prin referințe la rezultate și prin premisele de care depinde fiecare rezultat. Referința indică apelul, ieșirea, proprietatea folosită și versiunea. La reunire verificăm compatibilitatea premiselor. Două justificări independente ale aceleiași concluzii rămân separate, astfel încât pierderea uneia să nu o anuleze și pe cealaltă. Diferența esențială este între **am nevoie de toate aceste rezultate** și **am mai multe căi de a obține același rezultat**. Putem reprezenta ambele în același graf. În primul caz trebuie satisfăcute toate intrările necesare. În al doilea, o cale justificată poate fi suficientă.
 
 ### Cum descoperim ce se leagă de ce
 
@@ -69,6 +77,8 @@ Aceste relații se pot combina la orice nivel. Nu le folosim drept categorii de 
 **Unde se întâlnesc.** Pentru fiecare intrare, modelul vede ce se cere acolo și ce oferă sursele disponibile. Trebuie să poată indica un fapt, un rezultat, o parte a unui rezultat sau chiar o funcție. Dacă nicio sursă nu ajunge, poate construi încă un subcircuit. Dacă alegerea nu mai poate fi justificată, poate revizui acea parte din plan. O lipsă a sistemului și o informație pe care doar interlocutorul o poate furniza cer reacții diferite.
 
 **Cum alegem o combinație coerentă.** Legăturile pot depinde una de alta. Dacă două intrări trebuie să descrie același obiect, alegerea sursei pentru prima restrânge sursele valide pentru a doua. Propun ca modelul să vadă legăturile deja alese când o prezice pe următoarea. Astfel poate construi treptat un apel fără să enumerăm toate combinațiile posibile. Când mai multe variante rămân plauzibile, le păstrăm separat până avem suficiente informații pentru a decide.
+
+**Cum evităm să depindem de prima alegere.** Modelul poate deschide un subscop precizând ce rezultat lipsește, pentru ce subiect și în ce rol, chiar dacă metoda nu e încă disponibilă. Poate selecta mai multe încercări de calcul izolate. Executorul verifică numai variantele alese și întoarce dovezi ori erori. vsaLLM decide ce păstrează, dacă mai caută sau se oprește. Încercările nu pot produce efecte în sesiune. Epuizarea resurselor nu dovedește că nu există soluție.
 
 **Ce păstrăm între decizii.** Starea de execuție păstrează graful apelurilor și rezultatele. `workingMemory` prezintă pentru alegerea curentă scopul, intrările deschise, rezultatele relevante și metodele disponibile. După un rezultat nou putem relua căutarea pentru ce a rămas de rezolvat. Modelul poate cere detalii prin referințe, fără să primească din nou toate datele procesate. `sessionState` păstrează scopurile care continuă în conversație și informațiile confirmate. `history` păstrează ce s-a întâmplat. O valoare intermediară nu devine automat un fapt despre lume.
 
@@ -120,6 +130,25 @@ Costul căutării poate crește foarte mult. De aceea folosim și programe compl
 O operație elementară trebuie să poată fi definită independent de problema utilizatorului. Refolosim din jsMiniBrain semantica funcțiilor, a controlului execuției și a circulației valorilor. Nu ascundem un algoritm complet într-o operație a interpretorului, într-o concluzie pregătită în `Deduction` sau într-un apel la o implementare externă. Înaintea extragerii publicăm inventarul operațiilor de bază și îl păstrăm stabil. O procedură descoperită trebuie să poată fi desfăcută până la aceste operații.
 
 Folosim codul actual pentru generarea problemelor și pentru verificări independente, în afara execuției noului model. Dacă o funcție existentă a fost folosită pentru a produce exemple, marcăm originea lor. Când acestea sunt doar intrări și ieșiri, nu le atribuim o succesiune inventată de apeluri. Când avem execuții, distingem dependențele observate pe acele intrări de comportamentul general al programului. O definiție creată în conversație rămâne locală.
+
+### Cum accesează un circuit sistemul cognitiv
+
+**Metoda poate primi ca argument o sursă de informații.** Un circuit poate avea nevoie de o valoare cunoscută la începutul apelului sau de o relație pe care va trebui să o consulte pentru obiecte descoperite în timpul calculului. Al doilea caz este esențial pentru algoritmi generali.
+
+Propun o interfață comună, prin referințe SOP Lang. Numele de mai jos descriu roluri. Schema efectivă rămâne de proiectat.
+
+| Ce poate primi circuitul | Ce permite |
+|---|---|
+| O valoare sau o colecție identificată | Folosește fapte din `knowledgeBase`, starea confirmată din `sessionState`, un episod din `history` sau un rezultat intermediar vizibil în `workingMemory`. |
+| Acces la o relație precisă, doar pentru citire | Circuitul poate calcula pe parcurs cheile după care citește. Relația, domeniul permis și versiunea datelor sunt fixate la apel. Rezultatele păstrează referințele, sursele, ipotezele și eventualele lipsuri. |
+| O altă procedură învățată | Aplică funcția aleasă explicit de vsaLLM sau deja legată în definiția verificată. Poate astfel folosi aceeași metodă cu alte transformări ori criterii. |
+| O concluzie susținută de `Deduction` | Folosește ce s-a stabilit, cu premisele și limitele sale. O implicație încă nedovedită rămâne deschisă. |
+
+**Ce rămâne în afara circuitului.** vsaLLM alege scopul, sursele și procedurile. O citire printr-o relație deja primită este parte din execuția circuitului. Dacă apare nevoia unei alte surse, a unei deducții noi sau a unei metode încă nealese, circuitul poate returna rezultatul parțial și intrarea care lipsește. Păstrăm locul de reluare. `Retrieval` și `Deduction` pot pregăti noi posibilități, iar vsaLLM decide cum continuă. Circuitul nu primește acces liber la text, la alte unelte sau la scrieri în sesiune.
+
+**Ce învățăm din cod.** Identificăm citirile de date separat de calculele făcute cu ele. Unde sursa poate varia fără să schimbe metoda, o transformăm într-un parametru. La antrenare păstrăm și alegerea sursei, și citirile efectiv cerute, inclusiv cele motivate de rezultate intermediare. Verificăm reutilizarea aceleiași metode cu surse diferite care oferă aceeași relație. Un acces arbitrar la cod extern rămâne o dependență nereprezentată.
+
+**Ce avem deja.** În jsMiniBrain există referințe între operații, funcții, condiții, iterații cu stare și urme de execuție. Căutarea în catalog este disponibilă politicii care construiește programul. Interpretorul nu are încă interfața de mai sus. Refolosim semantica de calcul și legăturile dintre valori. Nu preluăm întreg meniul de operații ca vocabular elementar.
 
 ### Ce producem dintr-un lot de antrenare
 
@@ -459,9 +488,9 @@ O submulțime poate lăsa resurse libere. Poate fi chiar vidă când există luc
 Comparăm soluții de antrenare din probleme diferite. În exemplu avem o căutare între stări. Într-o altă problemă poate apărea aceeași structură de căutare, cu alte reguli de trecere între stări.
 
 1. Normalizăm numele locale și păstrăm ordinea operanzilor, legăturile și efectele. Indexăm fragmentele după structură pentru a evita comparațiile între toate perechile de programe.
-2. Pornim de la fragmente similare. Păstrăm structura comună și transformăm diferențele compatibile în parametri. Dacă diferența este un calcul complet, parametrul poate fi el însuși o funcție. Dacă aceeași valoare apare în două locuri legate, păstrăm dependența.
+2. Căutăm mai întâi potriviri cu structura și comportamentul procedurilor deja învățate. Comparăm fragmentele rămase și combinațiile de apeluri care se repetă. Păstrăm structura comună și transformăm diferențele compatibile în parametri. Dacă diferența este un calcul complet, parametrul poate fi el însuși o funcție. Dacă aceeași valoare apare în două locuri legate, păstrăm dependența.
 3. Un rezultat posibil este `cautăMinim(stareInițială, scop, alternative, tranziție, cost)`. Regula care verifică disponibilitatea oamenilor aparține exemplului de planificare. Căutarea poate fi reutilizată în alte domenii dacă sunt respectate condițiile ei de aplicare.
-4. Înlocuim fragmentele din programele inițiale cu apeluri ale funcției candidate. Păstrăm o abstracție dacă reduce descrierea întregii colecții, inclusiv definiția și argumentele, dacă păstrează comportamentul și dacă poate fi folosită pe alte probleme. Verificăm separat dacă modelului îi este mai ușor să o aleagă. O bibliotecă mare cu funcții aproape identice poate înrăutăți alegerea.
+4. Înlocuim fragmentele din programele inițiale cu apeluri ale funcției candidate. Păstrăm o abstracție dacă reduce descrierea întregii colecții, inclusiv definiția și argumentele, dacă păstrează comportamentul și dacă poate fi folosită pe alte probleme. Verificăm separat dacă modelului îi este mai ușor să o aleagă. O bibliotecă mare cu funcții aproape identice poate înrăutăți alegerea. Verificăm dacă delimitările propuse corespund și subproblemelor întâlnite în cereri. Frecvența în cod nu stabilește singură ce merită învățat.
 
 Derivăm biblioteca doar din antrenare. Când generăm etichete pentru o familie, verificăm și cazul în care biblioteca a fost construită fără acea familie. Altfel am putea învăța doar să recuperăm o soluție pe care tocmai am pus-o acolo.
 
