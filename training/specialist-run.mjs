@@ -7,11 +7,13 @@ import {gzipSync, gunzipSync} from 'node:zlib'
 import {createHash} from 'node:crypto'
 import {REPO_ROOT, SOPWORLDS_ROOT as root} from '../scripts/workspace-root.mjs'
 import {checkBatch, loadExclusions} from './quality/circuit-hygiene.mjs'
+import {fitKey} from './cache.mjs'
 import {fitChoices} from './fit-choice-memory.mjs'
 
 const sha = x => createHash('sha256').update(x).digest('hex')
 const revision = directory => execFileSync('git',['-C', directory,'rev-parse','HEAD'],{encoding:'utf8'}).trim()
 
+let exclusions
 export function source(model, batch) {
   const dataset = join(root, 'sop-llm-dataset')
   const dir = join(dataset,'datasets/common/simulation/batches/vsaLLM',model,batch)
@@ -22,7 +24,7 @@ export function source(model, batch) {
   const input = readFileSync(join(dir, file))
   const committed = execFileSync('git',['-C',dir,'show','HEAD:./' + file], {maxBuffer:64 * 1024 * 1024})
   assert.equal(sha(input), sha(committed))
-  const checks = checkBatch(dir, loadExclusions())
+  const checks = checkBatch(dir, exclusions ??= loadExclusions())
   assert(checks.ok, JSON.stringify(checks))
   execFileSync('python3',[join(root,'wireVM-webmeet/tools/check-batch.py'),dir,
     join(root,'nlu-demo/benchmarks/webmeet/cases/vsallm-dev')],{stdio:'inherit'})
@@ -40,6 +42,12 @@ export function source(model, batch) {
 
 export async function saveFit({name, trial, decisions, library, provenance, evaluate, finish}) {
   assert(/^[a-z0-9-]+$/.test(name))
+  const identity=JSON.parse(process.env.VSA_FIT_KEY ?? 'null')
+  assert(identity,'Use training/build.mjs to declare dependencies before fitting')
+  assert.deepEqual(fitKey({entries:[process.argv[1]],inputs:identity.inputs,options:identity.options}),identity)
+  assert(name.endsWith(identity.sha256))
+  provenance.fitKey=identity
+  provenance.format='learned-only/1'
   const start = performance.now()
   const options = trial ? {maxSteps:30} : {}
   const {model,settings,history,steps} = fitChoices(decisions, options)
