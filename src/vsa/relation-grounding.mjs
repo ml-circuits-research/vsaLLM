@@ -6,19 +6,27 @@ import {choose} from './choice-memory.mjs'
 const bind = (role, keys) => keys.map(k => [role, k])
 
 export function relationView(library, {words, chunks}, mode) {
-  if (mode !== 'assert' && mode !== 'query') throw Error('Invalid grounding mode')
+  if (!['assert','query','solveRelation'].includes(mode)) throw Error('Invalid grounding mode')
   const types = library.filter(s => s.mode === mode)
   const syntax = new Array(words.length)
   for (const c of chunks) syntax.fill(c, c.first, c.last + 1)
   const terms = words.map(w => w.toLowerCase())
   const shapes = words.map(shapeOf)
   const prefix = 'ground:' + mode + ':'
-  const objectWidths = [...new Set(types.flatMap(s => s.widths.object))].sort((a, b) => a - b)
+  // A goal always has a subject. Its selected schema determines whether it
+  // also has an object. Preserve the object-first order of existing policies.
+  const anchorSlot = mode === 'solveRelation' ? 'subject' : 'object'
+  const anchorWidths = [...new Set(types.flatMap(s => s.widths[anchorSlot]))].sort((a, b) => a - b)
+  function remainingSlots(schema) {
+    const slots = anchorSlot === 'object' ? ['subject'] : schema.arity === 1 ? [] : ['object']
+    if (schema.prop) slots.push('prop')
+    return slots
+  }
 
   // Enumerate references by learned slot widths. All positions compete,
   // including subjects appearing after the object. Index ranges are inclusive.
-  function pointers(slot, from, object, schema) {
-    const widths = schema ? schema.widths[slot] : objectWidths
+  function pointers(slot, from, anchor, schema) {
+    const widths = schema ? schema.widths[slot] : anchorWidths
     const role = prefix + slot
     const candidates = [null]
     const alternatives = [bind(role, ['none', 'remaining:' + (words.length - from)])]
@@ -27,7 +35,7 @@ export function relationView(library, {words, chunks}, mode) {
         const j = i + width - 1
         if (j >= words.length) continue
         const first = syntax[i], last = syntax[j]
-        const ref = object?.first ?? from
+        const ref = anchor?.first ?? from
         const distance = i - ref
         const features = [
           'width:' + width, 'at:' + i, 'end:' + (words.length - 1 - j),
@@ -39,7 +47,7 @@ export function relationView(library, {words, chunks}, mode) {
           'edges:' + terms[i - 1] + '/' + terms[j + 1],
           'value:' + terms[i], 'last:' + terms[j]
         ]
-        if (object) {
+        if (anchor) {
           features.push('request:' + (first?.request === syntax[ref]?.request),
             'verb:' + (first?.verb === syntax[ref]?.verb),
             schema.rel + ':gap:' + distance, schema.rel + ':left:' + terms[i - 1])
@@ -51,8 +59,8 @@ export function relationView(library, {words, chunks}, mode) {
     return {slot, candidates, alternatives}
   }
 
-  function schemas(object) {
-    const i = object.first
+  function schemas(anchor) {
+    const i = anchor.first
     const c = syntax[i]
     const keys = ['type', 'at:' + i, 'kind:' + c?.kind, 'marker:' + c?.marker, 'role:' + c?.role]
     for (let j = 0; j < terms.length; j++) {
@@ -63,14 +71,15 @@ export function relationView(library, {words, chunks}, mode) {
     }
     const alternatives = [[[prefix, 'unbound']]]
     for (const s of types) {
-      const role = [prefix, s.rel, s.prop, s.polarity, s.weight].join('/')
-      alternatives.push(bind(role, keys))
+      const role = [prefix, s.rel, s.prop, s.polarity, s.weight]
+      if (mode === 'solveRelation') role.push(s.arity)
+      alternatives.push(bind(role.join('/'), keys))
     }
     return {slot: 'schema', candidates: [null, ...types], alternatives}
   }
 
   const value = span => words.slice(span.first, span.last + 1).join(' ')
-  return {pointers, schemas, value}
+  return {pointers, schemas, value, anchorSlot, remainingSlots}
 }
 
 export function ground(model, library, reading, mode) {
@@ -85,26 +94,27 @@ export function ground(model, library, reading, mode) {
     trace.push({mode, slot, candidates, ...choice})
     return candidates[choice.best]
   }
-  // Anchor each fact on the next object mention. A null pointer is STOP.
+  // A null pointer is STOP. Only assertions repeat within this call.
   let from = 0
-  while (true) {
-    const object = select(view.pointers('object', from))
-    if (!object) break
-    const schema = select(view.schemas(object))
+  nextFact: while (true) {
+    const anchor = select(view.pointers(view.anchorSlot, from))
+    if (!anchor) break
+    const schema = select(view.schemas(anchor))
     if (!schema) break
-    const subject = select(view.pointers('subject', 0, object, schema))
-    if (!subject) break
-    const fact = {rel: schema.rel, subject: view.value(subject), object: view.value(object)}
-    if (schema.prop) {
-      const prop = select(view.pointers('prop', 0, object, schema))
-      if (!prop) break
-      fact.prop = view.value(prop)
+    const args = {[view.anchorSlot]:view.value(anchor)}
+    for (const field of view.remainingSlots(schema)) {
+      const span = select(view.pointers(field, 0, anchor, schema))
+      if (!span) break nextFact
+      args[field] = view.value(span)
     }
+    const fact = {rel:schema.rel, subject:args.subject}
+    if (args.object !== undefined) fact.object = args.object
+    if (args.prop !== undefined) fact.prop = args.prop
     if (schema.polarity !== undefined) fact.polarity = schema.polarity
     if (schema.weight !== undefined) fact.weight = schema.weight
     facts.push(fact)
-    if (mode === 'query') break
-    from = object.last + 1
+    if (mode !== 'assert') break
+    from = anchor.last + 1
   }
   return {facts, trace}
 }

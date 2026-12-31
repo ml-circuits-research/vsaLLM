@@ -1,9 +1,11 @@
 // Offline alignment of archived typed annotations to emitted token positions.
 // Gold fields select targets only. Runtime and training share relationView.
-import {readerInput} from '../src/vendor/nlu/reader-input.mjs'
+import {readerInput, wordsOf} from '../src/vendor/nlu/reader-input.mjs'
 import {relationView} from '../src/vsa/relation-grounding.mjs'
 
-const signature = (mode, p) => JSON.stringify([mode, p.rel, p.polarity, p.weight, p.prop !== undefined])
+const arity = p => p.object === undefined ? 1 : 2
+const signature = (mode, p) => JSON.stringify([mode, p.rel, p.polarity, p.weight, p.prop !== undefined,
+  ...(mode === 'solveRelation' ? [arity(p)] : [])])
 
 function inventory(rows) {
   const types = new Map()
@@ -11,6 +13,7 @@ function inventory(rows) {
     const key = signature(mode, p)
     if (!types.has(key)) {
       const type = {mode, rel: p.rel, prop: p.prop !== undefined, widths: {subject: [], object: [], prop: []}}
+      if (mode === 'solveRelation') type.arity = arity(p)
       if (p.polarity !== undefined) type.polarity = p.polarity
       if (p.weight !== undefined) type.weight = p.weight
       types.set(key, type)
@@ -23,7 +26,7 @@ function inventory(rows) {
   }
   for (const row of rows) {
     for (const p of row.premises) add('assert', p)
-    add('query', row.conclusion)
+    add(row.mode ?? 'query', row.conclusion)
   }
   return [...types.keys()].sort().map(key => {
     const type = types.get(key)
@@ -32,29 +35,50 @@ function inventory(rows) {
   })
 }
 
-function align(view, p, from) {
-  const pointers = view.pointers('object', from)
-  const anchor = pointers.candidates.findIndex(span => span && view.value(span) === p.object)
-  if (anchor < 1) return null
-  const object = pointers.candidates[anchor]
-  const schemas = view.schemas(object)
-  const type = schemas.candidates.findIndex(s => s && s.rel === p.rel && s.polarity === p.polarity &&
-    s.weight === p.weight && s.prop === (p.prop !== undefined))
-  if (type < 1) return null
-  const schema = schemas.candidates[type]
-  const steps = [
-    {alternatives: pointers.alternatives, targets: [anchor]},
-    {alternatives: schemas.alternatives, targets: [type]}
-  ]
-  for (const field of schema.prop ? ['subject', 'prop'] : ['subject']) {
-    const {candidates, alternatives} = view.pointers(field, 0, object, schema)
-    // The original labels name values, not occurrences. Treat matching
-    // occurrences as alternatives instead of guessing a unique gold span.
-    const targets = candidates.flatMap((s, i) => s && view.value(s) === p[field] ? [i] : [])
-    if (!targets.length) return null
-    steps.push({alternatives, targets})
+// Source offsets narrow supervision only. The full turn and every competing
+// span remain visible to the model, including repeated names in prior clauses.
+function evidence(row, turn, edge) {
+  const bindings = edge === undefined ? row.bindings?.goal : row.bindings?.edges?.[edge]
+  const source = edge === undefined ? row.spans?.goal : row.spans?.edges?.[edge]
+  if (!bindings && !source) return null
+  const words = wordsOf(row.turns[turn].say)
+  return (field, span) => {
+    const start = words[span.first]?.start, end = words[span.last]?.end
+    if (start === undefined || end === undefined) return false
+    if (source && (source.turn !== turn || start < source.start || end > source.exclusiveEnd)) return false
+    return !bindings || bindings[field]?.some(b => b.turn === turn && b.start === start && b.exclusiveEnd === end)
   }
-  return {steps, next: object.last + 1}
+}
+
+function align(view, p, from, allowed = null) {
+  function matches(menu) {
+    return menu.candidates.flatMap((span, i) => span && view.value(span) === p[menu.slot] &&
+      (!allowed || allowed(menu.slot, span)) ? [i] : [])
+  }
+  const pointers = view.pointers(view.anchorSlot, from)
+  const anchors = matches(pointers)
+  if (!anchors.length) return null
+  // For the ordered assertion stream the first matching object advances
+  // the cursor, as in the original policy. Goal anchors have no cursor.
+  if (view.anchorSlot === 'object') anchors.length = 1
+  const steps = [{alternatives: pointers.alternatives, targets: anchors}]
+  for (const index of anchors) {
+    const anchor = pointers.candidates[index]
+    const schemas = view.schemas(anchor)
+    const type = schemas.candidates.findIndex(s => s && s.rel === p.rel && s.polarity === p.polarity &&
+      s.weight === p.weight && s.prop === (p.prop !== undefined) &&
+      (s.arity === undefined || s.arity === arity(p)))
+    if (type < 1) return null
+    steps.push({alternatives: schemas.alternatives, targets: [type]})
+    const schema = schemas.candidates[type]
+    for (const field of view.remainingSlots(schema)) {
+      const menu = view.pointers(field, 0, anchor, schema)
+      const targets = matches(menu)
+      if (!targets.length) return null
+      steps.push({alternatives:menu.alternatives, targets})
+    }
+  }
+  return {steps, next: pointers.candidates[anchors[0]].last + 1}
 }
 
 export function trainGrounding(train, reader) {
@@ -81,12 +105,22 @@ export function trainGrounding(train, reader) {
     const pending = []
     let used = 0
     let complete = true
-    for (const turn of row.turns.slice(0, -1)) {
-      const view = relationView(library, reader.read(turn.say), 'assert')
+    const mode = row.mode ?? 'query'
+    const indexed = mode === 'solveRelation' && row.premises.every(p => Number.isInteger(p.turn))
+    const final = row.turns.length - 1
+    let finalReading
+    // Indexed edges can share the last turn with a goal. A context-only
+    // declaration provides no negative assertion label and no STOP target.
+    for (const [i,turn] of row.turns.entries()) {
+      if (indexed ? row.premises[used]?.turn !== i : i === final) continue
+      const reading = reader.read(turn.say)
+      if (i === final) finalReading = reading
+      const view = relationView(library, reading, 'assert')
       const before = used
       let from = 0
       while (used < row.premises.length) {
-        const bound = align(view, row.premises[used], from)
+        if (indexed && row.premises[used].turn !== i) break
+        const bound = align(view, row.premises[used], from, indexed ? evidence(row, i, used) : null)
         if (!bound) break
         pending.push(...bound.steps)
         from = bound.next
@@ -97,8 +131,8 @@ export function trainGrounding(train, reader) {
       const stop = view.pointers('object', from)
       if (stop.candidates.length > 1) pending.push({alternatives: stop.alternatives, targets: [0]})
     }
-    const query = relationView(library, reader.read(row.turns.at(-1).say), 'query')
-    const last = align(query, row.conclusion, 0)
+    const query = relationView(library, finalReading ?? reader.read(row.turns[final].say), mode)
+    const last = align(query, row.conclusion, 0, mode === 'solveRelation' ? evidence(row, final) : null)
     if (!complete || used !== row.premises.length || !last) {
       coverage.unaligned++
       continue
