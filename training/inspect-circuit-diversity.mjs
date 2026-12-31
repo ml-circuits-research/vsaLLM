@@ -5,8 +5,9 @@ import {gunzipSync} from 'node:zlib'
 import {join,resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {createHash} from 'node:crypto'
+import {execFileSync} from 'node:child_process'
 import assert from 'node:assert/strict'
-import {SOPWORLDS_ROOT} from '../scripts/workspace-root.mjs'
+import {REPO_ROOT,SOPWORLDS_ROOT} from '../scripts/workspace-root.mjs'
 import {wordsOf} from '../src/vendor/nlu/reader-input.mjs'
 import {parseNumberToken} from '../src/kb/units.mjs'
 import {arithmeticTarget} from '../src/vsa/arithmetic-circuits.mjs'
@@ -113,8 +114,31 @@ export function inspectDiversity(rows) {
   return result
 }
 
+function historicalArithmetic(folder) {
+  const batch=join(folder,'..','vsallm-public-train-v7')
+  const file='authored/train.jsonl.gz'
+  const spec=JSON.parse(readFileSync(join(batch,'manifest.json'))).files[file]
+  const bytes=readFileSync(join(batch,file))
+  assert.equal(createHash('sha256').update(bytes).digest('hex'),spec.sha256)
+  const rows=gunzipSync(bytes).toString().trim().split('\n').map(s=>JSON.parse(s))
+  assert.equal(rows.length,spec.rows)
+  const raw=execFileSync(process.env.CIRCUIT_PYTHON||join(process.env.HOME,'nlp-venv/bin/python'),
+    ['-B',join(REPO_ROOT,'training/extract-circuit-arithmetic.py')],{maxBuffer:32*1024*1024})
+  const verified=raw.toString().trim().split('\n').map(s=>JSON.parse(s))
+  const formulas=new Map(verified.map(v=>[v.sourceItemId,v.expression]))
+  const source=rows.filter(r=>r.sourceDataset===verified[0].sourceDataset)
+  const expressions=source.map(r=>formulas.get(r.sourceItemId)).filter(Boolean)
+  const counts=xs=>Object.fromEntries(Object.entries(Object.groupBy(xs,x=>x[0])).map(([k,v])=>[k,v.length]))
+  return {source:spec.sha256,rows:source.length,exact:expressions.length,
+    outer:counts(expressions),single:counts(expressions.filter(x=>!x.slice(1).some(Array.isArray)))}
+}
+
 function main() {
   const folder=join(SOPWORLDS_ROOT,'sop-llm-dataset/datasets/common/simulation/batches/vsaLLM')
+  if (process.argv.includes('--historical-mawps')) {
+    console.log(JSON.stringify(historicalArithmetic(folder)))
+    return
+  }
   const report={}
   for(const model of readdirSync(folder,{withFileTypes:true}).filter(e=>e.isDirectory())) {
     for(const batch of readdirSync(join(folder,model.name))) {
