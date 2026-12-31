@@ -2,25 +2,29 @@
 // Stages a self-contained static directory containing:
 //   - `index.html`, `styles.css`, `app.mjs`, `worker.mjs`
 //   - Browser-safe `src/**` ES modules (excluding Node-only `catalog-node.mjs`)
-//   - `assets/` (`vsallm.zip` — fitted archive or clearly flagged bootstrap archive, `chunker-i8.sc.gz`,
+//   - `assets/` (`vsallm.zip` — fitted archive, `chunker-i8.sc.gz`,
 //     `commonsense.json.gz`, `kernels.wasm`)
 //   - `stage-manifest.json` with SHA-256 and byte sizes of every staged asset (verifying ZERO WebMeet policy archives!).
 //
 // Default target: `runs/staged-web/vsaLLM` (safe, git-ignored).
-// When `--into-nlu-demo` is passed, performs strict safety checks on `/home/salboaie/work/sopworlds/nlu-demo`
-// (`nlu-demo-rel194` absent, clean git tree at >= 6.15.194, and `nlu-demo` `--verify` compatibility).
+// --verify only reads the existing bundle, checks its file hashes and compares the expected archive.
+// Only --into-nlu-demo can replace docs/vsaLLM,
+// with WebMeet verification before and after.
 
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {execFileSync} from 'node:child_process'
-import {cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs'
-import {resolve, join, relative} from 'node:path'
+import {cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs'
+import {dirname, join, resolve, sep} from 'node:path'
+import {isDeepStrictEqual, parseArgs} from 'node:util'
 import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
-import {buildBootstrapArchive, unpack} from '../src/vsa/index.mjs'
+import {createVsaModel} from '../src/vsa/network.mjs'
 import {exportKbShards, resolveDefaultCatalogDir} from './export-kb-shards.mjs'
+import {REPO_ROOT as ROOT, SOPWORLDS_ROOT as SOPWORLDS} from './workspace-root.mjs'
 
-const ROOT = resolve(import.meta.dirname, '..')
-const SOPWORLDS = resolve(ROOT, '..')
+const nluDemoDir = join(SOPWORLDS, 'nlu-demo')
+const demoTarget = join(nluDemoDir, 'docs/vsaLLM')
+const webMeetRelease194 = '7adb06e9b189e1448af3fb38296f8d424d2016a9'
 
 const sha256 = buf => createHash('sha256').update(buf).digest('hex')
 
@@ -34,23 +38,110 @@ function inventoryDir(dir) {
       else if (entry.isFile()) {
         const bytes = readFileSync(full)
         out[rel] = {bytes: bytes.length, sha256: sha256(bytes)}
-      }
+      } else throw Error(`Unexpected link or special file in staging directory: ${rel}`)
     }
   }
   walk('')
   return Object.fromEntries(Object.keys(out).sort().map(k => [k, out[k]]))
 }
 
+function checkTarget(targetDir, intoNluDemo) {
+  if (intoNluDemo) assert.equal(targetDir, demoTarget, 'Only docs/vsaLLM is a valid demo target')
+  if (targetDir === nluDemoDir || targetDir.startsWith(nluDemoDir + sep)) {
+    assert(intoNluDemo && targetDir === demoTarget, 'Refusing to overwrite WebMeet. Use --into-nlu-demo for docs/vsaLLM')
+  }
+  for (let path = targetDir; path !== dirname(path); path = dirname(path)) {
+    assert(!lstatSync(path, {throwIfNoEntry: false})?.isSymbolicLink(), `Refusing symlink in staging path: ${path}`)
+  }
+  if (!existsSync(targetDir) || !readdirSync(targetDir).length) return
+  const marker = join(targetDir, 'stage-manifest.json')
+  const message = `Unrelated or modified directory: ${targetDir}`
+  assert(lstatSync(marker, {throwIfNoEntry: false})?.isFile(), message)
+  const previous = JSON.parse(readFileSync(marker, 'utf8'))
+  assert(previous.application === 'vsaLLM' && previous.urlPath === '/nlu-demo/vsaLLM/', message)
+  const files = inventoryDir(targetDir)
+  delete files['stage-manifest.json']
+  assert(isDeepStrictEqual(files, previous.files), message)
+  for (const file of ['index.html', 'app.mjs', 'worker.mjs', 'styles.css', 'assets/vsallm.zip']) {
+    assert(files[file], `Missing staged file ${file}`)
+  }
+  assert.equal(previous.archiveSha256, files['assets/vsallm.zip'].sha256, 'Incorrect staged archive hash')
+  assert.equal(previous.totalFiles, Object.keys(files).length, 'Incorrect staged file count')
+  assert.equal(previous.totalBytes, Object.values(files).reduce((sum, f) => sum + f.bytes, 0), 'Incorrect staged byte count')
+  return previous
+}
+
+function verifyWebMeet() {
+  execFileSync(process.execPath, [join(nluDemoDir, 'scripts/build.mjs'), '--verify'], {stdio: 'inherit'})
+}
+
 export async function stageWebBundle({
-  targetDir = resolve(ROOT, 'runs/staged-web/vsaLLM'),
-  policyArchivePath = null,
+  intoNluDemo = false,
+  verify = false,
+  targetDir = intoNluDemo ? demoTarget : resolve(ROOT, 'runs/staged-web/vsaLLM'),
+  policyArchivePath = join(ROOT, 'weights/vsallm-runA.zip'),
   chunkerPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/chunker-i8.sc.gz'),
   commonsensePath = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz'),
   wasmPath = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm'),
   catalogDir = resolveDefaultCatalogDir(),
   includeKnowledgeShards = null
 } = {}) {
-  rmSync(targetDir, {recursive: true, force: true})
+  // Load the same bytes we will write, using the browser's policy loader and menu contract.
+  const archiveBytes = readFileSync(policyArchivePath)
+  const config = await compileVsaLlmMenu()
+  const {manifest: archiveManifest} = await createVsaModel({archiveBytes, config, requireFitted: true})
+
+  targetDir = resolve(targetDir)
+  const previous = checkTarget(targetDir, intoNluDemo)
+  if (verify) {
+    assert(previous, `No staged bundle at ${targetDir}`)
+    assert.equal(previous.archiveSha256, sha256(archiveBytes), 'Staged policy differs from expected archive')
+    assert.equal(previous.policyUntrained, false, 'Staged policy must be fitted')
+    assert.equal(previous.contractVersion, config.contractVersion, 'Incompatible staged contract')
+    assert.equal(previous.datasetHash, archiveManifest.dataset, 'Incompatible staged dataset')
+    return {targetDir, manifest: previous}
+  }
+  if (intoNluDemo) {
+    assert(existsSync(chunkerPath), 'Missing required syntacticChunker asset')
+    const relWorktree = join(SOPWORLDS, 'nlu-demo-rel194')
+    assert(!existsSync(relWorktree), 'Refusing to touch nlu-demo while nlu-demo-rel194 worktree exists')
+    execFileSync('git', ['-C', nluDemoDir, 'merge-base', '--is-ancestor', webMeetRelease194, 'HEAD'])
+    verifyWebMeet()
+  }
+
+  // Keep both the new bundle and rollback copy outside WebMeet's docs inventory.
+  const parent = intoNluDemo ? nluDemoDir : dirname(targetDir)
+  mkdirSync(parent, {recursive: true})
+  const scratch = mkdtempSync(join(parent, '.vsallm-stage-'))
+  const bundle = join(scratch, 'bundle')
+  const backup = join(scratch, 'previous')
+  let committed = false
+  try {
+    const manifest = buildBundle({
+      targetDir: bundle, archiveBytes, archiveManifest, config,
+      chunkerPath, commonsensePath, wasmPath, catalogDir, includeKnowledgeShards
+    })
+    if (existsSync(targetDir)) renameSync(targetDir, backup)
+    try {
+      renameSync(bundle, targetDir)
+      if (intoNluDemo) verifyWebMeet()
+      committed = true
+    } catch (error) {
+      if (!existsSync(bundle)) renameSync(targetDir, bundle)
+      if (existsSync(backup)) renameSync(backup, targetDir)
+      throw error
+    }
+    return {targetDir, manifest}
+  } finally {
+    // Preserve the previous directory for recovery if rollback itself failed.
+    if (committed || !existsSync(backup)) rmSync(scratch, {recursive: true, force: true})
+  }
+}
+
+function buildBundle({
+  targetDir, archiveBytes, archiveManifest, config,
+  chunkerPath, commonsensePath, wasmPath, catalogDir, includeKnowledgeShards
+}) {
   mkdirSync(join(targetDir, 'assets'), {recursive: true})
 
   // 1. Copy clean UI & Worker entry points
@@ -65,15 +156,7 @@ export async function stageWebBundle({
   })
 
   // 3. Stage standalone vsaLLM archive (`vsallm.zip`) + syntax reader + commonsense + optional WASM kernel
-  const config = await compileVsaLlmMenu()
-  let policyUntrained = false
-  if (policyArchivePath && existsSync(policyArchivePath)) {
-    cpSync(policyArchivePath, join(targetDir, 'assets/vsallm.zip'))
-  } else {
-    policyUntrained = true
-    const bootstrapBuf = await buildBootstrapArchive(config)
-    writeFileSync(join(targetDir, 'assets/vsallm.zip'), new Uint8Array(bootstrapBuf))
-  }
+  writeFileSync(join(targetDir, 'assets/vsallm.zip'), archiveBytes)
 
   if (existsSync(chunkerPath)) {
     cpSync(chunkerPath, join(targetDir, 'assets/chunker-i8.sc.gz'))
@@ -110,9 +193,6 @@ export async function stageWebBundle({
     codeCommit = execFileSync('git', ['-C', ROOT, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim()
   } catch {}
 
-  const stagedArchiveBytes = readFileSync(join(targetDir, 'assets/vsallm.zip'))
-  const unpackedArchive = await unpack(stagedArchiveBytes)
-  const archiveManifest = unpackedArchive.get('manifest.json') ?? {}
   const archiveVersion =
     archiveManifest.version ??
     archiveManifest.archiveVersion ??
@@ -127,8 +207,8 @@ export async function stageWebBundle({
     contractVersion: config.contractVersion,
     archiveVersion,
     archiveSha256,
-    datasetHash: config.dataset,
-    policyUntrained,
+    datasetHash: archiveManifest.dataset,
+    policyUntrained: archiveManifest.untrained,
     totalFiles: Object.keys(files).length,
     totalBytes: Object.values(files).reduce((s, f) => s + f.bytes, 0),
     ...(knowledgeShards
@@ -141,7 +221,7 @@ export async function stageWebBundle({
     files
   }
   writeFileSync(join(targetDir, 'stage-manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
-  return {targetDir, manifest}
+  return manifest
 }
 
 export function ensureNluDemoInventoryCoexistence(nluDemoDir) {
@@ -179,38 +259,20 @@ export function ensureNluDemoInventoryCoexistence(nluDemoDir) {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const args = process.argv.slice(2)
-  const opt = (flag, def) => {
-    const i = args.indexOf(flag)
-    return i >= 0 ? args[i + 1] : def
-  }
-  const intoNluDemo = args.includes('--into-nlu-demo')
-  let targetDir = resolve(opt('--target', resolve(ROOT, 'runs/staged-web/vsaLLM')))
-  const nluDemoDir = join(SOPWORLDS, 'nlu-demo')
-
-  if (intoNluDemo) {
-    const relWorktree = join(SOPWORLDS, 'nlu-demo-rel194')
-    assert(!existsSync(relWorktree), 'Refusing to touch nlu-demo while nlu-demo-rel194 worktree exists')
-    const topLog = execFileSync('git', ['-C', nluDemoDir, 'log', '-n', '50', '--oneline'], {encoding: 'utf8'}).trim()
-    assert(topLog.includes('6.15.194'), `Refusing to stage into nlu-demo before 6.15.194 is published (current HEAD: ${topLog})`)
-    execFileSync(process.execPath, [join(nluDemoDir, 'scripts/build.mjs'), '--verify'], {stdio: 'inherit'})
-    ensureNluDemoInventoryCoexistence(nluDemoDir)
-    targetDir = join(nluDemoDir, 'docs/vsaLLM')
-  }
-
-  const {manifest} = await stageWebBundle({
-    targetDir,
-    policyArchivePath: opt('--archive', null)
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
+  const {values} = parseArgs({options: {
+    target: {type: 'string'}, archive: {type: 'string'}, 'into-nlu-demo': {type: 'boolean'}, verify: {type: 'boolean'}
+  }})
+  const {manifest, targetDir} = await stageWebBundle({
+    intoNluDemo: values['into-nlu-demo'],
+    verify: values.verify,
+    targetDir: values.target,
+    policyArchivePath: values.archive
   })
-
-  if (intoNluDemo) {
-    execFileSync(process.execPath, [join(nluDemoDir, 'scripts/build.mjs'), '--verify'], {stdio: 'inherit'})
-  }
   console.log(
     JSON.stringify(
       {
-        stagedTo: targetDir,
+        [values.verify ? 'verified' : 'stagedTo']: targetDir,
         policyUntrained: manifest.policyUntrained,
         totalFiles: manifest.totalFiles,
         totalBytes: manifest.totalBytes,

@@ -11,12 +11,24 @@ const sendBtn = document.getElementById('send-btn')
 const newChatBtn = document.getElementById('new-chat-btn')
 const statusBadge = document.getElementById('status-badge')
 
-const worker = new Worker(new URL('./worker.mjs', import.meta.url), {type: 'module'})
+let worker
 let ready = false
 let busy = false
 
 function updateControls() {
+  inputEl.disabled = !ready
+  newChatBtn.disabled = !ready || busy
   sendBtn.disabled = !ready || busy || !inputEl.value.trim()
+}
+
+function showUnavailable(message) {
+  ready = false
+  busy = false
+  updateControls()
+  statusBadge.textContent = 'Local model unavailable'
+  statusBadge.classList.add('untrained')
+  if (emptyStateEl.parentNode === transcriptEl) emptyStateEl.textContent = message
+  worker?.terminate()
 }
 
 function appendBubble(role, text, exchange = null) {
@@ -113,18 +125,12 @@ function renderHowDrawer(exchange) {
   return details
 }
 
-worker.addEventListener('message', event => {
+function onWorkerMessage(event) {
   const msg = event.data ?? {}
   if (msg.type === 'ready') {
+    if (msg.assets?.policyUntrained !== false) return showUnavailable('Chat requires a fitted local model.')
     ready = true
-    const a = msg.assets ?? {}
-    if (a.policyUntrained) {
-      statusBadge.textContent = 'Ready (untrained bootstrap policy)'
-      statusBadge.classList.add('untrained')
-    } else {
-      statusBadge.textContent = 'Local model ready'
-      statusBadge.classList.remove('untrained')
-    }
+    statusBadge.textContent = 'Local model ready'
     updateControls()
     inputEl.focus()
   } else if (msg.type === 'reply') {
@@ -139,11 +145,12 @@ worker.addEventListener('message', event => {
     updateControls()
     inputEl.focus()
   } else if (msg.type === 'error') {
+    if (msg.fatal || !ready) return showUnavailable(msg.error ?? 'Chat could not start.')
     busy = false
     appendBubble('assistant', 'Local worker error: ' + String(msg.error ?? 'Unknown error'))
     updateControls()
   }
-})
+}
 
 inputEl.addEventListener('input', () => {
   inputEl.style.height = 'auto'
@@ -177,4 +184,12 @@ newChatBtn.addEventListener('click', () => {
   worker.postMessage({type: 'reset'})
 })
 
-worker.postMessage({type: 'init'})
+updateControls()
+try {
+  worker = new Worker(new URL('./worker.mjs', import.meta.url), {type: 'module'})
+  worker.addEventListener('message', onWorkerMessage)
+  worker.addEventListener('error', () => showUnavailable('The local worker could not run.'))
+  worker.postMessage({type: 'init'})
+} catch (error) {
+  showUnavailable(error.message)
+}

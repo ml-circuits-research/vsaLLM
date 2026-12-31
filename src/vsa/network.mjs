@@ -207,7 +207,66 @@ const LEGACY_COMPATIBLE_DATASETS = new Set([
   'c1310a01fc17459b20e5fdb953557d4df4972d15b4b7993179dc33a1c9f97670'
 ])
 
-export async function createVsaModel({archiveBytes, wasmBytes = null, config, reusePrefix = true} = {}) {
+// Chat and staging must reject incomplete exports before signaling readiness.
+// Several tensors (including late layers) are first used only during a Decision.
+function checkFittedArchive(metadata, body, config) {
+  if (metadata.untrained !== false) throw Error('Chat requires a fitted local model.')
+  if (metadata.mode !== 'vsaLLM' || metadata.contract !== config.contractVersion || metadata.enableStepWmRefresh) {
+    throw Error('Incompatible vsaLLM archive contract')
+  }
+  if (!body?.byteLength) throw Error('Missing policy weights')
+  const {roles, wires, tensors, argConditioning = 'none'} = metadata
+  if (!roles?.length || roles.length !== wires?.length || !['none', 'successive'].includes(argConditioning)) {
+    throw Error('Invalid policy roles or argument conditioning')
+  }
+
+  const width = metadata.said?.width
+  const ff = tensors?.['write.0.weight']?.shape?.[0]
+  const dim = config.dim
+  const tensor = (name, ...dimensions) => {
+    const shape = tensors?.[name]?.shape
+    if (shape?.length !== dimensions.length || dimensions.some((n, i) => !Number.isSafeInteger(n) || n <= 0 || shape[i] !== n)) {
+      throw Error('Missing or incompatible policy tensor ' + name)
+    }
+  }
+  const layer = (name, rows, ...columns) => {
+    tensor(name + '.weight', rows, ...columns)
+    tensor(name + '.bias', rows)
+  }
+  tensor('messages.weight', 2 * (roles.length + 1), width)
+  tensor('bundle.weight', width, dim)
+  layer('start', width)
+  layer('read', width)
+  layer('keys', width, width)
+  layer('write.0', ff, width)
+  layer('write.2', dim, ff)
+  layer('point', dim, width)
+  if (argConditioning === 'successive') {
+    layer('arg_step.0', width, dim)
+    layer('arg_step.2', dim, width)
+  }
+  if (metadata.hasValueHead || tensors['value_head.weight']) layer('value_head', 1, width)
+  const blocks = Object.keys(tensors).filter(k => k.endsWith('.attn.weight')).length
+  for (let i = 0; i < blocks; i++) {
+    const prefix = 'blocks.' + i + '.'
+    layer(prefix + 'ln1', width)
+    layer(prefix + 'attn', 3 * width, width)
+    layer(prefix + 'proj', width, width)
+    layer(prefix + 'ln2', width)
+    layer(prefix + 'mlp.0', ff, width)
+    layer(prefix + 'mlp.2', width, ff)
+  }
+
+  // Each row carries a Float32 scale (or bias) followed by quantized matrix data.
+  let bytes = 0
+  for (const {offset, shape: [n, d = 0]} of Object.values(tensors).sort((a, b) => a.offset - b.offset)) {
+    if (offset !== bytes) throw Error('Inconsistent policy tensor offsets')
+    bytes += n * (4 + d)
+  }
+  if (bytes !== body.byteLength) throw Error('Incorrect policy weights length')
+}
+
+export async function createVsaModel({archiveBytes, wasmBytes = null, config, reusePrefix = true, requireFitted = false} = {}) {
   if (!archiveBytes) throw Error('createVsaModel requires archiveBytes')
   if (!config) throw Error('createVsaModel requires a compiled vsaLLM menu config')
 
@@ -221,6 +280,7 @@ export async function createVsaModel({archiveBytes, wasmBytes = null, config, re
   }
 
   const body = files.get('weights')
+  if (requireFitted) checkFittedArchive(metadata, body, config)
   const {tensors, roles = [], links: reach, order: readingOrder = 'links', context = 'copied'} = metadata
   const writeTensor = tensors['write.weight'] ?? tensors['write.2.weight']
   if (!writeTensor || writeTensor.shape[0] !== config.dim) {

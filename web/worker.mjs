@@ -5,7 +5,7 @@
 // NEVER loads `starts162.zip`, `smalltalk.zip`, `reasoning.zip`, `rvss.zip`, `brainvss.zip`, `toolVSS`, or `wireVSS`!
 
 import {compileVsaLlmMenu} from './src/tools/menu.mjs'
-import {createVsaModel, buildBootstrapArchive} from './src/vsa/index.mjs'
+import {createVsaModel} from './src/vsa/network.mjs'
 import {openSyntaxReader} from './src/cognitive/reading.mjs'
 import {createCognitiveSession} from './src/cognitive/loop.mjs'
 import {
@@ -28,6 +28,7 @@ async function tryFetchBytes(relUrl) {
 }
 
 async function initializeWorker() {
+  session = null
   const config = await compileVsaLlmMenu()
   const [archiveBytes, wasmBytes, chunkerBytes, commonsenseBytes] = await Promise.all([
     tryFetchBytes('./assets/vsallm.zip'),
@@ -36,15 +37,9 @@ async function initializeWorker() {
     tryFetchBytes('./assets/commonsense.json.gz')
   ])
 
-  if (!chunkerBytes) {
-    throw Error('Missing required syntacticChunker asset (./assets/chunker-i8.sc.gz) — refusing fallback chunker in Chat')
-  }
-  const effectiveArchive = archiveBytes ?? (await buildBootstrapArchive(config))
-  const policy = await createVsaModel({
-    archiveBytes: effectiveArchive,
-    wasmBytes,
-    config
-  })
+  if (!archiveBytes) throw Error('Could not load the fitted local model.')
+  if (!chunkerBytes) throw Error('Could not load the syntax reader.')
+  const policy = await createVsaModel({archiveBytes, wasmBytes, config, requireFitted: true})
   const reader = await openSyntaxReader(chunkerBytes, {wasm: wasmBytes})
   const cs = commonsenseBytes ? await loadCommonsense(new Uint8Array(commonsenseBytes)) : emptyCommonsense()
   const catalog = createBrowserCatalog({
@@ -70,7 +65,7 @@ self.addEventListener('message', async event => {
       const assets = await initializeWorker()
       self.postMessage({type: 'ready', assets})
     } else if (msg.type === 'send') {
-      if (!session) await initializeWorker()
+      if (!session) throw Error('The local model is unavailable.')
       const res = await session.send(msg.text)
       self.postMessage({type: 'reply', replyText: res.replyText, exchange: res.exchange})
     } else if (msg.type === 'reset') {
@@ -78,6 +73,6 @@ self.addEventListener('message', async event => {
       self.postMessage({type: 'reset-done'})
     }
   } catch (err) {
-    self.postMessage({type: 'error', error: err?.message ?? String(err)})
+    self.postMessage({type: 'error', fatal: !session, error: err?.message ?? String(err)})
   }
 })

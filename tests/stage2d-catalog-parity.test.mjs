@@ -43,10 +43,8 @@ const CHUNKER_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/c
 const WASM_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
 const CS_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz')
 const CATALOG_DIR = resolve(SOPWORLDS, 'sop-llm-dataset/worlds/common/catalog')
-const V4_ARCHIVE_PRIMARY = existsSync(resolve(ROOT, 'runs/archived-weights/vsallm-r4-v4.zip'))
-  ? resolve(ROOT, 'runs/archived-weights/vsallm-r4-v4.zip')
-  : resolve(ROOT, 'weights/vsallm-runA.zip')
-const V4_ARCHIVE_STAGED = resolve(SOPWORLDS, 'nlu-demo/docs/vsaLLM/assets/vsallm.zip')
+// Local scratch archives must never select the policy exercised by npm test.
+const CURRENT_ARCHIVE = resolve(ROOT, 'weights/vsallm-runA.zip')
 
 let sharedEnv = null
 async function getEnv() {
@@ -75,21 +73,13 @@ async function getEnv() {
 
   const kb = createKnowledgeBase({commonsense: cs, catalog: nodeCatalog})
   const browserKb = createKnowledgeBase({commonsense: cs, catalog: browserCatalog})
-  const archivePath = existsSync(V4_ARCHIVE_PRIMARY)
-    ? V4_ARCHIVE_PRIMARY
-    : existsSync(V4_ARCHIVE_STAGED)
-      ? V4_ARCHIVE_STAGED
-      : null
-  let v4Model = null
-  if (archivePath) {
-    const buf = readFileSync(archivePath)
-    v4Model = await createVsaModel({
-      archiveBytes: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
-      wasmBytes: wasmBuf,
-      config
-    })
-  }
-  sharedEnv = {config, reader, cs, nodeCatalog, browserCatalog, kb, browserKb, v4Model, tmpShardDir}
+  const currentPolicy = await createVsaModel({
+    archiveBytes: readFileSync(CURRENT_ARCHIVE),
+    wasmBytes: wasmBuf,
+    config,
+    requireFitted: true
+  })
+  sharedEnv = {config, reader, cs, nodeCatalog, browserCatalog, kb, browserKb, currentPolicy, tmpShardDir}
   return sharedEnv
 }
 
@@ -307,7 +297,7 @@ test('Commit 2D-1 (3): Sense-ID hypernym disambiguation, transient `unavailable`
 })
 
 test('Commit 2D-1 (4): Elliptical follow-ups, `guardStats()`, sovereign country preference, `"opposite of generous"`, and Datalog comparative chains', async () => {
-  const {config, reader, kb, v4Model} = await getEnv()
+  const {config, reader, kb, currentPolicy} = await getEnv()
   kb.guardStats().reset()
 
   // 1. Sovereign country preference on `"Luxembourg"` (`Opus §2.3`)
@@ -324,16 +314,16 @@ test('Commit 2D-1 (4): Elliptical follow-ups, `guardStats()`, sovereign country 
   assert.equal(genAnt.values[0], 'stingy')
   assert.ok(!genAnt.values.includes('generous'))
 
-  if (v4Model) {
+  if (currentPolicy) {
     // 3. Elliptical follow-up #1: "What is the capital of Chile?" -> "And of Mongolia?" (`Opus §2.2`)
-    const sCap = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const sCap = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
     const tChile = await sCap.send('What is the capital of Chile?')
     assert.match(tChile.replyText, /Santiago/i)
     const tMongolia = await sCap.send('And of Mongolia?')
     assert.match(tMongolia.replyText, /Ulaanbaatar/i)
 
     // 4. Elliptical follow-up #2: "How many legs does a spider have?" -> "What about a lobster?" (`Opus §2.2`)
-    const sLegs = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const sLegs = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
     const tSpider = await sLegs.send('How many legs does a spider have?')
     assert.match(tSpider.replyText, /\b8\b/)
     const tLobster = await sLegs.send('What about a lobster?')
@@ -345,18 +335,18 @@ test('Commit 2D-1 (4): Elliptical follow-ups, `guardStats()`, sovereign country 
     assert.equal(stats.checked, stats.passed + stats.blocked)
 
     // 5. Free-wording population on Luxembourg (`Opus §2.3`)
-    const sLux = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const sLux = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
     const tLux = await sLux.send('Roughly how many people live in Luxembourg, any idea?')
     assert.match(tLux.replyText, /619,896/)
     assert.doesNotMatch(tLux.replyText, /Multiple records match/i)
 
     // 6. `"What is the opposite of generous?"` (`Opus §3`)
-    const sGen = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const sGen = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
     const tGen = await sGen.send('What is the opposite of generous?')
     assert.match(tGen.replyText, /stingy/i)
 
     // 7. Comparative chain transitivity, strict asymmetry, & open WH extremum (`Opus §2.1`) — multi-turn & single-turn
-    const sComp = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const sComp = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
     await sComp.send('Mabli is taller than Iorwerth. Iorwerth is taller than Gwilym.')
     const tFwd = await sComp.send('Is Mabli taller than Gwilym?')
     assert.match(tFwd.replyText, /^Yes\b/i)
@@ -367,10 +357,10 @@ test('Commit 2D-1 (4): Elliptical follow-ups, `guardStats()`, sovereign country 
     const tWh = await sComp.send('Who is shorter?')
     assert.match(tWh.replyText, /Gwilym/i)
 
-    const sComp1 = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const sComp1 = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
     const tSingleFwd = await sComp1.send('Mabli is taller than Iorwerth. Iorwerth is taller than Gwilym. Is Mabli taller than Gwilym?')
     assert.match(tSingleFwd.replyText, /^Yes\b/i)
-    const sComp2 = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const sComp2 = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
     const tSingleRev = await sComp2.send('Mabli is taller than Iorwerth. Iorwerth is taller than Gwilym. Is Gwilym taller than Mabli?')
     assert.match(tSingleRev.replyText, /^No\b/i)
   }
@@ -408,7 +398,7 @@ test('Commit 2D-1 (4): Elliptical follow-ups, `guardStats()`, sovereign country 
 })
 
 test('Commit 2D-2 (5): Per-owner arithmetic ledgers, per-clause `N containers of M`, fractions, spoken clocks, minimal proof DAG & `"Goodbye!"` guard', async () => {
-  const {config, reader, kb, v4Model} = await getEnv()
+  const {config, reader, kb, currentPolicy} = await getEnv()
 
   // 1. Per-(owner, item, unit) ledgers: "Ana has 4 apples. Dan has 7 apples. How many apples does Ana have?" -> 4 apples (zero unused_quantity!)
   const pAna = readVisitorMessage('Ana has 4 apples. Dan has 7 apples. How many apples does Ana have?', reader).parts[0]
@@ -452,8 +442,8 @@ test('Commit 2D-2 (5): Per-owner arithmetic ledgers, per-clause `N containers of
   const pMatch = readVisitorMessage('The match begins at twenty past five and runs for 100 minutes. When does it finish?', reader).parts[0]
   const wmMatch = await buildWorkingMemory({sessionState: createEmptySessionState(), partReading: pMatch, kb, enableDeduction: true})
   assert.equal(wmMatch.conclusions[0]?.answer, '7:00')
-  if (v4Model) {
-    const sMatch = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+  if (currentPolicy) {
+    const sMatch = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
     const rMatch = await sMatch.send('The match begins at twenty past five and runs for 100 minutes. When does it finish?')
     assert.match(rMatch.replyText, /\b7:00\b/)
   }
@@ -467,17 +457,25 @@ test('Commit 2D-2 (5): Per-owner arithmetic ledgers, per-clause `N containers of
   assert.equal(qOffice.steps.some(s => /rain|shed/i.test(s)), false, `Unrelated premise leaked into proof steps: ${JSON.stringify(qOffice.steps)}`)
   assert.equal(qOffice.steps.length, 1)
 
-  // 7. `"Goodbye!"` guard on non-farewell multi-word requests (`Opus §3.1`)
-  if (v4Model) {
-    const sEth = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
-    const rEth = await sEth.send('Somewhere Ethiopian for dinner, please, near the cathedral.')
-    assert.doesNotMatch(rEth.replyText, /goodbye/i)
-    assert.ok(rEth.exchange.outcomes.some(o => o.resolutions?.some(r => r.evidence === 'strong:non-farewell-request-clause')))
-  }
+  // Exercise the public interaction and the tool's response to a bad hint separately.
+  const request = 'Somewhere Ethiopian for dinner, please, near the cathedral.'
+  const sEth = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
+  const rEth = await sEth.send(request)
+  assert.doesNotMatch(rEth.replyText, /goodbye/i)
+  const reading = readVisitorMessage(request, reader).parts[0]
+  const {outcome} = await executeSelectedTool({
+    type: 'tool.dialog-say', args: {act: 'act.farewell', move: 'move.close', about: 'arg.none'}
+  }, {
+    sessionState: createEmptySessionState(), kb, reading, inputWires: buildPartInputWires(reading).wires,
+    stepNumber: 1, turnIndex: 0
+  })
+  assert.equal(outcome.farewellGuardActed, true)
+  assert.ok(outcome.resolutions.some(r => r.evidence === 'strong:non-farewell-request-clause'))
+  assert.doesNotMatch(outcome.reply, /goodbye/i)
 })
 
 test('Commit 2D-3 (6): Polysemous comparative axis coverage, non-elliptical copular `"What is X?"` & intervening-turn focus expiry, `bakery`/`charity` & arithmetic `difference`, `kb.country` sovereign preference, and base-only syllogism proof steps', async () => {
-  const {config, reader, kb, v4Model} = await getEnv()
+  const {config, reader, kb, currentPolicy} = await getEnv()
 
   // 1. Blocker 1 — Polysemous `shorter` (`long:short` vs `short:tall`) selects axis by max `canonicalPremiseId` coverage:
   //    (a) Incomparable branch: "Iorwerth is taller than Mabli. Gwilym is shorter than Iorwerth. Who is shorter?" -> MUST be `unknown`!
@@ -498,28 +496,28 @@ test('Commit 2D-3 (6): Polysemous comparative axis coverage, non-elliptical copu
   const qMixedNo = solveReasonQuery(rsMixed, {op: 'rop.check', rel: 'rel.more_than', subject: 'Mabli', object: 'Gwilym', prop: 'shorter'}, {isWhQuestion: false})
   assert.equal(qMixedNo.verdict, 'no')
 
-  if (v4Model) {
-    const sInc = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+  if (currentPolicy) {
+    const sInc = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
     await sInc.send('Iorwerth is taller than Mabli. Gwilym is shorter than Iorwerth.')
     const rInc = await sInc.send('Who is shorter?')
     assert.doesNotMatch(rInc.replyText, /^Gwilym\.?$/i)
     assert.match(rInc.replyText, /don't know|enough evidence/i)
 
-    const sMix = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const sMix = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
     await sMix.send('Mabli is taller than Iorwerth. Gwilym is shorter than Iorwerth.')
     const rMix = await sMix.send('Is Gwilym shorter than Mabli?')
     assert.match(rMix.replyText, /^Yes\b/i)
   }
 
   // 2. Blocker 2 — Non-elliptical finite copular `"What is X?"` & intervening non-knowledge turn MUST NOT inherit stale `knowledgeFocus`:
-  if (v4Model) {
-    const sLob = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+  if (currentPolicy) {
+    const sLob = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
     const rSp = await sLob.send('How many legs does a spider have?')
     assert.match(rSp.replyText, /\b8\b/)
     const rWhatLob = await sLob.send('What is a lobster?')
     assert.doesNotMatch(rWhatLob.replyText, /\b10 legs\b/i, `"What is a lobster?" must never inherit kb.legs: ${rWhatLob.replyText}`)
 
-    const sTea = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    const sTea = createCognitiveSession({policy: currentPolicy, reader, kb, config, enableDeduction: true})
     const rCh = await sTea.send('What is the capital of Chile?')
     assert.match(rCh.replyText, /Santiago/i)
     await sTea.send('I like tea.')
