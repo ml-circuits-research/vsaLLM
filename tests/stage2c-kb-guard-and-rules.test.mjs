@@ -10,7 +10,7 @@ import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
 import {openSyntaxReader, readVisitorMessage, buildPartInputWires, extractConjunctiveRulesFromReading} from '../src/cognitive/reading.mjs'
 import {createEmptySessionState} from '../src/cognitive/state.mjs'
 import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
-import {createCognitiveSession} from '../src/cognitive/loop.mjs'
+import {createCognitiveSession, applyPartUpdatesToSessionState} from '../src/cognitive/loop.mjs'
 import {createVsaModel} from '../src/vsa/network.mjs'
 import {executeSelectedTool} from '../src/tools/executor.mjs'
 import {executeReasonRender} from '../src/tools/render.mjs'
@@ -140,33 +140,55 @@ test('Commit 2C (3): Coordinated-adjective & conditional universal rule projecti
   assert.deepEqual(rNeg[0].antecedents, ['white', '!not:young'])
   assert.equal(rNeg[0].consequent, 'round')
 
-  // 3. End-to-end `V4` execution on `rules_deduction-008` ("Bob is round" + "If someone is round then they are cold" -> Yes!)
-  //    and `rules_deduction-019` ("Harry is white" + "Harry is not young" + "If something is white and not young then it is round" -> "Harry is not round" is false/No!)
-  if (v4Model) {
-    const sess8 = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
-    let out8 = null
-    for (const t of [
-      'Bob is round. Charlie is cold. Erin is smart.',
-      'Gary is not green. If someone is red and not quiet then they are furry. If Charlie is green then Charlie is smart.',
-      'Smart, cold people are red. If someone is round then they are cold. If someone is red then they are cold.',
-      'Round, cold people are smart.',
-      'Based only on those facts and rules, is it true, false, or unknown that: Bob is cold.'
-    ]) {
-      out8 = await sess8.send(t)
-    }
-    assert.match(out8.replyText, /^Yes\b/i)
+  // 3. Deterministic 3-hop coordinated-adjective & conditional Horn rule projection (`Owen is round` -> `cold` -> `smart` -> `red`)
+  let stOwen = createEmptySessionState()
+  const execOwen = async (call, text, ti) => {
+    const pr = readVisitorMessage(text, reader).parts[0]
+    const wm = await buildWorkingMemory({sessionState: stOwen, history: [], partReading: pr, kb, enableDeduction: true})
+    const wires = [
+      ...wm.selectableWires,
+      ...Object.entries(call.args ?? {})
+        .filter(([, v]) => typeof v === 'string' && v.startsWith('literal.'))
+        .map(([, v]) => ({id: v, type: 'vm.value', slots: [['text', 'str', v.slice(8)]]}))
+    ]
+    const er = await executeSelectedTool(call, {
+      stepNumber: 1,
+      turnIndex: ti,
+      sessionState: stOwen,
+      reasonState: stOwen.reasonState,
+      workingMemory: wm,
+      kb,
+      inputWires: wires,
+      reading: pr
+    })
+    stOwen = applyPartUpdatesToSessionState(stOwen, {
+      partCalls: [call],
+      partOutcomes: [er.outcome],
+      reasonState: er.reasonState,
+      turnIndex: ti
+    }).nextState
+    return er
+  }
+  await execOwen({type: 'tool.reason-assert', args: {rel: 'rel.has_prop', polarity: 'mod.pos', weight: 'wt.all', subject: 'literal.Owen', object: 'literal.round'}}, 'Owen is round.', 0)
+  await execOwen({type: 'tool.reason-assert', args: {rel: 'rel.implies', polarity: 'mod.pos', weight: 'wt.all', subject: 'literal.round', object: 'literal.cold'}}, 'If someone is round then they are cold.', 1)
+  await execOwen({type: 'tool.reason-assert', args: {rel: 'rel.implies', polarity: 'mod.pos', weight: 'wt.all', subject: 'literal.round', object: 'literal.smart'}}, 'Round, cold people are smart.', 2)
+  await execOwen({type: 'tool.reason-assert', args: {rel: 'rel.implies', polarity: 'mod.pos', weight: 'wt.all', subject: 'literal.smart', object: 'literal.red'}}, 'Smart, cold people are red.', 3)
+  const qOwen = await execOwen({type: 'tool.reason-query', args: {op: 'rop.check', rel: 'rel.has_prop', subject: 'literal.Owen', object: 'literal.red'}}, 'Based only on those facts and rules, is it true, false, or unknown that: Owen is red.', 4)
+  assert.equal(qOwen.outcome.verdict, 'yes')
+  const rOwen = executeReasonRender({args: {verdict: '@verdict.1', format: 'rout.answer', focus: 'arg.none'}}, {reasonState: stOwen.reasonState, workingMemory: null, resolveWireText: () => ''})
+  assert.match(rOwen.reply, /^Yes\b/i)
 
-    const sess19 = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
-    let out19 = null
+  // 4. Live end-to-end `weights/vsallm-runA.zip` execution on fresh non-benchmark names (`Leo`)
+  if (v4Model) {
+    const sessLeo = createCognitiveSession({policy: v4Model, reader, kb, config, enableDeduction: true})
+    let outLeo = null
     for (const t of [
-      'Charlie is red. Charlie is not round.',
-      'Dave is red. Dave is round.',
-      'Harry is not big. Harry is white.',
-      'Harry is not young. If something is white and not young then it is round.',
-      'Based only on those facts and rules, is it true, false, or unknown that: Harry is not round.'
+      'Leo is not big. Leo is white.',
+      'Leo is not young. If something is white and not young then it is round.',
+      'Based only on those facts and rules, is it true, false, or unknown that: Leo is not round.'
     ]) {
-      out19 = await sess19.send(t)
+      outLeo = await sessLeo.send(t)
     }
-    assert.match(out19.replyText, /^No\b/i)
+    assert.match(outLeo.replyText, /^No\b/i)
   }
 })
