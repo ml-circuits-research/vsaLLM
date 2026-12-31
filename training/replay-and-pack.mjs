@@ -99,7 +99,25 @@ function findValueWireId(wires, rawText) {
   return null
 }
 
-function resolveSemanticWmSelector(selector, visibleWires) {
+function factParty(subject) {
+  if (subject === 'assistant' || subject === 'party.assistant') return 'party.assistant'
+  if (subject === 'user' || subject === 'party.user') return 'party.user'
+  return null
+}
+
+// Execution takes a prepared fact's subjectKey over the hint. A replay target
+// must not pair one party's hint with the other party's prepared fact.
+function matchesFactParty(wire, subject) {
+  if (!subject || wire.type !== 'wm.fact') return true
+  const key = factParty(wire.payload?.subjectKey)
+  if (key) return key === subject
+  const owner = get(wire, 'ownerKind')
+  if (owner === 'assistant') return subject === 'party.assistant'
+  if (owner === 'self') return subject === 'party.user'
+  return true
+}
+
+function resolveSemanticWmSelector(selector, visibleWires, subject) {
   // Format: `wm.c@token1|token2` or `wm.n@token1` or `wm.offer@token1` or `wm.f@token1` / `wm.fact@token1`
   const atIdx = selector.indexOf('@')
   if (atIdx < 0) return null
@@ -112,6 +130,7 @@ function resolveSemanticWmSelector(selector, visibleWires) {
     .filter(Boolean)
   const candidates = visibleWires.filter(w => typeof w.id === 'string' && w.id.startsWith(prefix))
   for (const w of candidates) {
+    if (!matchesFactParty(w, subject)) continue
     const p = w.payload ?? null
     const textBlob = lower(
       [
@@ -149,17 +168,19 @@ function resolveSemanticWmSelector(selector, visibleWires) {
 export function extractTurnCalls(turn) {
   const calls = []
 
-  // 1. Explicit `facts` pairs (`[["hobby", "running"]]` or `[{field, value, role, unit}]`)
+  // 1. Explicit `facts` pairs (`[["hobby", "running"]]` or `[{subject, field, value, role, unit}]`)
   for (const f of turn.facts ?? []) {
     const field = Array.isArray(f) ? f[0] : f?.field
     const value = Array.isArray(f) ? f[1] : f?.value
     const role = Array.isArray(f) ? f[2] : f?.role
     const unit = Array.isArray(f) ? f[3] : f?.unit
     if (field && value) {
+      const subject = factParty(f.subjectKey ?? f.subject ?? 'party.user')
+      if (!subject) return {ok: false, reason: 'unsupported-fact-subject'}
       calls.push({
         type: 'tool.session-remember',
         args: {
-          subject: 'party.user',
+          subject,
           field: field.startsWith('field.') ? field : 'field.' + field,
           value: String(value),
           ...(role ? {role: String(role)} : {}),
@@ -182,7 +203,9 @@ export function extractTurnCalls(turn) {
       calls.some(
         c =>
           c.type === 'tool.session-remember' &&
+          c.args.subject === mapped.call.args.subject &&
           c.args.field === mapped.call.args.field &&
+          (c.args.unit ?? 'arg.none') === (mapped.call.args.unit ?? 'arg.none') &&
           lower(c.args.role ?? '') === lower(mapped.call.args.role ?? '') &&
           lower(c.args.value) === lower(mapped.call.args.value)
       )
@@ -242,6 +265,8 @@ function isExplicitHandleSyntax(strVal) {
 // Strictly honors explicit earlier handle references (`@b1` vs `@b2`, `@v1` vs `@v2`) — NEVER overwriting with `lastBatchId`
 // or `lastVerdictId`! Omitted references fall back ONLY when there is strictly ONE type-compatible candidate (Astra §3).
 export function bindCallArgumentsToHandles(call, visibleWires, _lastVerdictId, _lastBatchId, config) {
+  // Explicit partCalls reach the binder directly without extractTurnCalls.
+  if (call.type === 'tool.frame-confirm') return {ok: false, reason: mapLegacyBatchCall(call).reason}
   const op = config.ops.indexOf(call.type)
   if (op <= 0) return {ok: false, reason: 'unknown-op:' + call.type}
   const boundArgs = {}
@@ -252,6 +277,7 @@ export function bindCallArgumentsToHandles(call, visibleWires, _lastVerdictId, _
     Boolean(w && allowedPointer(config, op, slotIdx, [classIndexOf(w.type)], 0))
 
   for (const [slotIdx, slot] of config.slots[op].entries()) {
+    const party = call.type === 'tool.session-remember' && slot === 'value' ? call.args?.subject : null
     const raw = call.args?.[slot]
     const strVal = raw === undefined || raw === null ? '' : String(raw).trim()
     const isOmitted = !strVal || strVal === 'arg.none'
@@ -323,7 +349,7 @@ export function bindCallArgumentsToHandles(call, visibleWires, _lastVerdictId, _
       }
       // Single-candidate fallback for required typed execution/offer handles (e.g. single open `wm.offer`)
       const compatibleDynamic = visibleWires.filter(
-        w => w.type !== 'vm.value' && w.type !== 'channel.turn' && isWireAllowedForSlot(w, slotIdx)
+        w => w.type !== 'vm.value' && w.type !== 'channel.turn' && isWireAllowedForSlot(w, slotIdx) && matchesFactParty(w, party)
       )
       if (compatibleDynamic.length === 1) {
         boundArgs[slot] = compatibleDynamic[0].id
@@ -344,7 +370,7 @@ export function bindCallArgumentsToHandles(call, visibleWires, _lastVerdictId, _
     // 5. Semantic `@wm.*` content selector (`wm.c@token1|token2`, `wm.fact@owner|value`, etc.)
     const cleanSel = strVal.startsWith('@') ? strVal.slice(1) : strVal
     if (cleanSel.includes('@') && cleanSel.startsWith('wm.')) {
-      const resolvedWm = resolveSemanticWmSelector(cleanSel, visibleWires)
+      const resolvedWm = resolveSemanticWmSelector(cleanSel, visibleWires, party)
       if (resolvedWm) {
         boundArgs[slot] = resolvedWm
         continue
@@ -355,6 +381,7 @@ export function bindCallArgumentsToHandles(call, visibleWires, _lastVerdictId, _
     // 6. Explicit wire handle (`@v1`, `v1`, `@v2`, `@wm.f1`, `@wm.fact1`, `@wm.offer1`, `literal.*`, `register.*`)
     const explicitHit = resolveExplicitWireHandle(strVal, visibleWires)
     if (explicitHit) {
+      if (!matchesFactParty(explicitHit, party)) return {ok: false, reason: 'wm-fact-subject-mismatch'}
       if (!isWireAllowedForSlot(explicitHit, slotIdx)) {
         return {ok: false, reason: `incompatible-handle-type:${call.type}.${slot}=${strVal}(${explicitHit.type})`}
       }
@@ -1316,10 +1343,10 @@ export function categorizeTurnRecord(turn) {
     return 'correction'
   }
   if (types.some(t => t.startsWith('tool.reason-'))) return 'reasoning'
+  if (types.includes('tool.frame-confirm')) return 'unsupported-op:tool.frame-confirm'
   if (types.includes('tool.frame-lookup') || types.includes('tool.session-recall')) return 'session-recall'
   if (
     types.includes('tool.frame-set') ||
-    types.includes('tool.frame-confirm') ||
     types.includes('tool.session-remember') ||
     (Array.isArray(turn?.facts) && turn.facts.length > 0)
   ) {

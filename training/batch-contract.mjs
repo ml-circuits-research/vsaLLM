@@ -45,7 +45,10 @@ export function mapLegacyBatchCall(rawCall) {
     return {supported: false, reason: 'drawing-topic-excluded'}
   }
 
-  if (type === 'tool.frame-set' || type === 'tool.frame-confirm') {
+  // frame-confirm compares a proposed value and reports yes/no/unknown.
+  // session-recall has no comparison argument, and a confirmation must never write.
+  if (type === 'tool.frame-confirm') return {supported: false, reason: 'unsupported-op:tool.frame-confirm'}
+  if (type === 'tool.frame-set') {
     return {
       supported: true,
       call: {
