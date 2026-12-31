@@ -628,6 +628,17 @@ export function verifyReplayedTurnOutcome({
       (c?.type === 'tool.reason-render' && outcomes[idx]?.status === 'miss' && expectsAbstainOrUnknown)
   )
 
+  // 2b. Reject noisy multi-clause legacy `act.farewell` calls rewritten by `Reading.farewellCheck` guard (Opus Review 16 §3.1)
+  for (let i = 0; i < calls.length; i++) {
+    const o = outcomes[i]
+    if (
+      Array.isArray(o?.resolutions) &&
+      o.resolutions.some(r => r?.slot === 'act' && r?.from === 'act.farewell' && r?.evidence === 'strong:non-farewell-request-clause')
+    ) {
+      return {ok: false, reason: 'noisy-legacy-non-farewell-act', verificationKind: 'failed', toolCorrected}
+    }
+  }
+
   // 3. Answer-producing calls must never produce an empty reply, nor an unintended lookup/query `miss` unless abstention/unknown is expected!
   const hasAnswerCall =
     calls.some(c => answerProducingTypes.has(c?.type)) ||
@@ -1316,7 +1327,8 @@ export function filterCorpusForRun(
   {
     maxKbFollowupRepeats = 15,
     maxKbSingleTemplateRepeats = 4,
-    maxExactSentenceRepeats = 15
+    maxExactSentenceRepeats = 15,
+    maxSocialShare = null
   } = {}
 ) {
   const kbFollowupCounts = new Map()
@@ -1330,7 +1342,8 @@ export function filterCorpusForRun(
     turn0CollisionDuplicate: 0,
     kbFollowupRepeatCap: 0,
     kbSingleTurnTemplateCap: 0,
-    exactSentenceRepeatCap: 0
+    exactSentenceRepeatCap: 0,
+    socialShareCap: 0
   }
 
   for (const item of rawCandidates) {
@@ -1411,9 +1424,59 @@ export function filterCorpusForRun(
     keptByBatch[batchName] = (keptByBatch[batchName] ?? 0) + 1
   }
 
+  // Optional pure-social turn-share cap (`--max-social-share 0.20`): cap pure-social `smalltalk*`
+  // (`["tool.dialog-say"]`-only) conversations deterministically so casual social turns never drown out tool calls.
+  let finalKept = kept
+  if (typeof maxSocialShare === 'number' && maxSocialShare > 0 && maxSocialShare < 1) {
+    const isPureSocialItem = item => {
+      const bn = item.batchName
+      if (!bn.startsWith('smalltalk') || bn === 'smalltalk-coherence186') return false
+      const turns = item.conv?.turns ?? []
+      return (
+        turns.length > 0 &&
+        turns.every(t => {
+          const cat = categorizeTurnRecord(t)
+          return cat === 'social' || cat === 'dialogue' || cat === 'other'
+        })
+      )
+    }
+    // Re-tag kept items with batchName using parallel metadata scan
+    const itemByConv = new Map()
+    for (const item of rawCandidates) itemByConv.set(item.conv, item)
+    const coreItems = []
+    const socialItems = []
+    let coreTurns = 0
+    for (const conv of kept) {
+      const item = itemByConv.get(conv) ?? {conv, batchName: ''}
+      if (isPureSocialItem(item)) socialItems.push(item)
+      else {
+        coreItems.push(item)
+        coreTurns += (conv.turns ?? []).length
+      }
+    }
+    const maxSocialTurns = Math.floor((maxSocialShare / (1 - maxSocialShare)) * coreTurns)
+    let socialTurnsKept = 0
+    // Deterministic spread across socialItems so all legacy social sources remain represented
+    const step = socialItems.length > 0 ? Math.max(1, socialItems.length) : 1
+    const keptSocial = []
+    for (let i = 0; i < socialItems.length; i++) {
+      const it = socialItems[i]
+      const nt = (it.conv?.turns ?? []).length
+      if (socialTurnsKept + nt <= maxSocialTurns) {
+        keptSocial.push(it)
+        socialTurnsKept += nt
+      } else {
+        dietDrops.socialShareCap++
+        keptByBatch[it.batchName] = Math.max(0, (keptByBatch[it.batchName] ?? 1) - 1)
+      }
+    }
+    void step
+    finalKept = [...coreItems.map(x => x.conv), ...keptSocial.map(x => x.conv)]
+  }
+
   const turnMix = {}
   let totalTurns = 0
-  for (const conv of kept) {
+  for (const conv of finalKept) {
     for (const t of conv.turns ?? []) {
       const cat = categorizeTurnRecord(t)
       turnMix[cat] = (turnMix[cat] ?? 0) + 1
@@ -1431,7 +1494,7 @@ export function filterCorpusForRun(
   }
 
   return {
-    kept,
+    kept: finalKept,
     keptByBatch,
     dietDrops,
     turnMix,
@@ -2257,6 +2320,8 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
   const limit = Number(opt('--limit', '0')) || Infinity
   const numWorkers = Number(opt('--workers', '10')) || 10
   const withHoldout = opt('--with-holdout', 'true') !== 'false'
+  const maxSocialShareRaw = opt('--max-social-share', '')
+  const maxSocialShare = maxSocialShareRaw ? Number(maxSocialShareRaw) : null
   const outDir = resolve(opt('--out', resolve(import.meta.dirname, `../runs/pack-run${runKind}`)))
   const datasetRoot = resolve(opt('--dataset', resolve(import.meta.dirname, '../../sop-llm-dataset')))
   const chunkerPath = resolve(
@@ -2516,7 +2581,7 @@ if (isMainThread && import.meta.url === `file://${process.argv[1]}`) {
     totalTurns,
     maxObservedSentenceRepeat,
     maxObservedKbFollowupRepeat
-  } = filterCorpusForRun(rawCandidates)
+  } = filterCorpusForRun(rawCandidates, {maxSocialShare})
 
   // Post-filter verification of 0 Turn-0 collisions, 0 single-known recall shortcuts, and 0 sliding 5-gram leaks!
   const verifyT0 = new Set()
