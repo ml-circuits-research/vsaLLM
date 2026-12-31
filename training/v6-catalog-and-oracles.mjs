@@ -804,6 +804,8 @@ export async function buildV6CatalogAndPublicTrainPools({
   }
 
   for (const spec of TARGET_BATCHES) {
+    // Exclude `vsallm-generic-v6` itself when generating or testing `vsallm-generic-v6` so it never collides with its own committed output!
+    if (spec.name === 'vsallm-generic-v6') continue
     for (const hf of spec.holdoutFiles) {
       const p = join(batchesDir, spec.name, hf)
       if (!existsSync(p)) continue
@@ -1424,6 +1426,8 @@ export function auditLegacyFarewellRows({sopworldsRoot, reader}) {
   const noisyConversationKeys = []
 
   for (const spec of TARGET_BATCHES) {
+    // Exclude `vsallm-generic-v6` itself when generating or testing `vsallm-generic-v6` so it never collides with its own committed output!
+    if (spec.name === 'vsallm-generic-v6') continue
     let totalConversations = 0
     let usableRunA = 0
     let usableRunB = 0

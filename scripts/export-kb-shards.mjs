@@ -84,12 +84,42 @@ function cleanRecordFields(rawFields) {
   return clean
 }
 
+export const MONOLITHIC_V1_DOMAINS = Object.freeze(new Set(['language']))
+
+function collectSchemaTypeSlots(schemasRoot) {
+  const typeSlots = {}
+  if (!existsSync(schemasRoot)) return typeSlots
+  const walk = dir => {
+    for (const ent of readdirSync(dir, {withFileTypes: true})) {
+      const full = join(dir, ent.name)
+      if (ent.isDirectory()) walk(full)
+      else if (ent.name === 'schema.sop') {
+        const text = readFileSync(full, 'utf8')
+        for (const line of text.split('\n')) {
+          if (!line.includes('core.slot')) continue
+          const ofM = /\bof=([A-Za-z0-9_.-]+)/.exec(line)
+          const keyM = /\bkey=([A-Za-z0-9_.-]+)/.exec(line)
+          if (!ofM || !keyM) continue
+          const tName = ofM[1]
+          const kName = keyM[1]
+          if (!typeSlots[tName]) typeSlots[tName] = []
+          if (!typeSlots[tName].includes(kName)) typeSlots[tName].push(kName)
+        }
+      }
+    }
+  }
+  walk(schemasRoot)
+  for (const list of Object.values(typeSlots)) list.sort()
+  return typeSlots
+}
+
 export function exportKbShards({
   catalogDir = resolveDefaultCatalogDir(),
   outDir = resolve(ROOT, 'runs/staged-web/vsaLLM/assets/knowledge'),
   domains = BROWSER_KB_DOMAINS,
   bucketThresholdBytes = DEFAULT_BUCKET_THRESHOLD_BYTES,
-  bucketCount = KB_BUCKET_COUNT
+  bucketCount = KB_BUCKET_COUNT,
+  monolithicDomains = MONOLITHIC_V1_DOMAINS
 } = {}) {
   const catPath = join(catalogDir, 'catalog.json')
   if (!existsSync(catPath)) {
@@ -186,7 +216,10 @@ export function exportKbShards({
       const v1RawBuf = Buffer.from(v1PayloadJson, 'utf8')
       const v1GzBuf = gzipSync(v1RawBuf, {level: 9})
 
-      if (v1GzBuf.length <= bucketThresholdBytes) {
+      const forceMonolithic = monolithicDomains instanceof Set
+        ? monolithicDomains.has(domain)
+        : Array.isArray(monolithicDomains) && monolithicDomains.includes(domain)
+      if (forceMonolithic || v1GzBuf.length <= bucketThresholdBytes) {
         cleanupStaleDomainFiles(outDir, domain, false)
         const fileName = `${domain}.json.gz`
         writeFileSync(join(outDir, fileName), v1GzBuf)
@@ -302,10 +335,14 @@ export function exportKbShards({
     rmSync(tmp, {recursive: true, force: true})
   }
 
+  const schemasRoot = resolve(catalogDir, '../../../schemas/common/worlds')
+  const typeSlots = collectSchemaTypeSlots(schemasRoot)
   const indexManifest = {
     version: 2,
     bucketCount,
     bucketThresholdBytes,
+    monolithicDomains: [...monolithicDomains],
+    typeSlots,
     totalDomains: Object.keys(shardSummary).length,
     totalCompressedBytes,
     totalUncompressedBytes,

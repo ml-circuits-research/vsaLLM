@@ -148,14 +148,16 @@ test('Track 4 (1): v2 export manifest uses v2 for >2MB domains and v1 for small 
   assert.equal(manifest.version, 2)
   assert.equal(manifest.bucketCount, KB_BUCKET_COUNT)
 
-  // Large domains must be v2 bucket-indexed with 64 buckets each
-  for (const dom of ['language', 'places', 'biography']) {
+  // Large encyclopedic domains must be v2 bucket-indexed with 64 buckets each
+  for (const dom of ['places', 'biography', 'general']) {
     const info = manifest.domains[dom]
     assert.equal(info.version, 2, `${dom} should be v2 bucket-indexed (bytes=${info.bytes})`)
     assert.equal(info.bucketFiles.length, KB_BUCKET_COUNT)
     assert.ok(info.indexBytes > 0)
     assert.ok(info.maxBucketBytes < info.bytes, `${dom} max bucket should be far smaller than whole domain`)
   }
+  // Review 18 Astra §6: `language` is intentionally exported as a single lazy v1 shard (1 fetch instead of 45)
+  assert.equal(manifest.domains.language.version, 1)
   // Small domain `basics` stays v1 monolithic
   assert.equal(manifest.domains.basics.version, 1)
   assert.ok(manifest.domains.basics.file.endsWith('.json.gz'))

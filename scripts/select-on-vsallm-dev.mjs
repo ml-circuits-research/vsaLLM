@@ -252,6 +252,7 @@ function diagnoseVsallmDevChain(conv, exchanges) {
     return calls.length ? calls.map(c => c?.type || 'unknown') : ['STOP']
   })
   let firstUnstoredSetupTurn = -1
+  let firstUnstoredSetupKind = null
   let firstStopSymptom = null
   let firstStopTurn = -1
 
@@ -269,9 +270,15 @@ function diagnoseVsallmDevChain(conv, exchanges) {
         o?.status === 'found' &&
         ['tool.session-remember', 'tool.reason-assert', 'tool.session-apply-correction'].includes(calls[oi]?.type)
     )
-    const isPureGreeting = /^(?:hi|hello|hey|thanks|thank you)\b/i.test(String(conv.turns?.[ti] ?? '').trim())
+    const turnStr = String(conv.turns?.[ti] ?? '').trim()
+    // Astra Review 18 §2: Only match a PURE whole-turn greeting, never `"Hi, my name is..."`!
+    const isPureGreeting = /^(?:hi|hello|hey|thanks|thank you)[.!,\s]*$/i.test(turnStr)
     if (!committedAnyState && !isPureGreeting && firstUnstoredSetupTurn < 0) {
       firstUnstoredSetupTurn = ti
+      firstUnstoredSetupKind =
+        calls.length > 0 && calls.every(cl => cl?.type === 'tool.dialog-say')
+          ? 'setup_social_dialog_only'
+          : 'setup_other_nonwrite_op'
     }
   }
 
@@ -285,9 +292,10 @@ function diagnoseVsallmDevChain(conv, exchanges) {
     }
   }
   if (firstUnstoredSetupTurn >= 0) {
+    const stageLabel = firstUnstoredSetupKind || 'setup_other_nonwrite_op'
     return {
-      firstErrorStage: 'setup_not_stored_social_only',
-      firstObservedSymptom: 'setup_not_stored_social_only',
+      firstErrorStage: stageLabel,
+      firstObservedSymptom: stageLabel,
       firstErrorTurn: firstUnstoredSetupTurn,
       firstUnstoredSetupTurn,
       policyChosenActions
@@ -365,7 +373,7 @@ async function loadEnv({catalogDirOverride = null, shardsDirOverride = null} = {
   const cs = csBuf ? await loadCommonsense(csBuf) : null
 
   const catalogDir = catalogDirOverride ? resolve(catalogDirOverride) : resolveDefaultCatalogDir()
-  const catalogJsonSha = `v2-bucket64-max64:${catalogDir}:${sha256File(join(catalogDir, 'catalog.json'))}`
+  const catalogJsonSha = `v2-langv1-bucket64-max64-typeslots:${catalogDir}:${sha256File(join(catalogDir, 'catalog.json'))}`
   const kbShardsDir = shardsDirOverride ? resolve(shardsDirOverride) : resolve(ROOT, 'runs/eval-kb-shards')
   const indexPath = join(kbShardsDir, 'index.json')
   const stampPath = join(kbShardsDir, '.catalog-sha256')
@@ -411,8 +419,11 @@ async function rolloutCases(cases, model, env, enableDeduction, scoreOneFn = nul
     blockedCallsTotal: 0,
     blockedCallsOnFinalTurn: 0,
     blockedWithFoundUnblockedRecord: 0,
+    blockedWithoutUnblockedRecord: 0,
     blockedWouldHaveMatchedGold: 0,
     blockedPreventedWrongOrIrrelevant: 0,
+    precisionPct: null,
+    precisionStatus: 'unmeasured-no-unblocked-records',
     wouldHaveMatchedGoldSamples: [],
     preventedWrongSamples: []
   }
@@ -496,7 +507,8 @@ async function rolloutCases(cases, model, env, enableDeduction, scoreOneFn = nul
               }
             }
           } else {
-            blockedCallAudit.blockedPreventedWrongOrIrrelevant++
+            // Astra Review 18 §3: Absence of an unblocked record is NOT a proven prevented wrong answer!
+            blockedCallAudit.blockedWithoutUnblockedRecord++
           }
         }
       }
@@ -536,6 +548,12 @@ async function rolloutCases(cases, model, env, enableDeduction, scoreOneFn = nul
   }
   const finalGuard = kb.guardStats ? kb.guardStats() : {checked: 0, passed: 0, blocked: 0, focusInherited: 0}
   const fwGuard = farewellGuardStats()
+  if (blockedCallAudit.blockedWithFoundUnblockedRecord > 0) {
+    blockedCallAudit.precisionPct = Number(
+      ((100 * blockedCallAudit.blockedPreventedWrongOrIrrelevant) / blockedCallAudit.blockedWithFoundUnblockedRecord).toFixed(1)
+    )
+    blockedCallAudit.precisionStatus = 'measured'
+  }
   return {
     preds,
     guardStats: {

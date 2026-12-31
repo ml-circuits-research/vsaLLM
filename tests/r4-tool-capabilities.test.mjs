@@ -159,7 +159,7 @@ test('R4 Capability 2: Graph weighted Dijkstra shortest-path, direct-edge vs rea
   const qIsoPath = solveReasonQuery(
     rs,
     {op: 'rop.check', rel: 'rel.connected_to', subject: 'Node 7', object: 'Node 1'},
-    {graphObjective: 'reachable_path', declaredNodes: declaredWithIso}
+    {graphObjective: 'reachable_path', declaredNodes: declaredWithIso, closedWorld: true}
   )
   assert.equal(qIsoPath.verdict, 'no')
 

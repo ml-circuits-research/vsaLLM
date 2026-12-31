@@ -158,7 +158,8 @@ function goldOutcomePropsForOracle(expectSpec) {
   if (!expectSpec) return {}
   if (expectSpec.kind === 'abstain') return {goldKind: 'abstain'}
   if (expectSpec.kind === 'yes') return {expectedVerdict: 'yes'}
-  if (expectSpec.kind === 'no' || expectSpec.kind === 'two_readings') return {expectedVerdict: 'no'}
+  if (expectSpec.kind === 'no') return {expectedVerdict: 'no'}
+  if (expectSpec.kind === 'two_readings') return {goldKind: 'two_readings'}
   if (expectSpec.kind === 'substring') return {expectedAnswer: String(expectSpec.value)}
   if (expectSpec.kind === 'number') {
     const numVal = Number(expectSpec.value)
@@ -194,7 +195,9 @@ function checkOracleExpectation(finalReplyRaw, expectSpec) {
     return /^no\b/.test(low) ? {ok: true} : {ok: false, reason: `expected_no_got:${reply.slice(0, 60)}`}
   }
   if (expectSpec.kind === 'two_readings') {
-    return low.includes('not directly') && low.includes('yes')
+    const isClosedTwoReadings = low.includes('not directly') && low.includes('yes')
+    const isOpenTwoReadings = low.includes('path through') && low.includes("don't know") && low.includes('directly connected')
+    return isClosedTwoReadings || isOpenTwoReadings
       ? {ok: true}
       : {ok: false, reason: `expected_two_readings_got:${reply.slice(0, 60)}`}
   }
@@ -229,7 +232,7 @@ function buildSpatialSubBucketConv(rng, subBucket, idx, pools, isVal = false) {
   const spareNode = `${capHead} Z`
 
   const fmtTabletop = (u, dir, v, style) => {
-    const disp = dir === 'left' || dir === 'right' ? `to the ${dir} of` : dir === 'above' || dir === 'below' ? dir : `${dir} of`
+    const disp = dir === 'left' || dir === 'right' ? (isVal ? `directly ${dir} of` : `to the ${dir} of`) : dir === 'above' || dir === 'below' ? dir : `${dir} of`
     if (isVal) return `${u} rests ${disp} ${v}.`
     if (style % 3 === 0) return `${u} sits ${disp} ${v}.`
     if (style % 3 === 1) return `${u} is ${disp} ${v}.`
@@ -351,11 +354,13 @@ function buildSpatialSubBucketConv(rng, subBucket, idx, pools, isVal = false) {
         : edges.map((e, k) => ({say: fmtTabletop(e.from, e.dir, e.to, idx + k), drawn: 'nothing', calls: [premCalls[k]]}))
       const prepPhrase =
         targetDir === 'left' || targetDir === 'right'
-          ? `to the ${targetDir} of`
+          ? isVal
+            ? `directly ${targetDir} of`
+            : `to the ${targetDir} of`
           : targetDir === 'above' || targetDir === 'below'
             ? targetDir
             : `${targetDir} of`
-      const qPhrase = isVal ? `Currently, is ${qS} ${prepPhrase} ${qO}?` : `Is ${qS} ${prepPhrase} ${qO}?`
+      const qPhrase = isVal ? `Does ${qS} sit ${prepPhrase} ${qO}?` : `Is ${qS} ${prepPhrase} ${qO}?`
       turns.push({
         say: qPhrase,
         drawn: 'nothing',
@@ -431,11 +436,13 @@ function buildSpatialSubBucketConv(rng, subBucket, idx, pools, isVal = false) {
       assert.equal(polarOra.verdict, 'yes')
       const prepPhrase =
         ora.canonicalRel === 'left' || ora.canonicalRel === 'right'
-          ? `to the ${ora.canonicalRel} of`
+          ? isVal
+            ? `directly ${ora.canonicalRel} of`
+            : `to the ${ora.canonicalRel} of`
           : ora.canonicalRel === 'above' || ora.canonicalRel === 'below'
             ? ora.canonicalRel
             : `${ora.canonicalRel} of`
-      const qSay = isVal ? `Currently, is ${nC} ${prepPhrase} ${nA}?` : `Is ${nC} ${prepPhrase} ${nA}?`
+      const qSay = isVal ? `Does ${nC} sit ${prepPhrase} ${nA}?` : `Is ${nC} ${prepPhrase} ${nA}?`
       turns.push({
         say: qSay,
         drawn: 'nothing',
@@ -1334,6 +1341,7 @@ function buildGraphSubBucketConv(rng, subBucket, idx, pools, isVal = false) {
 
   if (subBucket === 'neighbor_degree_and_isolated') {
     const askMode = idx % 3
+    const frameStyle = Math.floor(idx / 3) % 3
     const declared = [t0, t1, t2, t3, t4]
     const edges = [{u: t0, v: t1}, {u: t0, v: t2}, {u: t0, v: t3}]
     const targetNode = askMode === 0 ? t0 : askMode === 1 ? t2 : t4
@@ -1353,7 +1361,11 @@ function buildGraphSubBucketConv(rng, subBucket, idx, pools, isVal = false) {
         {
           say: isVal
             ? `Consider a network of ${t0}, ${t1}, ${t2}, ${t3} and ${t4}.`
-            : `Here is a network of the towns ${t0}, ${t1}, ${t2}, ${t3} and ${t4}.`,
+            : frameStyle === 0
+              ? `Here is a network of the towns ${t0}, ${t1}, ${t2}, ${t3} and ${t4}.`
+              : frameStyle === 1
+                ? `Given a network of towns ${t0}, ${t1}, ${t2}, ${t3} and ${t4}.`
+                : `Here is a map with settlements ${t0}, ${t1}, ${t2}, ${t3} and ${t4}.`,
           drawn: 'nothing',
           calls: [{type: 'tool.reason-assert', args: {rel: 'rel.is_a', polarity: 'mod.pos', weight: 'wt.all', subject: t0, object: t1}}]
         },
@@ -2907,11 +2919,19 @@ async function verifyMetamorphicSwap(cand, {config, reader, kb, helper}) {
 
   let swappedTurns = cand.turns
   let swappedExpect = {...cand.oracleExpect}
+  let swappedGoldAnswers = Array.isArray(cand.goldAnswers) ? cand.goldAnswers : undefined
+  let swappedExpectedAnswer = cand.expectedAnswer
 
   if (meta.entityFrom && meta.entityTo && meta.entityFrom !== meta.entityTo) {
     swappedTurns = deepReplaceToken(swappedTurns, meta.entityFrom, meta.entityTo)
     if (swappedExpect.kind === 'substring' && swappedExpect.value === meta.entityFrom) {
       swappedExpect = {...swappedExpect, value: meta.entityTo}
+    }
+    if (swappedGoldAnswers) {
+      swappedGoldAnswers = deepReplaceToken(swappedGoldAnswers, meta.entityFrom, meta.entityTo)
+    }
+    if (typeof swappedExpectedAnswer === 'string') {
+      swappedExpectedAnswer = deepReplaceToken(swappedExpectedAnswer, meta.entityFrom, meta.entityTo)
     }
   }
 
@@ -2920,7 +2940,12 @@ async function verifyMetamorphicSwap(cand, {config, reader, kb, helper}) {
     swappedTurns = [...premSlice, swappedTurns.at(-1)]
   }
 
-  const swappedConv = {...cand, turns: swappedTurns}
+  const swappedConv = {
+    ...cand,
+    turns: swappedTurns,
+    ...(swappedGoldAnswers !== undefined ? {goldAnswers: swappedGoldAnswers} : {}),
+    ...(swappedExpectedAnswer !== undefined ? {expectedAnswer: swappedExpectedAnswer} : {})
+  }
   const rep = await replayConversation(swappedConv, {config, reader, kb, featureHelper: helper})
   if (!rep.ok) {
     return {tested: true, ok: false, reason: 'metamorphic_replay_failed'}
@@ -3085,7 +3110,7 @@ export async function generateVsallmGenericV6({
             continue
           }
 
-          const metaRes = await verifyMetamorphicSwap(cand, {config, reader, kb, helper})
+          const metaRes = await verifyMetamorphicSwap(candWithGold, {config, reader, kb, helper})
           if (metaRes.tested) {
             stats.metamorphic.tested++
             if (!metaRes.ok) {

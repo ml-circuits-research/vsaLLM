@@ -43,7 +43,9 @@ const CHUNKER_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/c
 const WASM_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/common/assets/kernels.wasm')
 const CS_PATH = resolve(SOPWORLDS, 'wireVM-webmeet/models/textVSA/weights/commonsense.json.gz')
 const CATALOG_DIR = resolve(SOPWORLDS, 'sop-llm-dataset/worlds/common/catalog')
-const V4_ARCHIVE_PRIMARY = resolve(ROOT, 'weights/vsallm-runA.zip')
+const V4_ARCHIVE_PRIMARY = existsSync(resolve(ROOT, 'runs/archived-weights/vsallm-r4-v4.zip'))
+  ? resolve(ROOT, 'runs/archived-weights/vsallm-r4-v4.zip')
+  : resolve(ROOT, 'weights/vsallm-runA.zip')
 const V4_ARCHIVE_STAGED = resolve(SOPWORLDS, 'nlu-demo/docs/vsaLLM/assets/vsallm.zip')
 
 let sharedEnv = null
@@ -181,7 +183,7 @@ test('Commit 2D-1 (2): Automated WordNet 3.1 gloss & supersense audit on EVERY c
     ...Object.values(ARITHMETIC_QUERY_SENSE_IDS).flat(),
     ...Object.values(BOOKING_SUBSLOT_SENSE_IDS).flat()
   ])
-  assert.equal(allConfiguredIds.size, 132, 'Exact count of all distinct configured k.words sense IDs across the 7 tables')
+  assert.equal(allConfiguredIds.size, 133, 'Exact count of all distinct configured k.words sense IDs across the 7 tables')
 
   const recordById = new Map()
   for (const wireId of allConfiguredIds) {

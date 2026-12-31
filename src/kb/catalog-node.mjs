@@ -1,9 +1,9 @@
 // Node-only read-only SQLite catalog provider for sop-llm-dataset/worlds/common/catalog.
 // Kept in a separate file from browser-bundled modules so web workers have zero node: imports.
 
-import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {join, resolve} from 'node:path'
 import {gunzipSync} from 'node:zlib'
 import {DatabaseSync} from 'node:sqlite'
 import {lemmatiseWord} from '../vendor/nlu/morph.mjs'
@@ -201,10 +201,33 @@ export function openNodeCatalog(catalogDir) {
     return res
   }
 
+  const typeSlots = {}
+  const schemasRoot = resolve(catalogDir, '../../../schemas/common/worlds')
+  if (existsSync(schemasRoot)) {
+    const walkSchemas = dir => {
+      for (const ent of readdirSync(dir, {withFileTypes: true})) {
+        const full = join(dir, ent.name)
+        if (ent.isDirectory()) walkSchemas(full)
+        else if (ent.name === 'schema.sop') {
+          for (const line of readFileSync(full, 'utf8').split('\n')) {
+            if (!line.includes('core.slot')) continue
+            const ofM = /\bof=([A-Za-z0-9_.-]+)/.exec(line)
+            const keyM = /\bkey=([A-Za-z0-9_.-]+)/.exec(line)
+            if (!ofM || !keyM) continue
+            if (!typeSlots[ofM[1]]) typeSlots[ofM[1]] = []
+            if (!typeSlots[ofM[1]].includes(keyM[1])) typeSlots[ofM[1]].push(keyM[1])
+          }
+        }
+      }
+    }
+    walkSchemas(schemasRoot)
+  }
+
   return {
     available: true,
     domains: Object.keys(catalog.domains ?? {}),
     find,
+    getTypeSlots: typeName => typeSlots[typeName] ?? [],
     close() {
       for (const db of dbs.values()) {
         try {

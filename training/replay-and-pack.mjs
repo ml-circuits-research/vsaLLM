@@ -29,7 +29,8 @@ import {createHash} from 'node:crypto'
 import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads'
 import {compileVsaLlmMenu} from '../src/tools/menu.mjs'
 import {mapLegacyBatchCall} from './batch-contract.mjs'
-import {openSyntaxReader, readVisitorMessage} from '../src/cognitive/reading.mjs'
+import {openSyntaxReader, readVisitorMessage, projectPartReading} from '../src/cognitive/reading.mjs'
+import {scoreSingleCase} from '../../nlu-demo/benchmarks/webmeet/cases/vsallm-dev/score-vsallm-dev.mjs'
 import {createEmptySessionState, createEmptyHistory} from '../src/cognitive/state.mjs'
 import {buildWorkingMemory} from '../src/cognitive/working-memory.mjs'
 import {
@@ -728,6 +729,38 @@ export function verifyReplayedTurnOutcome({
         return {ok: false, reason: 'outcome-mismatch:must-include-missing', verificationKind: 'failed', toolCorrected}
       }
     }
+    // Astra Review 18 §3: Verify `goldAnswers` / `rivalAnswers` via non-LLM `scoreSingleCase` on positive answer turns
+    // (catches `v7-nq-00083`, `v7-nq-00125`, and unverified positive KB rows!).
+    const effGoldAnswers = Array.isArray(turn?.goldAnswers)
+      ? turn.goldAnswers
+      : isFinalTurn && Array.isArray(conv?.goldAnswers)
+        ? conv.goldAnswers
+        : null
+    if (effGoldAnswers && effGoldAnswers.length > 0 && !expectsAbstainOrUnknown) {
+      const effRivals = Array.isArray(turn?.rivalAnswers)
+        ? turn.rivalAnswers
+        : isFinalTurn && Array.isArray(conv?.rivalAnswers)
+          ? conv.rivalAnswers
+          : []
+      const scored = scoreSingleCase(
+        {
+          id: conv?.id ?? 'conv',
+          goldKind: turnGoldKind ?? 'answer',
+          goldAnswers: effGoldAnswers,
+          rivalAnswers: effRivals
+        },
+        {id: conv?.id ?? 'conv', reply: replyText, replyText}
+      )
+      if (scored !== 'right') {
+        return {
+          ok: false,
+          reason: 'outcome-mismatch:gold-answers-mismatch',
+          verificationKind: 'failed',
+          toolCorrected
+        }
+      }
+      hasExplicitLabel = true
+    }
   }
 
   // 5. Verify `conv.confirmed` correction contract on the final turn when present
@@ -993,6 +1026,25 @@ export async function replayConversation(
         .digest('hex')
 
       const packedFeatures = helper.extract(encoded.enc)
+      // Astra Review 18 §2: Keep fallback `dialog-say(act.interest)` prior declarative turns in `history`
+      // as conversation context, but mark them UNSUPERVISED so the model is NEVER trained to answer
+      // human personal statements (e.g. `"I like to swim."`, `"I have an mba degree."`) with social filler!
+      const isNonSocialMultiTurnConv =
+        turnIndex < (conv.turns?.length ?? 0) - 1 &&
+        (String(conv.id ?? '').startsWith('v7-') ||
+          Boolean(conv.sourceDataset) ||
+          Boolean(Array.isArray(conv.goldAnswers) && conv.goldAnswers.length > 0))
+      const isInterestFallbackOnly =
+        executedCalls.length === 1 &&
+        executedCalls[0]?.type === 'tool.dialog-say' &&
+        String(executedCalls[0]?.args?.act ?? '') === 'act.interest'
+      const partProj = projectPartReading(partReading)
+      const unsupervisedSetupFallback = Boolean(
+        isNonSocialMultiTurnConv &&
+          isInterestFallbackOnly &&
+          !partProj.isQuestion &&
+          !partProj.farewellCheck?.isFarewellAct
+      )
 
       steps.push({
         convId: conv.id ?? 'conv',
@@ -1009,6 +1061,7 @@ export async function replayConversation(
         featuresCount: encoded.enc.features.length,
         packed: packedFeatures,
         decisions: decisionTargets,
+        ...(unsupervisedSetupFallback ? {unsupervisedSetupFallback: true} : {}),
         outcomes: executedOutcomes.map(o => ({status: o.status, origin: o.origin, reply: o.reply ?? ''}))
       })
     }
@@ -1195,6 +1248,7 @@ export async function replayConversationsAndAudit(
 
     let convHasContradiction = false
     for (const step of res.steps) {
+      if (step.unsupervisedSetupFallback) continue
       const targetKey = JSON.stringify(step.decisions.map(d => d.call ?? 'STOP'))
       const prev = signatureTargets.get(step.inputSignature)
       if (prev && prev !== targetKey) {
@@ -1212,6 +1266,7 @@ export async function replayConversationsAndAudit(
       continue
     }
     for (const step of res.steps) {
+      if (step.unsupervisedSetupFallback) continue
       const targetKey = JSON.stringify(step.decisions.map(d => d.call ?? 'STOP'))
       signatureTargets.set(step.inputSignature, targetKey)
       replayedEpisodes.push(step)
@@ -1688,6 +1743,7 @@ async function runWorkerShard({
     conversationsOk++
 
     for (const step of res.steps) {
+      if (step.unsupervisedSetupFallback) continue
       const epIdx = epWorldCounts.length
       const targetKey = JSON.stringify(step.decisions.map(d => d.call ?? 'STOP'))
       epSignatures.push([step.inputSignature, targetKey])
