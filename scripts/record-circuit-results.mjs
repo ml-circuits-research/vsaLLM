@@ -105,6 +105,20 @@ function profile(model, name, expectedSha) {
         .map(([kind,s]) => [kind,{name:s.run,sha256:s.sha256,...source(s.source)}]))}),
       ...(p.knowledge && {knowledge:source(p.knowledge)}),
       ...(p.extension && {extension:source(p.extension),useExtension:p.useExtension})}
+    if (p.updates) {
+      const {run,sha256,alignment,counts,source:batch} = p.updates
+      check(label(run),'Invalid update head name')
+      const raw = local('runs/'+run+'/pilot.json.gz')
+      const result = JSON.parse(local('runs/'+run+'/results.json'))
+      check(sha(raw)===sha256 && result.profile.sha256===sha256,'Update weights mismatch')
+      const learned = JSON.parse(gunzipSync(raw))
+      const packed = JSON.parse(gunzipSync(archive)).updateHead
+      check(isDeepStrictEqual(learned.model,packed.model) && isDeepStrictEqual(learned.library,packed.library) &&
+        learned.provenance.head==='updates' && learned.provenance.checks.sha256===batch.checks.sha256,
+        'The embedded update head differs from the isolated fit')
+      record.updates = {run,sha256,alignment,counts,source:source(batch),
+        trainedFrom:source(learned.provenance),givenTurns:result.metrics,actorRollout:fit.metrics.changes}
+    }
     profiles.set(name,{record, p})
   }
   const entry = profiles.get(name)
