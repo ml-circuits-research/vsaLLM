@@ -26,7 +26,7 @@ export function loadFit(folder) {
   return {...fit,sha256}
 }
 
-export async function loadRuntime({run,enableDeduction=true}) {
+export async function loadRuntime({run,enableDeduction=true,enableLinks=true}) {
   const conversation = loadFit(run)
   const p = conversation.provenance
   assert.equal(p.model,'vsaLLM')
@@ -44,5 +44,6 @@ export async function loadRuntime({run,enableDeduction=true}) {
   }
   const procedural = specialist('proceduralVSA')
   const deduction = enableDeduction ? specialist('deductionVSA') : null
-  return {createSession:()=>dialogueSession({reader,conversation,deduction,procedural,identity})}
+  const linkReferences = enableLinks && Boolean(p.linkReferences)
+  return {createSession:()=>dialogueSession({reader,conversation,deduction,procedural,identity,linkReferences})}
 }

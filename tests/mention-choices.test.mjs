@@ -1,0 +1,22 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {linkMentions,mentionChoices} from '../src/vsa/mention-choices.mjs'
+import {mentionDecisions} from '../training/mention-choices.mjs'
+
+test('matching capitalization features do not force a link or change the source record',()=>{
+  const old = [{subject:'Place A',object:'Place B'}]
+  const fresh = [{subject:'place b',object:'Place C'}]
+  const options = mentionChoices('place b',['Place A','Place B'])
+  assert.deepEqual(options.candidates,[null,'Place A','Place B'])
+  const out = linkMentions({blocks:1,width:32,weights:new Float32Array(32)},old,fresh)
+  assert.deepEqual(out.facts,fresh)
+  assert.equal(out.trace[0].selected,null)
+  assert.equal(old.length,1)
+})
+test('train-only reference supervision uses annotated identity and keeps novel entities',()=>{
+  const row = {split:'train',premises:[{subject:'Lake',object:'Valley'}],conclusion:{subject:'Valley',object:'Hill'}}
+  assert.deepEqual([...mentionDecisions([{...row,split:'held'}])],[])
+  const decisions = [...mentionDecisions([row])]
+  assert(decisions.some(d=>d.targets[0]===2))
+  assert(decisions.some(d=>d.targets[0]===0))
+})

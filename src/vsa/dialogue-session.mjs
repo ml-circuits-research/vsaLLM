@@ -1,6 +1,7 @@
 // No raw language, supervision or case identifiers outside the reader.
 // All content decisions on this path belong to one of the three fitted models.
 import {frame, intentChoices, recallChoices, responseChoices} from './dialogue-choices.mjs'
+import {linkMentions} from './mention-choices.mjs'
 import {ground} from './relation-grounding.mjs'
 import {choose} from './choice-memory.mjs'
 import {derive,goalView,solveArithmetic} from './specialists.mjs'
@@ -22,7 +23,7 @@ function decide(model,trace,slot,menu) {
   return selected
 }
 
-export function dialogueSession({reader,conversation,deduction,procedural,identity}) {
+export function dialogueSession({reader,conversation,deduction,procedural,identity,linkReferences=false}) {
   const history = [], sessionState = {facts:[],consequences:[]}
   const {model,library} = conversation
   return {
@@ -47,11 +48,13 @@ export function dialogueSession({reader,conversation,deduction,procedural,identi
       if (action === 'assert' || action === 'query') {
         const parsed = ground(model,library,current,action)
         trace.grounding = {origin:'vsaLLM',...parsed}
-        if (action === 'assert' && parsed.facts.length) {
+        const links = linkReferences ? linkMentions(model,sessionState.facts,parsed.facts) : parsed
+        if (linkReferences) trace.references = links.trace
+        if (action === 'assert' && links.facts.length) {
           // Monotone premises only in this pilot. Distinct observations keep
           // distinct source references. A derivation never becomes a premise.
           const before = sessionState.facts.length
-          for (const fact of parsed.facts) sessionState.facts.push({...fact,version:sessionState.facts.length+1,
+          for (const fact of links.facts) sessionState.facts.push({...fact,version:sessionState.facts.length+1,
             scope:'session',turn:history.length})
           trace.appended = [before,sessionState.facts.length]
           if (deduction) {
@@ -61,7 +64,7 @@ export function dialogueSession({reader,conversation,deduction,procedural,identi
           }
         }
         if (action === 'query') {
-          evidence.query = parsed.facts[0]
+          evidence.query = links.facts[0]
           evidence.facts = sessionState.facts
           evidence.derived = sessionState.consequences.map(d=>d.result)
         }

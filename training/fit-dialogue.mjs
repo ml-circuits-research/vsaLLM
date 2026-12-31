@@ -8,12 +8,14 @@ import {SOPWORLDS_ROOT,REPO_ROOT} from '../scripts/workspace-root.mjs'
 import {readerInput,wordsOf} from '../src/vendor/nlu/reader-input.mjs'
 import {source,saveFit} from './specialist-run.mjs'
 import {loadExclusions,exclusionReason} from './circuit-hygiene.mjs'
+import {mentionDecisions} from './mention-choices.mjs'
 import {trainGrounding} from './relation-grounding.mjs'
 import {frame, intentChoices, recallChoices, responseChoices} from '../src/vsa/dialogue-choices.mjs'
 import {dialogueSession,composeGoal} from '../src/vsa/dialogue-session.mjs'
 import {derive,solveArithmetic} from '../src/vsa/specialists.mjs'
 
 const [name,...flags] = process.argv.slice(2)
+const linkReferences = flags.includes('--link-references')
 const trial = flags.includes('--trial')
 const memory = source('vsaLLM','dialogue-v1')
 const math = source('proceduralVSA','arithmetic-v1')
@@ -22,7 +24,7 @@ const {reader,chunker,wasm} = await openReader()
 const hygiene = loadExclusions()
 const linked = JSON.parse(readFileSync(join(SOPWORLDS_ROOT,
   'sop-llm-dataset/datasets/common/simulation/batches/vsaLLM/vsaLLM/dialogue-v1/manifest.json'))).related
-const provenance = {...memory.provenance,chunker,wasm,specialists:{},partitions:[]}
+const provenance = {...memory.provenance,chunker,wasm,specialists:{},linkReferences}
 function specialist(data,run) {
   const fit = loadFit(join(REPO_ROOT,'runs',run))
   const {model,batch,checks} = data.provenance
@@ -66,6 +68,13 @@ function supervise(slot,menu,targets) {
 }
 function* observations() {
   yield* decisions
+  counts.linking = 0
+  if (linkReferences) {
+    for (const step of mentionDecisions(logic.train)) {
+      counts.linking++
+      yield step
+    }
+  }
   const cached = new Map()
   for (const row of examples('train')) {
     assert(!heldParents.has(row.group))
@@ -125,12 +134,12 @@ function* observations() {
   }
 }
 
-const training = {get length(){return counts.binding+counts.intent+counts.start+counts.end+counts.finish},
+const training = {get length(){return counts.linking+counts.binding+counts.intent+counts.start+counts.end+counts.finish},
   [Symbol.iterator]:observations}
 function evaluate(conversation) {
   const groups = {}
   for (const row of examples('held')) {
-    const session = dialogueSession({reader,conversation,deduction,procedural})
+    const session = dialogueSession({reader,conversation,deduction,procedural,linkReferences})
     const last = row.turns.map(t=>session.turn(t.say)).at(-1)
     const action = last.trace.decisions[0].selected
     const group = groups[row.action] ??= {total:0,finalAction:0,empty:0,right:0,byAction:{}}
