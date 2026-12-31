@@ -479,6 +479,8 @@ export async function executeSelectedTool(
             : rawEndpoints
         const targetObjs = endpoints.length ? endpoints : relClean === 'connected_to' ? [] : [obj]
 
+        // Other clauses need their own policy decision. Only coordinated objects
+        // of the selected clause may expand this assertion.
         const addedPremises = []
         let anyDuplicate = false
         if (targetObjs.length === 0) {
@@ -520,14 +522,6 @@ export async function executeSelectedTool(
           rs = res.reason
           if (res.premise) addedPremises.push(res.premise)
           if (res.duplicate) anyDuplicate = true
-        }
-
-        // Every independent edge needs a separate Decision.
-        for (const sib of resolvedAssert.siblingAssertions ?? []) {
-          if (relClean === 'connected_to' || sib.rel === 'rel.connected_to') continue
-          const sibRes = applyReasonAssert(rs, sib, {cs: kb?.commonsense, turn: turnIndex})
-          rs = sibRes.reason
-          if (sibRes.premise) addedPremises.push(sibRes.premise)
         }
 
         // Retract any superseded `sessionState.facts` entry on world-scope positive place/work/schedule assertions!

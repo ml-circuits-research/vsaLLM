@@ -1785,7 +1785,6 @@ export async function resolveReasonAssertFromClause({
   let existentialObj = false
   let ungroundedMergedAssert = false
   let handledEmbeddedKinship = false
-  let siblingAssertions = []
 
   if (!Array.isArray(reading) || !reading.length) {
     return {
@@ -1806,7 +1805,6 @@ export async function resolveReasonAssertFromClause({
       relativeClauses,
       ruleQuantifier,
       existentialObj,
-      siblingAssertions,
       resolutions
     }
   }
@@ -1890,7 +1888,6 @@ export async function resolveReasonAssertFromClause({
   }
 
   // 2. Embedded NP kinship triple normalization ("Ashley's daughter, Lillian, asked...")
-  const embKinCoveredSubjects = new Set()
   if (!antecedents) {
     const embKin = extractEmbeddedKinshipRelations(reading)
     if (embKin.length) {
@@ -1920,28 +1917,6 @@ export async function resolveReasonAssertFromClause({
         handledEmbeddedKinship = true
         fromGender = hitKin.gender || null
         toGender = hitKin.objectGender || null
-        for (const k of embKin) {
-          embKinCoveredSubjects.add(`${String(k.subject ?? '').toLowerCase()}|${k.kinTerm}`)
-          embKinCoveredSubjects.add(String(k.subject ?? '').toLowerCase())
-          if (k !== hitKin) {
-            siblingAssertions.push({
-              rel: 'rel.has_prop',
-              polarity: 'mod.pos',
-              weight: 'wt.all',
-              subject: k.subject,
-              object: k.object,
-              prop: k.kinTerm,
-              ...(k.gender ? {fromGender: k.gender} : {}),
-              ...(k.objectGender ? {toGender: k.objectGender} : {})
-            })
-            resolutions.push({
-              slot: 'sibling_kinship',
-              from: '',
-              to: `${k.subject}|${k.object}|${k.kinTerm}`,
-              evidence: 'strong:embedded-np-kinship-sibling'
-            })
-          }
-        }
         if (!sameTerm(resolvedSubject, hitKin.subject, cs) || !sameTerm(resolvedObject, hitKin.object, cs) || resolvedProp.toLowerCase() !== hitKin.kinTerm) {
           resolutions.push({
             slot: 'kinship',
@@ -2057,7 +2032,7 @@ export async function resolveReasonAssertFromClause({
   }
 
   // 3a-clause. Clause-grounded relation, negative quantifier ("No X is a Y"), `connected_to` restoration,
-  // negated action event guard ("Ana did not pick up the key"), and Review 79 sibling premise fallback!
+  // negated action event guard ("Ana did not pick up the key").
   const condSentSet = new Set((proj.sentences ?? []).filter(s => s.startsConditional).map(s => s.sentIdx))
   const nonCondDeclClauses = allReadingClauses.filter(cl => !condSentSet.has(cl.sentIdx ?? 0))
   const groundDeclPool = nonCondDeclClauses.length > 0 ? nonCondDeclClauses : allReadingClauses
@@ -2336,172 +2311,6 @@ export async function resolveReasonAssertFromClause({
         binaryObj = itemClean
       }
     }
-
-    // Review 79 rest-of-request sibling premise fallback inside policy-selected `tool.reason-assert`
-    // for multi-sentence universal/conditional/taxonomic/named-graph premise turns ("No grelp is a vonn. Every tusk is a grelp.",
-    // "Smart, cold people are red. If someone is round then they are cold.", "Kessel is connected to Dorsk. Dorsk is connected to Ostrow.")
-    for (const cr of conjRules) {
-      if (!cr.antecedents?.length || !cr.consequent) continue
-      if (antecedents && sameTerm(cr.consequent, resolvedObject, cs) && JSON.stringify(cr.antecedents) === JSON.stringify(antecedents)) {
-        continue
-      }
-      siblingAssertions.push({
-        rel: 'rel.' + (cr.rel || 'has_prop'),
-        polarity: cr.polarity === 'neg' ? 'mod.neg' : 'mod.pos',
-        weight: cr.quantifier === 'never' ? 'wt.never' : 'wt.all',
-        subject: cr.antecedents.join(', '),
-        object: cr.consequent,
-        antecedents: cr.antecedents,
-        ...(cr.antecedentFreeVar ? {antecedentFreeVar: true} : {}),
-        ...(cr.targetEntity ? {targetEntity: cr.targetEntity} : {}),
-        ruleQuantifier: cr.quantifier === 'never' ? 'no' : 'all'
-      })
-      resolutions.push({
-        slot: 'sibling_rule',
-        from: '',
-        to: `${cr.antecedents.join('&')} -> ${cr.consequent}`,
-        evidence: 'fallback:rest-of-request-sibling-rule'
-      })
-    }
-
-    if (stripPrefix(resolvedRel, 'rel.') !== 'connected_to' && allReadingClauses.length > 1) {
-      for (const sib of allReadingClauses) {
-        if (sib === matchedDeclClause) continue
-        if (condSentSet.has(sib.sentIdx ?? 0)) continue
-        if (sib.subjectNP.isFirstPerson || sib.subjectNP.isSecondPerson || sib.subjectNP.isExpletive) continue
-        if (sib.subjectNP.conjunctiveModifiers?.length >= 2) continue
-        if (embKinCoveredSubjects.size > 0 && sib.verbLemma === 'be' && sib.complements?.[0]) {
-          const sibKinSpec = lookupKinshipTerm(sib.complements[0].text)
-          const sibSubjKey = cleanQuantSubj(sib.subjectNP.rawText).toLowerCase()
-          if (sibKinSpec && (embKinCoveredSubjects.has(`${sibSubjKey}|${sibKinSpec.word}`) || embKinCoveredSubjects.has(sibSubjKey))) {
-            continue
-          }
-        }
-        const sibRawS = sib.subjectNP.rawText || ''
-        const sibHead = sib.subjectNP.rawTokens?.at(-1) || ''
-        const sibIsPluralGeneric =
-          Boolean(sib.subjectNP.isPlural) &&
-          sib.verbText?.toLowerCase() === 'are' &&
-          !/^[A-Z]/.test(sibHead)
-        const sibIsNo = /^no\s+/i.test(sibRawS)
-        const sibIsUniv = /^(?:all|every|each|any)\s+/i.test(sibRawS) || sibIsNo || sibIsPluralGeneric
-        const sibIsConn = sib.predicate?.rel === 'connected_to' && !/\d/.test(sibRawS)
-        let sibSubj = cleanQuantSubj(sibRawS)
-        if (sibIsPluralGeneric && sib.subjectNP.rawTokens?.length >= 2 && Boolean(kb?.peekIsGenericTopNoun?.(sibHead.toLowerCase()))) {
-          sibSubj = sib.subjectNP.rawTokens.slice(0, -1).join(' ').trim()
-        }
-        const sibIsComp =
-          !sibIsUniv &&
-          !sibIsConn &&
-          sib.verbLemma === 'be' &&
-          !sib.spatialPredicate &&
-          isComparativeClause(sib)
-        const sibIsGroundProperCopula =
-          !sibIsUniv &&
-          !sibIsConn &&
-          !sibIsComp &&
-          sib.verbLemma === 'be' &&
-          !sib.spatialPredicate &&
-          /^[A-Z][\p{L}'-]+$/u.test(sibSubj) &&
-          sib.complements.length === 1 &&
-          !sib.complements[0].marker &&
-          !/\d/.test(sib.complements[0].text || '')
-        if (!sibIsUniv && !sibIsConn && !sibIsComp && !sibIsGroundProperCopula) {
-          continue
-        }
-        if (!sibSubj) continue
-        if (sibIsComp) {
-          const thanC = sib.complements.find(c => c.marker === 'than')
-          const compMod = extractClauseComparativeMod(sib)
-          const sibObj = thanC ? cleanQuantSubj(thanC.expandedText || thanC.text) : ''
-          const sibProp = compMod?.text?.trim() || ''
-          if (sibObj && sibProp) {
-            if (sameTerm(sibSubj, resolvedSubject, cs) && sameTerm(sibObj, resolvedObject, cs)) {
-              continue
-            }
-            if (kb?.warmComparativeTerm) await kb.warmComparativeTerm(sibProp)
-            const sibPol = sib.negated || sibIsNo ? 'mod.neg' : 'mod.pos'
-            siblingAssertions.push({
-              rel: 'rel.more_than',
-              polarity: sibPol,
-              weight: 'wt.all',
-              subject: sibSubj,
-              object: sibObj,
-              prop: sibProp
-            })
-            resolutions.push({
-              slot: 'sibling_clause',
-              from: '',
-              to: `rel.more_than(${sibSubj}, ${sibObj}, ${sibProp})`,
-              evidence: 'fallback:rest-of-request-sibling-comparative'
-            })
-          }
-          continue
-        }
-        if (sibIsConn) continue
-        if (sibIsUniv && extractClauseVerbPhrase(sib)) {
-          const sibVp = extractClauseVerbPhrase(sib)
-          const sibPol = sib.negated || sibIsNo ? 'mod.neg' : 'mod.pos'
-          if (sameTerm(sibSubj, resolvedSubject, cs) && sameTerm(sibVp.vpText, resolvedObject, cs)) {
-            continue
-          }
-          siblingAssertions.push({
-            rel: 'rel.does_vp',
-            polarity: sibPol,
-            weight: sibIsNo ? 'wt.never' : 'wt.all',
-            subject: sibSubj,
-            object: sibVp.vpText,
-            ruleQuantifier: sibIsNo ? 'no' : 'all'
-          })
-          resolutions.push({
-            slot: 'sibling_clause',
-            from: '',
-            to: `rel.does_vp(${sibSubj}, ${sibVp.vpText}, ${sibPol})`,
-            evidence: 'fallback:rest-of-request-sibling-verb-phrase'
-          })
-        } else if (sib.complements[0]) {
-          const c0 = sib.complements[0]
-          const sibKinSpec = sib.verbLemma === 'be' ? lookupKinshipTerm(c0.text) : null
-          const sibKinTarget = c0.possessorTokens?.length
-            ? c0.possessorTokens.join(' ').trim()
-            : c0.ofTokens?.length
-              ? c0.ofTokens.join(' ').trim()
-              : ''
-          const sibPol = sib.negated || sibIsNo ? 'mod.neg' : 'mod.pos'
-          if (sibKinSpec && sibKinTarget) {
-            if (!(sameTerm(sibSubj, resolvedSubject, cs) && sameTerm(sibKinTarget, resolvedObject, cs) && resolvedProp === sibKinSpec.word)) {
-              siblingAssertions.push({
-                rel: 'rel.has_prop',
-                polarity: sibPol,
-                weight: sibIsNo ? 'wt.never' : 'wt.all',
-                subject: sibSubj,
-                object: sibKinTarget,
-                prop: sibKinSpec.word,
-                ...(sibKinSpec.gender ? {fromGender: sibKinSpec.gender} : {})
-              })
-              resolutions.push({slot: 'sibling_kinship', from: '', to: `has_prop(${sibSubj}, ${sibKinTarget}, ${sibKinSpec.word})`, evidence: 'fallback:rest-of-request-sibling-kinship'})
-            }
-            continue
-          }
-          const sibObj = cleanQuantSubj(c0.text)
-          if (sibIsGroundProperCopula && sameTerm(sibSubj, resolvedSubject, cs) && sameTerm(sibObj, resolvedObject, cs)) {
-            continue
-          }
-          const sibRel = c0.kind === 'modifier' ? 'rel.has_prop' : 'rel.is_a'
-          if (sibObj) {
-            siblingAssertions.push({
-              rel: sibRel,
-              polarity: sibPol,
-              weight: sibIsNo ? 'wt.never' : 'wt.all',
-              subject: sibSubj,
-              object: sibObj,
-              ...(sibIsUniv ? {ruleQuantifier: sibIsNo ? 'no' : 'all'} : {})
-            })
-            resolutions.push({slot: 'sibling_clause', from: '', to: `${sibRel}(${sibSubj}, ${sibObj}, ${sibPol})`, evidence: 'fallback:rest-of-request-sibling-clause'})
-          }
-        }
-      }
-    }
   }
 
   // 3b. Weighted graph edge weight alignment & recovery on `connected_to` ("Node 0 is connected to node 2 with weight 3")
@@ -2606,7 +2415,6 @@ export async function resolveReasonAssertFromClause({
     ruleQuantifier,
     existentialObj,
     ungroundedMergedAssert,
-    siblingAssertions,
     resolutions
   }
 }

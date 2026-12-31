@@ -60,6 +60,9 @@ test('Commit 2E-1 (1): One asserted atom per told clause & proof premise-ID inte
     {stepNumber: 1, reasonState: rs, inputWires: inW.wires, reading: part, kb}
   )
   rs = call1.reasonState
+  assert.equal(rs.premises.length, 1)
+  // Retain the bad hint to test correction within Liv's clause. Morwen's
+  // independent statement still needs a separate assertion.
   const call2 = await executeSelectedTool(
     {
       type: 'tool.reason-assert',
@@ -68,6 +71,17 @@ test('Commit 2E-1 (1): One asserted atom per told clause & proof premise-ID inte
     {stepNumber: 2, reasonState: rs, inputWires: inW.wires, reading: part, kb}
   )
   rs = call2.reasonState
+  assert.deepEqual(rs.premises.map(p => [p.subject, p.object]), [['hesketh', 'liv'], ['liv', 'morwen']])
+  assert.ok(call2.outcome.resolutions.some(r => r.slot === 'object' && r.from === 'Tobiah' && r.to === 'Morwen'))
+  const call3 = await executeSelectedTool(
+    {
+      type: 'tool.reason-assert',
+      args: {rel: 'rel.more_than', polarity: 'mod.pos', weight: 'wt.all', subject: 'Morwen', object: 'Tobiah', prop: 'older'}
+    },
+    {stepNumber: 3, reasonState: rs, inputWires: inW.wires, reading: part, kb}
+  )
+  rs = call3.reasonState
+  assert.deepEqual(call3.outcome.items.map(p => [p.subject, p.object]), [['morwen', 'tobiah']])
 
   const activePrems = rs.premises.filter(p => p && !p.retracted)
   assert.equal(activePrems.length, 3, 'Must emit exactly 1 asserted atom per told clause (3 premises total)')
@@ -83,24 +97,26 @@ test('Commit 2E-1 (1): One asserted atom per told clause & proof premise-ID inte
       type: 'tool.reason-assert',
       args: {rel: 'rel.more_than', polarity: 'mod.pos', weight: 'wt.all', subject: 'Tobiah', object: 'Liv', prop: 'older'}
     },
-    {stepNumber: 3, reasonState: rs, inputWires: inW.wires, reading: part, kb}
+    {stepNumber: 4, reasonState: rs, inputWires: inW.wires, reading: part, kb}
   )
   assert.equal(callBadMerge.outcome.status, 'rejected')
   assert.equal(callBadMerge.outcome.reason, 'cross-clause-merged-assert-rejected')
+  assert.deepEqual(callBadMerge.reasonState.premises, activePrems)
 
   const qStep = await executeSelectedTool(
     {
       type: 'tool.reason-query',
       args: {op: 'rop.check', rel: 'rel.more_than', subject: 'Hesketh', object: 'Tobiah', prop: 'older'}
     },
-    {stepNumber: 4, reasonState: rs, inputWires: inW.wires, reading: part, kb}
+    {stepNumber: 5, reasonState: rs, inputWires: inW.wires, reading: part, kb}
   )
-  const v = qStep.reasonState.verdicts['verdict.4']
+  const v = qStep.reasonState.verdicts['verdict.5']
   assert.equal(v.verdict, 'yes')
   assert.equal(v.steps.length, 3, 'Proof must cite all 3 told single-clause steps')
   assert.equal(v.steps.some(s => /Liv is older than Tobiah/i.test(s)), false)
   const validSaidIds = new Set(activePrems.map(p => p.id))
   assert.equal(v.premiseIds.length, 3)
+  assert.deepEqual(new Set(v.premiseIds), validSaidIds)
   for (const pid of v.premiseIds) {
     assert.equal(validSaidIds.has(pid), true, `Cited premise ID ${pid} must match an actual said premise ID`)
   }
@@ -139,24 +155,34 @@ test('Commit 2E-1 (2): Verb-phrase universal rules (`does_vp`) never map onto `h
     {stepNumber: 1, reasonState: rs, inputWires: inW.wires, reading: part, kb}
   )
   rs = a1.reasonState
+  assert.equal(rs.premises.length, 1)
   assert.equal(rs.premises.some(p => p.rel === 'has_part'), false, 'MUST NOT store verb phrase as has_part')
   assert.equal(rs.premises.some(p => p.rel === 'does_vp' && p.object === 'work at night'), true)
+  const a2 = await executeSelectedTool(
+    {
+      type: 'tool.reason-assert',
+      args: {rel: 'rel.is_a', polarity: 'mod.pos', weight: 'wt.all', subject: 'Iseult', object: 'glassblower', prop: 'arg.none'}
+    },
+    {stepNumber: 2, reasonState: rs, inputWires: inW.wires, reading: part, kb}
+  )
+  rs = a2.reasonState
+  assert.deepEqual(a2.outcome.items.map(p => [p.subject, p.rel, p.object]), [['iseult', 'is_a', 'glassblower']])
 
   const q1 = await executeSelectedTool(
     {
       type: 'tool.reason-query',
       args: {op: 'rop.check', rel: 'rel.has_part', subject: 'Iseult', object: 'night', prop: 'arg.none'}
     },
-    {stepNumber: 2, reasonState: rs, workingMemory: wm, inputWires: inW.wires, reading: part, kb}
+    {stepNumber: 3, reasonState: rs, workingMemory: wm, inputWires: inW.wires, reading: part, kb}
   )
   const renderedAns = executeReasonRender(
-    {args: {verdict: '@verdict.2', format: 'rout.answer', focus: 'arg.none'}},
+    {args: {verdict: '@verdict.3', format: 'rout.answer', focus: 'arg.none'}},
     {reasonState: q1.reasonState, workingMemory: wm, resolveWireText: () => ''}
   )
   assert.equal(renderedAns.reply, 'Yes, Iseult works at night.')
 
   const rendered = executeReasonRender(
-    {args: {verdict: '@verdict.2', format: 'rout.explain', focus: 'arg.none'}},
+    {args: {verdict: '@verdict.3', format: 'rout.explain', focus: 'arg.none'}},
     {reasonState: q1.reasonState, workingMemory: wm, resolveWireText: () => ''}
   )
   assert.match(rendered.reply, /^Yes\b/i)
@@ -187,15 +213,25 @@ test('Commit 2E-1 (3): Inverse comparatives & superlatives unified via `knowledg
     {stepNumber: 1, reasonState: rs, inputWires: inWPolar.wires, reading: partPolar, kb}
   )
   rs = s1.reasonState
+  assert.equal(rs.premises.length, 1)
+  const s2 = await executeSelectedTool(
+    {
+      type: 'tool.reason-assert',
+      args: {rel: 'rel.more_than', polarity: 'mod.pos', weight: 'wt.all', subject: 'Cato', object: 'Ysaline', prop: 'weaker'}
+    },
+    {stepNumber: 2, reasonState: rs, inputWires: inWPolar.wires, reading: partPolar, kb}
+  )
+  rs = s2.reasonState
+  assert.deepEqual(s2.outcome.items.map(p => [p.subject, p.object, p.prop]), [['cato', 'ysaline', 'weaker']])
   // Simulate V4's stale `prop: "weaker"` on `"Is Brann stronger than Cato?"`
   const qPolar = await executeSelectedTool(
     {
       type: 'tool.reason-query',
       args: {op: 'rop.check', rel: 'rel.more_than', subject: 'Brann', object: 'Cato', prop: 'weaker'}
     },
-    {stepNumber: 2, reasonState: rs, inputWires: inWPolar.wires, reading: partPolar, kb}
+    {stepNumber: 3, reasonState: rs, inputWires: inWPolar.wires, reading: partPolar, kb}
   )
-  assert.equal(qPolar.reasonState.verdicts['verdict.2'].verdict, 'yes')
+  assert.equal(qPolar.reasonState.verdicts['verdict.3'].verdict, 'yes')
 
   const qWeakestPart = readVisitorMessage('Who is the weakest?', reader).parts[0]
   const inWWeakest = buildPartInputWires(qWeakestPart)
@@ -204,10 +240,10 @@ test('Commit 2E-1 (3): Inverse comparatives & superlatives unified via `knowledg
       type: 'tool.reason-query',
       args: {op: 'rop.check', rel: 'rel.has_prop', subject: 'who', object: 'weakest', prop: 'arg.none'}
     },
-    {stepNumber: 3, reasonState: rs, inputWires: inWWeakest.wires, reading: qWeakestPart, kb}
+    {stepNumber: 4, reasonState: rs, inputWires: inWWeakest.wires, reading: qWeakestPart, kb}
   )
-  assert.equal(qWeakest.reasonState.verdicts['verdict.3'].verdict, 'yes')
-  assert.deepEqual(qWeakest.reasonState.verdicts['verdict.3'].values, ['Cato'])
+  assert.equal(qWeakest.reasonState.verdicts['verdict.4'].verdict, 'yes')
+  assert.deepEqual(qWeakest.reasonState.verdicts['verdict.4'].values, ['Cato'])
 
   // 2. Dynamically sample 20 adjective antonym pairs directly from `sop-llm-dataset/worlds/common/k.words/shards/*.sop` (`k.words.sense` `opposite`)
   const irregularForms = {

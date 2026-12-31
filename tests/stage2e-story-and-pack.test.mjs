@@ -425,12 +425,21 @@ test('Commit 2E-3 (4): Adversarial auditor BLOCKER 1 + HIGH 1 + HIGH 2 + ellipti
     {stepNumber: 1, reasonState: rs4, inputWires: buildPartInputWires(r4Parts.parts[0]).wires, reading: r4Parts.parts[0], kb}
   )
   rs4 = r4Assert.reasonState
+  assert.equal(rs4.premises.length, 1)
+  const r4SecondAssert = await executeSelectedTool(
+    {type: 'tool.reason-assert', args: {rel: 'rel.more_than', polarity: 'mod.pos', weight: 'wt.all', subject: 'Arithmetic', object: 'Algebra', prop: 'easier'}},
+    {stepNumber: 2, reasonState: rs4, inputWires: buildPartInputWires(r4Parts.parts[0]).wires, reading: r4Parts.parts[0], kb}
+  )
+  rs4 = r4SecondAssert.reasonState
+  assert.deepEqual(rs4.premises.map(p => [p.subject, p.object, p.prop]), [
+    ['algebra', 'calculus', 'harder'], ['arithmetic', 'algebra', 'easier']
+  ])
   const r4Query = await executeSelectedTool(
     {type: 'tool.reason-query', args: {op: 'rop.check', rel: 'rel.more_than', subject: 'arg.none', object: 'arg.none', prop: 'easier'}},
-    {stepNumber: 2, reasonState: rs4, workingMemory: wmRepro4, inputWires: buildPartInputWires(r4Parts.parts.at(-1)).wires, reading: r4Parts.parts.at(-1), kb}
+    {stepNumber: 3, reasonState: rs4, workingMemory: wmRepro4, inputWires: buildPartInputWires(r4Parts.parts.at(-1)).wires, reading: r4Parts.parts.at(-1), kb}
   )
   assert.equal(r4Query.outcome.status, 'miss', 'Repro 4 tool.reason-query WH extremum must return miss/unknown')
-  assert.equal(r4Query.reasonState.verdicts['verdict.2'].verdict, 'unknown')
+  assert.equal(r4Query.reasonState.verdicts['verdict.3'].verdict, 'unknown')
 
   // HIGH 1 — Repro 5: Transitive synonym-bridged chain ("Calculus > Algebra" & "Arithmetic < Algebra") -> Is Calculus harder than Arithmetic? -> yes!
   const repro5Msg = 'Calculus is harder than Algebra. Arithmetic is easier than Algebra. Is Calculus harder than Arithmetic?'

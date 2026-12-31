@@ -133,18 +133,25 @@ test('Review19 2: 2-turn & possessive copular kinship chains derive grandfather 
     'Ingram is the father of Lavinia. Lavinia is the mother of Peregrine.',
     "Ingram is Lavinia's father. Lavinia is Peregrine's mother."
   ]) {
-    let st = createEmptySessionState()
-    let r = await execStep(
-      st,
+    // Both assertions use the same message and turn. Each supplies one parent relation.
+    const father = await execStep(
+      createEmptySessionState(),
       {type: 'tool.reason-assert', args: {rel: 'rel.has_prop', polarity: 'mod.pos', weight: 'wt.all', subject: 'literal.Ingram', object: 'literal.Lavinia', prop: 'literal.father'}},
       setup,
       kb,
       reader,
       0
     )
-    st = r.state
+    const mother = await execStep(
+      father.state,
+      {type: 'tool.reason-assert', args: {rel: 'rel.has_prop', polarity: 'mod.pos', weight: 'wt.all', subject: 'literal.Lavinia', object: 'literal.Peregrine', prop: 'literal.mother'}},
+      setup,
+      kb,
+      reader,
+      0
+    )
     const qRead = readVisitorMessage("Who is Peregrine's grandfather?", reader).parts[0]
-    const wm = await buildWorkingMemory({sessionState: st, history: [], partReading: qRead, kb, enableDeduction: true})
+    const wm = await buildWorkingMemory({sessionState: mother.state, history: [], partReading: qRead, kb, enableDeduction: true})
     assert.equal(wm.conclusions[0]?.answer, 'Ingram', `Expected Ingram for setup: ${setup}`)
   }
 })

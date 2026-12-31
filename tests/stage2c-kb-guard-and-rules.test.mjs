@@ -192,3 +192,20 @@ test('Commit 2C (3): Coordinated-adjective & conditional universal rule projecti
     assert.match(outLeo.replyText, /^No\b/i)
   }
 })
+
+// Development cases previously used as live regressions. Retain the real model
+// and its own state after each turn. Keep these separate from the Owen tool test.
+for (const [suffix, expected] of [['008', /^Yes\b/i], ['019', /^No\b/i]]) {
+  test('Live tracked policy on the original rules_deduction-' + suffix, async () => {
+    const {config, reader, kb, v4Model: policy} = await getEnv()
+    assert.ok(policy, 'The tracked archive is required for this model regression')
+    const path = resolve(SOPWORLDS, 'nlu-demo/benchmarks/webmeet/cases/vsallm-dev/conversations.jsonl')
+    const row = readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      .find(record => record.id === 'vsallm-dev-rules_deduction-' + suffix)
+    assert.ok(row)
+    const session = createCognitiveSession({policy, reader, kb, config, enableDeduction: true})
+    let last
+    for (const message of row.turns) last = await session.send(message)
+    assert.match(last.replyText, expected)
+  })
+}
